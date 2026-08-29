@@ -1,0 +1,704 @@
+321462c T2: add runtime settings and owner auth
+
+diff --git a/.env.example b/.env.example
+index a91af61..f36c550 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,16 +1,20 @@
+-# Local Firebase Functions emulator does not require real credentials.
++# Grand Wizard runtime mode. Use local for development; production is reserved for deployed owner-only use.
+ GRAND_WIZARD_ENV=local
+-GRAND_WIZARD_HOST=0.0.0.0
++
++# Local standard-library server bind address. CLI --host/--port override these values.
++GRAND_WIZARD_HOST=127.0.0.1
+ GRAND_WIZARD_PORT=8080
+-GRAND_WIZARD_OWNER_TOKEN=replace-with-a-long-random-token-before-real-uploads
+ 
+-# Required when production OpenAI adapters are wired.
++# Optional in local development. Set a long random value before exposing any non-health endpoints.
++# Requests may send Authorization: Bearer <token> or X-Grand-Wizard-Owner-Token: <token>.
++GRAND_WIZARD_OWNER_TOKEN=
++
++# Firebase project/storage identifiers for the future cloud storage/state adapters.
++FIREBASE_PROJECT_ID=
++FIREBASE_STORAGE_BUCKET=
++
++# OpenAI settings for future transcription and narration adapters. Do not commit real API keys.
+ OPENAI_API_KEY=
+ OPENAI_TRANSCRIPTION_MODEL=whisper-1
+ OPENAI_TTS_MODEL=tts-1
+ OPENAI_TTS_VOICE=alloy
+-
+-# Required when production Firebase adapters are wired outside managed Cloud Functions.
+-FIREBASE_PROJECT_ID=grand-wizard-ai-clipper
+-FIREBASE_STORAGE_BUCKET=grand-wizard-ai-clipper.appspot.com
+-GOOGLE_APPLICATION_CREDENTIALS=/absolute/path/to/firebase-service-account.json
+diff --git a/.omp/line/runs/T2/decision.md b/.omp/line/runs/T2/decision.md
+new file mode 100644
+index 0000000..833ffc1
+--- /dev/null
++++ b/.omp/line/runs/T2/decision.md
+@@ -0,0 +1,16 @@
++# Decision
++
++Use one typed `RuntimeSettings` dataclass and thread it through the shared HTTP router instead of creating separate local/cloud configuration paths.
++
++## Why
++- Local standard-library server and Firebase Functions now call the same `route(...)` function with the same settings/auth behavior, so owner access control cannot drift between runtimes.
++- Defaults keep sample/local development runnable without credentials while the health response clearly reports that owner auth, Firebase, and OpenAI readiness are not fully configured.
++- Secret-bearing values are stored only on `RuntimeSettings`; health/config serialization exposes booleans and non-secret runtime fields, and the dataclass repr plus `to_primitive` path avoid dumping owner/OpenAI secrets.
++
++## Tradeoffs
++- Owner auth remains a direct shared-router token comparison rather than a broader auth framework. That is enough for the current private-owner milestone and avoids premature public-SaaS abstractions.
++- The health payload reports readiness booleans only, not Firebase identifiers or model names. This is intentionally conservative until real cloud clients are wired.
++
++## Alternatives rejected
++- Duplicating token checks in `main.py` and `server.py` was rejected because it would make local/cloud behavior diverge before upload/download endpoints are added.
++- Adding `.env` file loading was rejected because the card forbids new env-loading dependencies and process environment is sufficient for local/Firebase deployment paths.
+diff --git a/.omp/line/runs/T2/handoff.md b/.omp/line/runs/T2/handoff.md
+new file mode 100644
+index 0000000..4cb4c1a
+--- /dev/null
++++ b/.omp/line/runs/T2/handoff.md
+@@ -0,0 +1,8 @@
++# Handoff
++
++- `RuntimeSettings.from_env()` is the single source for supported runtime variables.
++- Pass settings into `make_handler(..., settings=...)` in tests to avoid dependence on the caller's shell env.
++- `route(...)` owns owner-token enforcement for non-health endpoints; local server and Firebase only forward headers.
++- `/health` is intentionally unauthenticated and returns readiness booleans, not configured secret values.
++- Add future upload/download routes behind the same shared router auth check before running pipeline work.
++- `to_primitive(RuntimeSettings)` returns the safe config payload to avoid accidental secret serialization.
+diff --git a/.omp/line/runs/T2/plan.md b/.omp/line/runs/T2/plan.md
+new file mode 100644
+index 0000000..ed4b5ee
+--- /dev/null
++++ b/.omp/line/runs/T2/plan.md
+@@ -0,0 +1,21 @@
++# Plan
++
++## Approach
++- Add a small typed `grand_wizard_backend.settings` module that reads supported environment variables, applies local-safe defaults, validates enum/port shapes, and exposes only redacted/safe readiness data.
++- Thread settings through the shared HTTP router, local standard-library server handler, CLI startup, and Firebase Functions entrypoint so both runtimes use the same config/auth path.
++- Add a direct owner-token check for all non-health app endpoints; keep `/health` unauthenticated and report only safe readiness booleans.
++- Update `.env.example` to list the exact supported Grand Wizard/OpenAI/Firebase variables without real secrets.
++
++## Files to touch
++- `grand_wizard_backend/settings.py`
++- `grand_wizard_backend/http_api.py`
++- `grand_wizard_backend/server.py`
++- `grand_wizard_backend/__main__.py`
++- `main.py`
++- `.env.example`
++- `tests/test_foundation.py`
++- `.omp/line/runs/T2/{plan,decision,handoff}.md`
++
++## Focused test plan
++- Run focused unittest cases covering settings parsing, health redaction/readiness, owner-token rejection and accepted bearer/header paths, shared router behavior, local server alignment, and Firebase entrypoint import/route adapter behavior.
++- Run a quick import check for `main.py` with lightweight fake Firebase modules if Firebase packages are unavailable locally.
+diff --git a/Makefile b/Makefile
+index b015432..3d9c048 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,7 +1,7 @@
+ .PHONY: dev test smoke emulate deploy
+ 
+ dev:
+-	python3 -m grand_wizard_backend --host 127.0.0.1 --port 8080
++	python3 -m grand_wizard_backend
+ 
+ test:
+ 	python3 -m unittest discover -s tests
+diff --git a/grand_wizard_backend/__main__.py b/grand_wizard_backend/__main__.py
+index 22c9a2d..71e7f71 100644
+--- a/grand_wizard_backend/__main__.py
++++ b/grand_wizard_backend/__main__.py
+@@ -5,21 +5,24 @@ import json
+ 
+ from .serialization import to_primitive
+ from .server import run_local_smoke, serve
++from .settings import RuntimeSettings
+ 
+ 
+ def main() -> None:
+     parser = argparse.ArgumentParser(description="Grand Wizard backend service")
+-    parser.add_argument("--host", default="127.0.0.1", help="interface for the local backend service")
+-    parser.add_argument("--port", default=8080, type=int, help="port for the local backend service")
++    parser.add_argument("--host", help="interface for the local backend service; defaults to GRAND_WIZARD_HOST")
++    parser.add_argument("--port", type=int, help="port for the local backend service; defaults to GRAND_WIZARD_PORT")
+     parser.add_argument("--smoke", action="store_true", help="run the deterministic local pipeline once and print the job")
+     args = parser.parse_args()
+ 
++    settings = RuntimeSettings.from_env().with_server_overrides(host=args.host, port=args.port)
++
+     if args.smoke:
+         job = run_local_smoke()
+         print(json.dumps(to_primitive(job), indent=2, sort_keys=True))
+         return
+ 
+-    serve(args.host, args.port)
++    serve(settings)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/grand_wizard_backend/http_api.py b/grand_wizard_backend/http_api.py
+index a176bcf..ceb9249 100644
+--- a/grand_wizard_backend/http_api.py
++++ b/grand_wizard_backend/http_api.py
+@@ -3,15 +3,16 @@ from __future__ import annotations
+ import json
+ from dataclasses import dataclass
+ from http import HTTPStatus
+-from typing import Callable
++from typing import Callable, Mapping
+ 
+ from .pipeline import ClipPipeline, build_local_pipeline, sample_video_request
++from .settings import RuntimeSettings
+ from .serialization import to_primitive
+ 
+ CORS_HEADERS = {
+     "Access-Control-Allow-Origin": "*",
+     "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
+-    "Access-Control-Allow-Headers": "Content-Type,Authorization",
++    "Access-Control-Allow-Headers": "Content-Type,Authorization,X-Grand-Wizard-Owner-Token",
+ }
+ 
+ 
+@@ -38,20 +39,47 @@ def route(
+     method: str,
+     path: str,
+     pipeline_factory: Callable[[], ClipPipeline] = build_local_pipeline,
++    headers: Mapping[str, str] | None = None,
++    settings: RuntimeSettings | None = None,
+ ) -> HttpJsonResponse:
++    runtime_settings = settings or RuntimeSettings.from_env()
+     normalized_method = method.upper()
+     normalized_path = _normalize_path(path)
+ 
+     if normalized_method == "OPTIONS":
+         return HttpJsonResponse(HTTPStatus.NO_CONTENT, {})
+     if normalized_method == "GET" and normalized_path == "/health":
+-        return HttpJsonResponse(HTTPStatus.OK, {"ok": True, "service": "grand-wizard-backend"})
++        return HttpJsonResponse(HTTPStatus.OK, runtime_settings.health_payload())
+     if normalized_method == "POST" and normalized_path == "/jobs/sample":
++        if not is_owner_request(headers, runtime_settings):
++            return HttpJsonResponse(HTTPStatus.UNAUTHORIZED, {"error": "owner authentication required"})
+         job = pipeline_factory().run(sample_video_request())
+         return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(job))
+     return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+ 
+ 
++def is_owner_request(headers: Mapping[str, str] | None, settings: RuntimeSettings) -> bool:
++    if not settings.owner_auth_configured:
++        return True
++
++    authorization = _header_value(headers, "authorization")
++    if authorization:
++        scheme, _, token = authorization.partition(" ")
++        if scheme.lower() == "bearer" and token == settings.owner_token:
++            return True
++
++    return _header_value(headers, "x-grand-wizard-owner-token") == settings.owner_token
++
++
++def _header_value(headers: Mapping[str, str] | None, name: str) -> str:
++    if headers is None:
++        return ""
++    for header, value in headers.items():
++        if header.lower() == name:
++            return value.strip()
++    return ""
++
++
+ def _normalize_path(path: str) -> str:
+     clean = (path or "/").split("?", 1)[0]
+     if not clean.startswith("/"):
+diff --git a/grand_wizard_backend/serialization.py b/grand_wizard_backend/serialization.py
+index 2fa49ed..d14f9b5 100644
+--- a/grand_wizard_backend/serialization.py
++++ b/grand_wizard_backend/serialization.py
+@@ -4,6 +4,8 @@ from enum import Enum
+ from typing import Any, Mapping
+ 
+ from .domain import _Identifier
++from .settings import RuntimeSettings
++
+ 
+ 
+ def to_primitive(value: Any) -> Any:
+@@ -11,6 +13,8 @@ def to_primitive(value: Any) -> Any:
+         return value.value
+     if isinstance(value, _Identifier):
+         return value.value
++    if isinstance(value, RuntimeSettings):
++        return value.safe_config_payload()
+     if hasattr(value, "__dataclass_fields__"):
+         return {field: to_primitive(getattr(value, field)) for field in value.__dataclass_fields__}
+     if isinstance(value, Mapping):
+diff --git a/grand_wizard_backend/server.py b/grand_wizard_backend/server.py
+index 8cde900..2532648 100644
+--- a/grand_wizard_backend/server.py
++++ b/grand_wizard_backend/server.py
+@@ -6,6 +6,7 @@ from typing import Callable
+ from .domain import ClipJob
+ from .http_api import route
+ from .pipeline import ClipPipeline, build_local_pipeline, sample_video_request
++from .settings import RuntimeSettings
+ 
+ 
+ def run_local_smoke(pipeline: ClipPipeline | None = None) -> ClipJob:
+@@ -13,18 +14,23 @@ def run_local_smoke(pipeline: ClipPipeline | None = None) -> ClipJob:
+     return service.run(sample_video_request())
+ 
+ 
+-def make_handler(pipeline_factory: Callable[[], ClipPipeline] = build_local_pipeline) -> type[BaseHTTPRequestHandler]:
++def make_handler(
++    pipeline_factory: Callable[[], ClipPipeline] = build_local_pipeline,
++    settings: RuntimeSettings | None = None,
++) -> type[BaseHTTPRequestHandler]:
++    runtime_settings = settings or RuntimeSettings.from_env()
++
+     class GrandWizardHandler(BaseHTTPRequestHandler):
+         server_version = "GrandWizardBackend/0.1"
+ 
+         def do_GET(self) -> None:
+-            self._write_response(route("GET", self.path, pipeline_factory))
++            self._write_response(route("GET", self.path, pipeline_factory, self.headers, runtime_settings))
+ 
+         def do_POST(self) -> None:
+-            self._write_response(route("POST", self.path, pipeline_factory))
++            self._write_response(route("POST", self.path, pipeline_factory, self.headers, runtime_settings))
+ 
+         def do_OPTIONS(self) -> None:
+-            self._write_response(route("OPTIONS", self.path, pipeline_factory))
++            self._write_response(route("OPTIONS", self.path, pipeline_factory, self.headers, runtime_settings))
+ 
+         def log_message(self, format: str, *args: object) -> None:
+             return
+@@ -39,7 +45,11 @@ def make_handler(pipeline_factory: Callable[[], ClipPipeline] = build_local_pipe
+     return GrandWizardHandler
+ 
+ 
+-def serve(host: str, port: int) -> None:
+-    server = ThreadingHTTPServer((host, port), make_handler())
+-    print(f"Grand Wizard backend listening on http://{host}:{port}", flush=True)
++def serve(settings: RuntimeSettings | None = None) -> None:
++    runtime_settings = settings or RuntimeSettings.from_env()
++    server = ThreadingHTTPServer((runtime_settings.host, runtime_settings.port), make_handler(settings=runtime_settings))
++    print(
++        f"Grand Wizard backend listening on http://{runtime_settings.host}:{runtime_settings.port}",
++        flush=True,
++    )
+     server.serve_forever()
+diff --git a/grand_wizard_backend/settings.py b/grand_wizard_backend/settings.py
+new file mode 100644
+index 0000000..954c812
+--- /dev/null
++++ b/grand_wizard_backend/settings.py
+@@ -0,0 +1,129 @@
++from __future__ import annotations
++
++import os
++from dataclasses import dataclass, field, replace
++from typing import Mapping
++
++SUPPORTED_ENVIRONMENTS = frozenset(("local", "production"))
++DEFAULT_ENVIRONMENT = "local"
++DEFAULT_HOST = "127.0.0.1"
++DEFAULT_PORT = 8080
++DEFAULT_TRANSCRIPTION_MODEL = "whisper-1"
++DEFAULT_TTS_MODEL = "tts-1"
++DEFAULT_TTS_VOICE = "alloy"
++
++
++
++@dataclass(frozen=True, slots=True)
++class RuntimeSettings:
++    grand_wizard_env: str = DEFAULT_ENVIRONMENT
++    host: str = DEFAULT_HOST
++    port: int = DEFAULT_PORT
++    owner_token: str = field(default="", repr=False)
++    firebase_project_id: str = ""
++    firebase_storage_bucket: str = ""
++    openai_api_key: str = field(default="", repr=False)
++    openai_transcription_model: str = DEFAULT_TRANSCRIPTION_MODEL
++    openai_tts_model: str = DEFAULT_TTS_MODEL
++    openai_tts_voice: str = DEFAULT_TTS_VOICE
++
++    @classmethod
++    def from_env(cls, env: Mapping[str, str] | None = None) -> "RuntimeSettings":
++        source = os.environ if env is None else env
++        grand_wizard_env = _read_text(source, "GRAND_WIZARD_ENV", DEFAULT_ENVIRONMENT).lower()
++        if grand_wizard_env not in SUPPORTED_ENVIRONMENTS:
++            raise ValueError("GRAND_WIZARD_ENV must be local or production")
++
++        return cls(
++            grand_wizard_env=grand_wizard_env,
++            host=_read_text(source, "GRAND_WIZARD_HOST", DEFAULT_HOST),
++            port=_read_port(source),
++            owner_token=_read_text(source, "GRAND_WIZARD_OWNER_TOKEN", ""),
++            firebase_project_id=_read_text(source, "FIREBASE_PROJECT_ID", ""),
++            firebase_storage_bucket=_read_text(source, "FIREBASE_STORAGE_BUCKET", ""),
++            openai_api_key=_read_text(source, "OPENAI_API_KEY", ""),
++            openai_transcription_model=_read_text(source, "OPENAI_TRANSCRIPTION_MODEL", DEFAULT_TRANSCRIPTION_MODEL),
++            openai_tts_model=_read_text(source, "OPENAI_TTS_MODEL", DEFAULT_TTS_MODEL),
++            openai_tts_voice=_read_text(source, "OPENAI_TTS_VOICE", DEFAULT_TTS_VOICE),
++        )
++
++    def with_server_overrides(self, host: str | None = None, port: int | None = None) -> "RuntimeSettings":
++        return replace(
++            self,
++            host=self.host if host is None else host,
++            port=self.port if port is None else _validate_port(port, "GRAND_WIZARD_PORT"),
++        )
++
++    @property
++    def owner_auth_configured(self) -> bool:
++        return bool(self.owner_token)
++
++    @property
++    def firebase_configured(self) -> bool:
++        return bool(self.firebase_project_id and self.firebase_storage_bucket)
++
++    @property
++    def openai_configured(self) -> bool:
++        return bool(self.openai_api_key)
++
++    def safe_config_payload(self) -> dict[str, object]:
++        return {
++            "environment": self.grand_wizard_env,
++            "host": self.host,
++            "port": self.port,
++            "owner_auth_configured": self.owner_auth_configured,
++            "firebase": self._firebase_readiness(),
++            "openai": self._openai_readiness(),
++        }
++
++    def health_payload(self) -> dict[str, object]:
++        return {
++            "ok": True,
++            "service": "grand-wizard-backend",
++            "environment": self.grand_wizard_env,
++            "readiness": {
++                "owner_auth_configured": self.owner_auth_configured,
++                "firebase": self._firebase_readiness(),
++                "openai": self._openai_readiness(),
++            },
++        }
++
++    def _firebase_readiness(self) -> dict[str, bool]:
++        return {
++            "project_id_configured": bool(self.firebase_project_id),
++            "storage_bucket_configured": bool(self.firebase_storage_bucket),
++            "ready": self.firebase_configured,
++        }
++
++    def _openai_readiness(self) -> dict[str, bool]:
++        return {
++            "api_key_configured": self.openai_configured,
++            "transcription_model_configured": bool(self.openai_transcription_model),
++            "tts_model_configured": bool(self.openai_tts_model),
++            "tts_voice_configured": bool(self.openai_tts_voice),
++            "ready": self.openai_configured,
++        }
++
++
++def _read_text(env: Mapping[str, str], name: str, default: str) -> str:
++    value = env.get(name)
++    if value is None:
++        return default
++    return value.strip()
++
++
++def _read_port(env: Mapping[str, str]) -> int:
++    raw = env.get("GRAND_WIZARD_PORT")
++    if raw is None or raw.strip() == "":
++        return DEFAULT_PORT
++    try:
++        port = int(raw)
++    except ValueError as exc:
++        raise ValueError("GRAND_WIZARD_PORT must be an integer") from exc
++    return _validate_port(port, "GRAND_WIZARD_PORT")
++
++
++def _validate_port(port: int, name: str) -> int:
++    if not 1 <= port <= 65535:
++        raise ValueError(f"{name} must be between 1 and 65535")
++    return port
+diff --git a/main.py b/main.py
+index b09f583..d25b408 100644
+--- a/main.py
++++ b/main.py
+@@ -14,7 +14,7 @@ initialize_app()
+     memory=options.MemoryOption.MB_512,
+ )
+ def api(req: https_fn.Request) -> https_fn.Response:
+-    response = route(req.method, req.path)
++    response = route(req.method, req.path, headers=req.headers)
+     return https_fn.Response(
+         response.body,
+         status=response.status.value,
+diff --git a/pyproject.toml b/pyproject.toml
+index bb70dcf..153d66a 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -8,7 +8,7 @@ requires-python = ">=3.11"
+ grand-wizard-backend = "grand_wizard_backend.__main__:main"
+ 
+ [tool.grand-wizard.commands]
+-dev = "python3 -m grand_wizard_backend --host 127.0.0.1 --port 8080"
++dev = "python3 -m grand_wizard_backend"
+ test = "python3 -m unittest discover -s tests"
+ smoke = "python3 -m grand_wizard_backend --smoke"
+ emulate = "firebase emulators:start --only functions --project demo-grand-wizard"
+diff --git a/tests/test_foundation.py b/tests/test_foundation.py
+index 0156a99..eb2746c 100644
+--- a/tests/test_foundation.py
++++ b/tests/test_foundation.py
+@@ -1,10 +1,14 @@
+ from __future__ import annotations
+ 
+ import json
++import importlib
+ from http.client import HTTPConnection
+ from http.server import ThreadingHTTPServer
+ from threading import Thread
++import sys
+ import unittest
++from unittest.mock import patch
++import types
+ 
+ from grand_wizard_backend.adapters import (
+     FirebaseAssetStore,
+@@ -30,6 +34,84 @@ from grand_wizard_backend.platforms import PlatformRegistry
+ from grand_wizard_backend.ports import NarrationRequest, TranscriptionRequest
+ from grand_wizard_backend.http_api import route
+ from grand_wizard_backend.server import make_handler
++from grand_wizard_backend.serialization import to_primitive
++from grand_wizard_backend.settings import RuntimeSettings
++
++
++class RuntimeSettingsTests(unittest.TestCase):
++    def test_defaults_with_no_env_keep_local_development_runnable(self) -> None:
++        settings = RuntimeSettings.from_env({})
++
++        self.assertEqual(settings.grand_wizard_env, "local")
++        self.assertEqual(settings.host, "127.0.0.1")
++        self.assertEqual(settings.port, 8080)
++        self.assertFalse(settings.owner_auth_configured)
++        self.assertFalse(settings.firebase_configured)
++        self.assertFalse(settings.openai_configured)
++        self.assertEqual(settings.openai_transcription_model, "whisper-1")
++        self.assertEqual(settings.openai_tts_model, "tts-1")
++        self.assertEqual(settings.openai_tts_voice, "alloy")
++
++    def test_cli_server_overrides_take_precedence_over_env_defaults(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_HOST": "env-host",
++                "GRAND_WIZARD_PORT": "7000",
++            }
++        ).with_server_overrides(host="cli-host", port=7001)
++
++        self.assertEqual(settings.host, "cli-host")
++        self.assertEqual(settings.port, 7001)
++
++    def test_explicit_env_parsing_supports_all_runtime_variables(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_ENV": "production",
++                "GRAND_WIZARD_HOST": "0.0.0.0",
++                "GRAND_WIZARD_PORT": "9090",
++                "GRAND_WIZARD_OWNER_TOKEN": "configured-test-token",
++                "FIREBASE_PROJECT_ID": "grand-wizard-test",
++                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
++                "OPENAI_API_KEY": "configured-openai-key",
++                "OPENAI_TRANSCRIPTION_MODEL": "gpt-4o-mini-transcribe",
++                "OPENAI_TTS_MODEL": "gpt-4o-mini-tts",
++                "OPENAI_TTS_VOICE": "ash",
++            }
++        )
++
++        self.assertEqual(settings.grand_wizard_env, "production")
++        self.assertEqual(settings.host, "0.0.0.0")
++        self.assertEqual(settings.port, 9090)
++        self.assertTrue(settings.owner_auth_configured)
++        self.assertTrue(settings.firebase_configured)
++        self.assertTrue(settings.openai_configured)
++        self.assertEqual(settings.firebase_project_id, "grand-wizard-test")
++        self.assertEqual(settings.firebase_storage_bucket, "grand-wizard-test.appspot.com")
++        self.assertEqual(settings.openai_transcription_model, "gpt-4o-mini-transcribe")
++        self.assertEqual(settings.openai_tts_model, "gpt-4o-mini-tts")
++        self.assertEqual(settings.openai_tts_voice, "ash")
++
++    def test_health_and_safe_config_payloads_do_not_include_secrets(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_OWNER_TOKEN": "configured-test-token",
++                "OPENAI_API_KEY": "configured-openai-key",
++            }
++        )
++
++        payload_text = json.dumps(
++            {
++                "health": settings.health_payload(),
++                "config": settings.safe_config_payload(),
++                "serialized": to_primitive(settings),
++                "repr": repr(settings),
++            },
++            sort_keys=True,
++        )
++        self.assertNotIn("configured-test-token", payload_text)
++        self.assertNotIn("configured-openai-key", payload_text)
++        self.assertIn('"owner_auth_configured": true', payload_text)
++        self.assertIn('"api_key_configured": true', payload_text)
+ 
+ 
+ class FoundationSmokeTests(unittest.TestCase):
+@@ -113,7 +195,8 @@ class FoundationSmokeTests(unittest.TestCase):
+ 
+ 
+     def test_http_backend_serves_health_and_sample_job_without_credentials(self) -> None:
+-        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler())
++        settings = RuntimeSettings.from_env({})
++        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(settings=settings))
+         thread = Thread(target=server.serve_forever, daemon=True)
+         thread.start()
+         try:
+@@ -121,7 +204,7 @@ class FoundationSmokeTests(unittest.TestCase):
+             connection.request("GET", "/health")
+             response = connection.getresponse()
+             self.assertEqual(response.status, 200)
+-            self.assertEqual(json.loads(response.read()), {"ok": True, "service": "grand-wizard-backend"})
++            self.assertEqual(json.loads(response.read()), settings.health_payload())
+ 
+             connection.request("POST", "/jobs/sample")
+             response = connection.getresponse()
+@@ -134,15 +217,123 @@ class FoundationSmokeTests(unittest.TestCase):
+             server.server_close()
+ 
+     def test_shared_http_router_supports_firebase_function_paths_and_cors(self) -> None:
+-        health = route("GET", "/api/health")
++        settings = RuntimeSettings.from_env({})
++        health = route("GET", "/api/health", settings=settings)
+         self.assertEqual(health.status.value, 200)
+-        self.assertEqual(json.loads(health.body), {"ok": True, "service": "grand-wizard-backend"})
++        self.assertEqual(json.loads(health.body), settings.health_payload())
+         self.assertEqual(health.headers["Access-Control-Allow-Origin"], "*")
+ 
+-        preflight = route("OPTIONS", "/api/jobs/sample")
++        preflight = route("OPTIONS", "/api/jobs/sample", settings=settings)
+         self.assertEqual(preflight.status.value, 204)
+         self.assertEqual(preflight.headers["Access-Control-Allow-Methods"], "GET,POST,OPTIONS")
+ 
++    def test_sample_job_requires_owner_auth_when_token_configured(self) -> None:
++        settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"})
++
++        response = route("POST", "/jobs/sample", settings=settings)
++
++        self.assertEqual(response.status.value, 401)
++        body = response.body.decode()
++        self.assertIn("owner authentication required", body)
++        self.assertNotIn("configured-test-token", body)
++
++    def test_sample_job_accepts_bearer_and_owner_token_header(self) -> None:
++        settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"})
++
++        bearer = route(
++            "POST",
++            "/jobs/sample",
++            headers={"Authorization": "Bearer configured-test-token"},
++            settings=settings,
++        )
++        header = route(
++            "POST",
++            "/jobs/sample",
++            headers={"X-Grand-Wizard-Owner-Token": "configured-test-token"},
++            settings=settings,
++        )
++
++        self.assertEqual(bearer.status.value, 201)
++        self.assertEqual(header.status.value, 201)
++        self.assertEqual(json.loads(bearer.body)["state"], ClipJobState.DELIVERED.value)
++        self.assertEqual(json.loads(header.body)["state"], ClipJobState.DELIVERED.value)
++
++    def test_local_server_auth_behavior_matches_shared_router(self) -> None:
++        settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"})
++        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(settings=settings))
++        thread = Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        try:
++            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
++            connection.request("POST", "/jobs/sample")
++            server_response = connection.getresponse()
++            server_payload = server_response.read()
++
++            router_response = route("POST", "/jobs/sample", settings=settings)
++
++            self.assertEqual(server_response.status, router_response.status.value)
++            self.assertEqual(server_payload, router_response.body)
++        finally:
++            server.shutdown()
++            server.server_close()
++
++
++class FirebaseEntrypointTests(unittest.TestCase):
++    def test_firebase_function_entrypoint_loads_and_uses_shared_router_auth(self) -> None:
++        initialized = []
++
++        class FakeResponse:
++            def __init__(self, body: bytes, status: int, headers: dict[str, str]) -> None:
++                self.body = body
++                self.status = status
++                self.headers = headers
++
++        firebase_admin = types.ModuleType("firebase_admin")
++        firebase_admin.initialize_app = lambda: initialized.append(True)
++
++        firebase_functions = types.ModuleType("firebase_functions")
++        firebase_functions.options = types.SimpleNamespace(
++            MemoryOption=types.SimpleNamespace(MB_512="512MiB")
++        )
++        firebase_functions.https_fn = types.SimpleNamespace(
++            Request=object,
++            Response=FakeResponse,
++            on_request=lambda **_: lambda handler: handler,
++        )
++
++        previous_main = sys.modules.pop("main", None)
++        module_names = ("firebase_admin", "firebase_functions")
++        previous_modules = {name: sys.modules.get(name) for name in module_names}
++        try:
++            sys.modules["firebase_admin"] = firebase_admin
++            sys.modules["firebase_functions"] = firebase_functions
++            with patch.dict("os.environ", {"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"}, clear=True):
++                main_module = importlib.import_module("main")
++
++                rejected = main_module.api(types.SimpleNamespace(method="POST", path="/jobs/sample", headers={}))
++                accepted = main_module.api(
++                    types.SimpleNamespace(
++                        method="POST",
++                        path="/jobs/sample",
++                        headers={"Authorization": "Bearer configured-test-token"},
++                    )
++                )
++
++            self.assertTrue(initialized)
++            self.assertEqual(rejected.status, 401)
++            self.assertEqual(accepted.status, 201)
++            self.assertEqual(json.loads(accepted.body)["state"], ClipJobState.DELIVERED.value)
++        finally:
++            sys.modules.pop("main", None)
++            if previous_main is not None:
++                sys.modules["main"] = previous_main
++            for name, module in previous_modules.items():
++                if module is None:
++                    sys.modules.pop(name, None)
++                else:
++                    sys.modules[name] = module
++
++
+ class FirebaseBoundaryTests(unittest.TestCase):
+     def test_firestore_boundary_saves_serialized_job_and_decodes_loaded_snapshot(self) -> None:
+         client = RecordingFirestoreClient()
