@@ -1,0 +1,13 @@
+{
+	"defaultBranch": "main",
+	"maxWorkers": 4,
+	"gateTimeoutSec": 900,
+	"linkNodeModules": true,
+	"gates": [],
+	"scout": {
+		"enabled": true,
+		"model": "smol",
+		"cooldownMin": 30,
+		"maxOpen": 12
+	}
+}

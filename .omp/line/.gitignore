@@ -1,0 +1,3 @@
+state.db*
+worktrees/
+cargo-target/
