@@ -57,6 +57,21 @@ class JobHttpApiTests(unittest.TestCase):
         self.pipeline = build_local_pipeline()
         self.pipeline_factory = lambda: self.pipeline
 
+    def advance_to_delivered(self, job_id: str, prefix: str = "") -> dict[str, object]:
+        job: dict[str, object] = {"state": None}
+        while job["state"] != ClipJobState.DELIVERED.value:
+            response = route(
+                "POST",
+                f"{prefix}/jobs/{job_id}/advance",
+                self.pipeline_factory,
+                AUTH_HEADERS,
+                self.settings,
+                body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}),
+            )
+            self.assertEqual(response.status.value, 200)
+            job = json.loads(response.body)
+        return job
+
     def test_create_get_and_delivery_routes_share_local_job_state(self) -> None:
         create = route(
             "POST",
@@ -74,20 +89,22 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertEqual(created["source"]["filename"], "raw-gameplay.mp4")
         self.assertEqual(created["source"]["duration_ms"], 90_000)
         self.assertEqual(created["source"]["content_type"], "video/mp4")
-        self.assertEqual(created["state"], ClipJobState.DELIVERED.value)
-        platform_text = created["highlight_text_outputs"][0]["by_platform"]
-        self.assertEqual(tuple(platform_text.keys()), ("tiktok",))
+        self.assertEqual(created["state"], ClipJobState.CREATED.value)
 
         job_id = created["job_id"]
+        delivered = self.advance_to_delivered(job_id)
+        platform_text = delivered["highlight_text_outputs"][0]["by_platform"]
+        self.assertEqual(tuple(platform_text.keys()), ("tiktok",))
+
         state = route("GET", f"/jobs/{job_id}", self.pipeline_factory, AUTH_HEADERS, self.settings)
         delivery = route("GET", f"/jobs/{job_id}/delivery", self.pipeline_factory, AUTH_HEADERS, self.settings)
 
         self.assertEqual(state.status.value, 200)
-        self.assertEqual(json.loads(state.body), created)
+        self.assertEqual(json.loads(state.body), delivered)
         self.assertEqual(delivery.status.value, 200)
         manifest = json.loads(delivery.body)
-        self.assertEqual(manifest, created["delivery"])
-        self.assertEqual(manifest["clip_assets"][0]["source_range"], created["highlights"][0]["source_range"])
+        self.assertEqual(manifest, delivered["delivery"])
+        self.assertEqual(manifest["clip_assets"][0]["source_range"], delivered["highlights"][0]["source_range"])
 
     def test_create_upload_session_returns_local_instructions_and_job_source_uri(self) -> None:
         upload = route(
@@ -245,10 +262,11 @@ class JobHttpApiTests(unittest.TestCase):
         create = route("POST", "/jobs", self.pipeline_factory, settings=self.settings, body=json.dumps(create_payload()))
         state = route("GET", "/jobs/job-any", self.pipeline_factory, settings=self.settings)
         delivery = route("GET", "/jobs/job-any/delivery", self.pipeline_factory, settings=self.settings)
+        advance = route("POST", "/jobs/job-any/advance", self.pipeline_factory, settings=self.settings)
         sample = route("POST", "/jobs/sample", self.pipeline_factory, settings=self.settings)
 
         self.assertEqual(health.status.value, 200)
-        for response in (upload, create, state, delivery, sample):
+        for response in (upload, create, state, delivery, advance, sample):
             self.assertEqual(response.status.value, 401)
             self.assertEqual(json.loads(response.body), {"error": "owner authentication required"})
             self.assertNotIn(OWNER_TOKEN, response.body.decode())
@@ -263,6 +281,7 @@ class JobHttpApiTests(unittest.TestCase):
             body=json.dumps(create_payload(filename="firebase-path.mp4")),
         )
         job_id = json.loads(create.body)["job_id"]
+        delivered = self.advance_to_delivered(job_id, prefix="/api")
 
         state = route("GET", f"/api/jobs/{job_id}", self.pipeline_factory, AUTH_HEADERS, self.settings)
         delivery = route("GET", f"/api/jobs/{job_id}/delivery", self.pipeline_factory, AUTH_HEADERS, self.settings)
@@ -270,6 +289,7 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertEqual(create.status.value, 201)
         self.assertEqual(state.status.value, 200)
         self.assertEqual(delivery.status.value, 200)
+        self.assertEqual(json.loads(state.body), delivered)
         self.assertEqual(json.loads(state.body)["source"]["filename"], "firebase-path.mp4")
 
     def test_local_http_server_keeps_job_store_across_create_get_delivery_requests(self) -> None:
@@ -288,6 +308,20 @@ class JobHttpApiTests(unittest.TestCase):
             created = json.loads(create_response.read())
             create_connection.close()
 
+            delivered = {"state": None}
+            while delivered["state"] != ClipJobState.DELIVERED.value:
+                advance_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                advance_connection.request(
+                    "POST",
+                    f"/jobs/{created['job_id']}/advance",
+                    body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}),
+                    headers={**AUTH_HEADERS, "Content-Type": "application/json"},
+                )
+                advance_response = advance_connection.getresponse()
+                delivered = json.loads(advance_response.read())
+                advance_connection.close()
+                self.assertEqual(advance_response.status, 200)
+
             state_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
             state_connection.request("GET", f"/jobs/{created['job_id']}", headers=AUTH_HEADERS)
             state_response = state_connection.getresponse()
@@ -304,7 +338,7 @@ class JobHttpApiTests(unittest.TestCase):
             self.assertEqual(state_response.status, 200)
             self.assertEqual(delivery_response.status, 200)
             self.assertEqual(state_payload["source"]["filename"], "server-persisted.mp4")
-            self.assertEqual(delivery_payload, state_payload["delivery"])
+            self.assertEqual(delivery_payload, delivered["delivery"])
         finally:
             server.shutdown()
             server.server_close()

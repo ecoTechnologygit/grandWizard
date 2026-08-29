@@ -83,74 +83,80 @@ class ClipPipeline:
     def job_store(self) -> JobStateStore:
         return self._components.job_store
 
-    def run(self, request: ClipJobCreateRequest) -> ClipJob:
+    def create(self, request: ClipJobCreateRequest) -> ClipJob:
         job = self._new_job(request)
         self._components.job_store.save(job)
+        return job
+
+    def run(self, request: ClipJobCreateRequest) -> ClipJob:
+        job = self.create(request)
+        while job.state not in (ClipJobState.DELIVERED, ClipJobState.FAILED):
+            job = self.advance(job.job_id, platform_ids=request.platform_ids)
+        return job
+
+    def advance(self, job_id: ClipJobId, *, platform_ids: tuple[PlatformId, ...] = ()) -> ClipJob:
+        job = self._components.job_store.get(job_id)
+        if job.state in (ClipJobState.DELIVERED, ClipJobState.FAILED):
+            return job
         try:
-            job = job.transition(ClipJobState.VIDEO_INGESTED)
-            self._components.job_store.save(job)
-
-            audio_result = self._components.media_processor.extract_audio(
-                AudioExtractionRequest(job_id=job.job_id, owner_id=job.owner_id, source=job.source)
-            )
-            job = job.transition(ClipJobState.AUDIO_EXTRACTED, audio_batches=audio_result.batches)
-            self._components.job_store.save(job)
-
-            transcription_result = self._components.transcriber.transcribe(
-                TranscriptionRequest(job_id=job.job_id, audio_batches=job.audio_batches)
-            )
-            job = job.transition(
-                ClipJobState.TRANSCRIBED,
-                transcript_segments=transcription_result.segments,
-            )
-            self._components.job_store.save(job)
-
-            highlight_result = self._components.highlight_selector.select(
-                HighlightSelectionRequest(
-                    job_id=job.job_id,
-                    source=job.source,
-                    transcript_segments=job.transcript_segments,
+            if job.state is ClipJobState.CREATED:
+                job = job.transition(ClipJobState.VIDEO_INGESTED)
+            elif job.state is ClipJobState.VIDEO_INGESTED:
+                audio_result = self._components.media_processor.extract_audio(
+                    AudioExtractionRequest(job_id=job.job_id, owner_id=job.owner_id, source=job.source)
                 )
-            )
-            job = job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlight_result.highlights)
-            self._components.job_store.save(job)
-
-            clips = tuple(
-                self._components.media_processor.render_clip(
-                    ClipRenderRequest(
+                job = job.transition(ClipJobState.AUDIO_EXTRACTED, audio_batches=audio_result.batches)
+            elif job.state is ClipJobState.AUDIO_EXTRACTED:
+                transcription_result = self._components.transcriber.transcribe(
+                    TranscriptionRequest(job_id=job.job_id, audio_batches=job.audio_batches)
+                )
+                job = job.transition(
+                    ClipJobState.TRANSCRIBED,
+                    transcript_segments=transcription_result.segments,
+                )
+            elif job.state is ClipJobState.TRANSCRIBED:
+                highlight_result = self._components.highlight_selector.select(
+                    HighlightSelectionRequest(
                         job_id=job.job_id,
-                        owner_id=job.owner_id,
                         source=job.source,
-                        highlight=highlight,
+                        transcript_segments=job.transcript_segments,
                     )
                 )
-                for highlight in job.highlights
-            )
-            job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=clips)
-            self._components.job_store.save(job)
-
-            narrated_clips = tuple(self._attach_narration(job, clip) for clip in job.rendered_clips)
-            job = job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=narrated_clips)
-            self._components.job_store.save(job)
-
-            text_result = self._components.text_generator.generate(
-                TextGenerationRequest(
-                    job_id=job.job_id,
-                    source=job.source,
-                    transcript_segments=job.transcript_segments,
-                    highlights=job.highlights,
-                    platform_configs=self._platform_configs_for(request),
+                job = job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlight_result.highlights)
+            elif job.state is ClipJobState.HIGHLIGHTS_SELECTED:
+                clips = tuple(
+                    self._components.media_processor.render_clip(
+                        ClipRenderRequest(
+                            job_id=job.job_id,
+                            owner_id=job.owner_id,
+                            source=job.source,
+                            highlight=highlight,
+                        )
+                    )
+                    for highlight in job.highlights
                 )
-            )
-            job = job.transition(
-                ClipJobState.TEXT_OUTPUTS_GENERATED,
-                full_text_output=text_result.full_text_output,
-                highlight_text_outputs=text_result.highlight_text_outputs,
-            )
-            self._components.job_store.save(job)
-
-            delivery = self._components.delivery.deliver(job)
-            job = job.transition(ClipJobState.DELIVERED, delivery=delivery)
+                job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=clips)
+            elif job.state is ClipJobState.CLIPS_RENDERED:
+                narrated_clips = tuple(self._attach_narration(job, clip) for clip in job.rendered_clips)
+                job = job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=narrated_clips)
+            elif job.state is ClipJobState.NARRATION_ATTACHED:
+                text_result = self._components.text_generator.generate(
+                    TextGenerationRequest(
+                        job_id=job.job_id,
+                        source=job.source,
+                        transcript_segments=job.transcript_segments,
+                        highlights=job.highlights,
+                        platform_configs=self._platform_configs_for_ids(platform_ids),
+                    )
+                )
+                job = job.transition(
+                    ClipJobState.TEXT_OUTPUTS_GENERATED,
+                    full_text_output=text_result.full_text_output,
+                    highlight_text_outputs=text_result.highlight_text_outputs,
+                )
+            elif job.state is ClipJobState.TEXT_OUTPUTS_GENERATED:
+                delivery = self._components.delivery.deliver(job)
+                job = job.transition(ClipJobState.DELIVERED, delivery=delivery)
             self._components.job_store.save(job)
             return job
         except Exception as exc:
@@ -158,11 +164,11 @@ class ClipPipeline:
             self._components.job_store.save(failed_job)
             raise
 
-    def _platform_configs_for(self, request: ClipJobCreateRequest):
-        if not request.platform_ids:
+    def _platform_configs_for_ids(self, platform_ids: tuple[PlatformId, ...]):
+        if not platform_ids:
             return self._components.platform_registry.configs()
         try:
-            return tuple(self._components.platform_registry.get(platform_id) for platform_id in request.platform_ids)
+            return tuple(self._components.platform_registry.get(platform_id) for platform_id in platform_ids)
         except KeyError as exc:
             missing = exc.args[0]
             if isinstance(missing, PlatformId):

@@ -84,10 +84,12 @@ def route(
     if normalized_method == "POST" and normalized_path == "/jobs/sample":
         return _run_sample_job(make_pipeline)
 
-    job_id, delivery_requested = _match_job_route(normalized_path)
-    if normalized_method == "GET" and job_id and delivery_requested:
+    job_id, job_action = _match_job_route(normalized_path)
+    if normalized_method == "POST" and job_id and job_action == "advance":
+        return _advance_job(make_pipeline, job_id, body)
+    if normalized_method == "GET" and job_id and job_action == "delivery":
         return _get_job_delivery(make_pipeline, job_id)
-    if normalized_method == "GET" and job_id:
+    if normalized_method == "GET" and job_id and job_action is None:
         return _get_job(make_pipeline, job_id)
 
     return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -132,7 +134,7 @@ def _create_job(pipeline_factory: Callable[[], ClipPipeline], body: bytes | str 
         return request_payload
     try:
         request = _create_request_from_payload(request_payload)
-        job = pipeline_factory().run(request)
+        job = pipeline_factory().create(request)
     except RuntimeConfigurationError as exc:
         return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
     except (KeyError, TypeError, ValueError) as exc:
@@ -140,6 +142,28 @@ def _create_job(pipeline_factory: Callable[[], ClipPipeline], body: bytes | str 
     except Exception:
         return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job processing failed"})
     return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(ClipJobCreateResponse(job).job))
+
+def _advance_job(pipeline_factory: Callable[[], ClipPipeline], job_id: str, body: bytes | str | None) -> HttpJsonResponse:
+    request_payload: Mapping[str, object] = {}
+    if body not in (None, b"", ""):
+        parsed_payload = _json_payload(body)
+        if isinstance(parsed_payload, HttpJsonResponse):
+            return parsed_payload
+        request_payload = parsed_payload
+    unknown_fields = sorted(str(key) for key in request_payload if key not in {"platform_ids", "platform_config_selection"})
+    if unknown_fields:
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": f"unsupported advance request field {unknown_fields[0]}"})
+    if request_payload.get("platform_config_selection") not in (None, "default"):
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "platform_config_selection must be default when provided"})
+    try:
+        job = pipeline_factory().advance(ClipJobId(job_id), platform_ids=_platform_ids(request_payload.get("platform_ids", ())))
+    except RuntimeConfigurationError as exc:
+        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+    except (KeyError, TypeError, ValueError) as exc:
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": _safe_message(exc)})
+    except Exception:
+        return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job processing failed"})
+    return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobStateResponse(job).job))
 
 
 def _run_sample_job(pipeline_factory: Callable[[], ClipPipeline]) -> HttpJsonResponse:
@@ -274,13 +298,15 @@ def _default_upload_session_factory(settings: RuntimeSettings) -> Callable[[], R
     return upload_session_creator_factory(settings)
 
 
-def _match_job_route(path: str) -> tuple[str | None, bool]:
+def _match_job_route(path: str) -> tuple[str | None, str | None]:
     parts = tuple(part for part in path.split("/") if part)
     if len(parts) == 2 and parts[0] == "jobs":
-        return parts[1], False
+        return parts[1], None
     if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "delivery":
-        return parts[1], True
-    return None, False
+        return parts[1], "delivery"
+    if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "advance":
+        return parts[1], "advance"
+    return None, None
 
 
 def _safe_browser_origin(value: str) -> str | None:

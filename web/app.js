@@ -7,7 +7,7 @@
     ownerId: "grandWizard.ownerId"
   };
 
-  var STEP_ORDER = ["upload-session", "direct-upload", "job-create", "delivery-fetch"];
+  var STEP_ORDER = ["upload-session", "direct-upload", "job-create", "job-process", "delivery-fetch"];
 
   function ConsoleError(stage, message, status) {
     this.name = "ConsoleError";
@@ -126,6 +126,7 @@
     var defaults = {
       "upload-session": "Upload session creation failed.",
       "job-create": "Clip job creation failed.",
+      "job-process": "Clip job processing failed.",
       "delivery-fetch": "Delivery fetch failed."
     };
     return safeApiMessage(payload, defaults[stage] || "Request failed.");
@@ -182,6 +183,21 @@
     });
   }
 
+  function advanceJobUntilDelivered(fetchImpl, backendUrl, headers, job, advancePayload, progress) {
+    function advance(currentJob) {
+      if (currentJob && currentJob.state === "delivered") {
+        return currentJob;
+      }
+      progress("job-process", "active");
+      return callJson(fetchImpl, backendUrl + "/jobs/" + encodeURIComponent(currentJob.job_id) + "/advance", {
+        method: "POST",
+        headers: headers,
+        body: JSON.stringify(advancePayload)
+      }, "job-process").then(advance);
+    }
+    return advance(job);
+  }
+
   function runWorkflow(options) {
     assertConfigured(options);
     assertVideoFile(options.file);
@@ -227,6 +243,14 @@
       .then(function (payload) {
         job = payload;
         progress("job-create", "done");
+        return advanceJobUntilDelivered(fetchImpl, backendUrl, headers, job, {
+          platform_ids: options.platformIds,
+          platform_config_selection: "default"
+        }, progress);
+      })
+      .then(function (payload) {
+        job = payload;
+        progress("job-process", "done");
         progress("delivery-fetch", "active");
         return callJson(fetchImpl, backendUrl + "/jobs/" + encodeURIComponent(job.job_id) + "/delivery", {
           method: "GET",
@@ -246,6 +270,7 @@
       "upload-session": "upload session creation",
       "direct-upload": "direct Storage upload",
       "job-create": "clip job creation",
+      "job-process": "clip job processing",
       "delivery-fetch": "delivery fetch"
     };
     return labels[stage] || "request";

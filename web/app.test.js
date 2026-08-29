@@ -56,6 +56,7 @@ async function testPayloadBuilders() {
 async function testWorkflowContract() {
   const calls = [];
   const file = makeFile();
+  let advanceCalls = 0;
   const fetchImpl = async (url, options) => {
     calls.push({ url, options });
     if (url.endsWith("/uploads")) {
@@ -82,7 +83,17 @@ async function testWorkflowContract() {
       return response(201, {
         job_id: "job-123",
         owner_id: "owner-browser",
-        state: "delivered",
+        state: "created",
+        source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
+        highlights: [{ highlight_id: "highlight-1", title: "Opening hook", reason: "Strong first beat", source_range: { start_ms: 1000, end_ms: 9000 } }]
+      });
+    }
+    if (url.endsWith("/jobs/job-123/advance")) {
+      advanceCalls += 1;
+      return response(200, {
+        job_id: "job-123",
+        owner_id: "owner-browser",
+        state: advanceCalls === 1 ? "transcribed" : "delivered",
         source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
         highlights: [{ highlight_id: "highlight-1", title: "Opening hook", reason: "Strong first beat", source_range: { start_ms: 1000, end_ms: 9000 } }]
       });
@@ -110,7 +121,7 @@ async function testWorkflowContract() {
 
   assert.equal(result.job.job_id, "job-123");
   assert.equal(result.delivery.full_text_output.summary, "Tight summary");
-  assert.equal(calls.length, 4);
+  assert.equal(calls.length, 6);
 
   const uploadSession = calls[0];
   assert.equal(uploadSession.url, "https://backend.example/uploads");
@@ -139,8 +150,13 @@ async function testWorkflowContract() {
   assert.equal(jobBody.source_uri, "gs://grand-wizard-uploads/owner-browser/match-film.mov");
   assert.deepEqual(jobBody.platform_ids, ["tiktok", "youtube_shorts"]);
 
-  assert.equal(calls[3].url, "https://backend.example/jobs/job-123/delivery");
-  assert.equal(calls[3].options.method, "GET");
+  const firstAdvance = calls[3];
+  assert.equal(firstAdvance.url, "https://backend.example/jobs/job-123/advance");
+  assert.equal(firstAdvance.options.method, "POST");
+  assert.deepEqual(JSON.parse(firstAdvance.options.body).platform_ids, ["tiktok", "youtube_shorts"]);
+  assert.equal(calls[4].url, "https://backend.example/jobs/job-123/advance");
+  assert.equal(calls[5].url, "https://backend.example/jobs/job-123/delivery");
+  assert.equal(calls[5].options.method, "GET");
 }
 
 async function testSafeErrorStages() {
@@ -181,6 +197,21 @@ async function testSafeErrorStages() {
     }
   })));
 
+  await rejectsStage("job-process", () => app.runWorkflow(Object.assign({}, base, {
+    fetchImpl: async (url) => {
+      if (url.endsWith("/uploads")) {
+        return response(201, { source_uri: "gs://bucket/raw.mov", filename: "raw.mov", content_type: "video/quicktime", upload: { method: "PUT", url: "https://storage.example/session", headers: {} } });
+      }
+      if (url === "https://storage.example/session") {
+        return response(200);
+      }
+      if (url.endsWith("/jobs")) {
+        return response(201, { job_id: "job-advance", state: "created" });
+      }
+      return response(500, { error: "job processing failed" });
+    }
+  })));
+
   await rejectsStage("delivery-fetch", () => app.runWorkflow(Object.assign({}, base, {
     fetchImpl: async (url) => {
       if (url.endsWith("/uploads")) {
@@ -190,7 +221,7 @@ async function testSafeErrorStages() {
         return response(200);
       }
       if (url.endsWith("/jobs")) {
-        return response(201, { job_id: "job-500" });
+        return response(201, { job_id: "job-500", state: "delivered" });
       }
       return response(503, { error: "runtime configuration error", message: "delivery unavailable" });
     }
