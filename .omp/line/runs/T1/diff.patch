@@ -1,0 +1,1681 @@
+46ce585 T1: ignore Python bytecode
+e3fbeb2 T1: add backend foundation
+
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..43ae0e2
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,2 @@
++__pycache__/
++*.py[cod]
+diff --git a/.omp/line/context/decisions.md b/.omp/line/context/decisions.md
+index c77e444..5cb8f28 100644
+--- a/.omp/line/context/decisions.md
++++ b/.omp/line/context/decisions.md
+@@ -2,3 +2,4 @@
+ 
+ Append-only, one line each: `T<id> — <decision> — <why>`.
+ 
++T1 — Use a Python standard-library backend foundation — keeps the first private clipper scaffold runnable and testable without dependency installation or external credentials.
+diff --git a/.omp/line/context/repo-map.md b/.omp/line/context/repo-map.md
+index 0217d02..fed0e17 100644
+--- a/.omp/line/context/repo-map.md
++++ b/.omp/line/context/repo-map.md
+@@ -3,4 +3,13 @@
+ Entry points, key modules, where things live. Orchestrator: fill this on first run,
+ refresh when structure shifts. Keep under ~150 lines.
+ 
+-- (not mapped yet)
++- `Makefile` — root commands: `make dev` starts the local backend, `make test` runs focused deterministic tests, `make smoke` runs the local end-to-end pipeline once.
++- `pyproject.toml` — project metadata and discoverable command strings for dev/test/smoke.
++- `grand_wizard_backend/domain.py` — typed media/job/transcript/highlight/rendered-asset/platform-text/delivery contracts and workflow states.
++- `grand_wizard_backend/ports.py` — concrete request/response types plus ports for Firebase state/storage, media processing, transcription, narration, text generation, and delivery.
++- `grand_wizard_backend/adapters.py` — deterministic local adapters for development/tests plus injected-client Firebase Firestore/Storage and OpenAI Whisper/TTS boundary adapters.
++- `grand_wizard_backend/platforms.py` — config registry for platform-specific prompt/caption constraints; adding a platform is a config addition.
++- `grand_wizard_backend/pipeline.py` — orchestrates ingest → audio batches → transcription → highlights → clipping → narration → text outputs → delivery.
++- `grand_wizard_backend/server.py` and `grand_wizard_backend/__main__.py` — HTTP service entry point (`/health`, `/jobs/sample`) and CLI smoke path.
++- `tests/test_foundation.py` — focused deterministic foundation tests covering workflow transitions, platform config extension, Firebase/OpenAI boundaries, and local HTTP startup.
++- `clients/ios/` — reserved integration root for the future private iPhone/TestFlight client.
+diff --git a/.omp/line/runs/T1/decision.md b/.omp/line/runs/T1/decision.md
+new file mode 100644
+index 0000000..56eab00
+--- /dev/null
++++ b/.omp/line/runs/T1/decision.md
+@@ -0,0 +1,19 @@
++# Decision
++
++Use a small Python standard-library backend foundation instead of introducing a framework or external dependency stack in the first scaffold.
++
++## Why
++- The task requires the repo to be runnable and testable without OpenAI, Firebase, or media-processing credentials; standard-library Python keeps local startup deterministic on the assigned workstation.
++- Typed dataclasses, enums, and protocols establish the core contracts now without binding future media/OpenAI/Firebase implementations to a speculative framework.
++- The pipeline is direct and stateful at the job boundary, matching the vision's need for clear, retryable production job stages.
++- Platform text generation is driven by `PlatformTextConfig` in a registry so a new destination can be added by configuration/prompt description without changing the pipeline contract.
++
++## Tradeoffs
++- The HTTP surface is intentionally minimal (`/health`, `/jobs/sample`) because the acceptance criteria are foundation and local smoke behavior, not a full upload API.
++- Local media/transcription/narration/text adapters are deterministic development adapters. Real Firebase and OpenAI paths are represented as injected-client boundary adapters, not wired as silent fallbacks.
++- Asset bytes are kept in memory for local development tests; durable local disk storage can be added when real upload/download flows need it.
++
++## Alternatives rejected
++- FastAPI or another web framework: useful later, but unnecessary dependency installation for this foundation.
++- A TypeScript service: viable, but would require a package manager/toolchain before any domain behavior could run in this empty repo.
++- Prose-only contracts: rejected because the card explicitly requires real typed code and deterministic tests.
+diff --git a/.omp/line/runs/T1/handoff.md b/.omp/line/runs/T1/handoff.md
+new file mode 100644
+index 0000000..603e1c6
+--- /dev/null
++++ b/.omp/line/runs/T1/handoff.md
+@@ -0,0 +1,10 @@
++# Handoff
++
++- Root commands are `make dev`, `make test`, and `make smoke`; they use `python3` and no external credentials.
++- `ClipJobState` in `grand_wizard_backend/domain.py` is the source of truth for workflow order.
++- `ClipPipeline.run` persists after every stage and fails jobs explicitly before re-raising errors.
++- Local deterministic adapters are only constructed by `build_local_pipeline`; production clients should be injected through `PipelineComponents`.
++- Firebase boundaries live in `adapters.py` as Firestore/Storage-shaped adapters and are covered with recording clients.
++- OpenAI Whisper/TTS boundaries also live in `adapters.py`; they require injected clients and are not used as local fallbacks.
++- Add platforms by appending `PlatformTextConfig` entries to the registry, not by branching in the pipeline.
++- `clients/ios/` is only a reserved integration root; no iPhone client behavior exists yet.
+diff --git a/.omp/line/runs/T1/plan.md b/.omp/line/runs/T1/plan.md
+new file mode 100644
+index 0000000..2f3c6c6
+--- /dev/null
++++ b/.omp/line/runs/T1/plan.md
+@@ -0,0 +1,21 @@
++# Plan
++
++## Approach
++- Build a small standard-library Python backend package under `grand_wizard_backend` so the repo is runnable and testable without dependency installation.
++- Define core typed domain contracts for media identifiers, clip job lifecycle, timestamped transcripts/highlights, rendered assets, and platform text artifacts.
++- Implement concrete boundaries for job state/assets, media processing, transcription, narration, and text generation, with deterministic local adapters selected only by local development configuration.
++- Provide a local pipeline smoke path that runs the full workflow from ingest through delivery and exposes it through the backend HTTP entry point.
++- Add root entry points (`Makefile`, `pyproject.toml`) and reserve a future iPhone/TestFlight client directory.
++- Update `.omp/line/context/repo-map.md` after the scaffold exists.
++
++## Files to touch
++- `pyproject.toml`, `Makefile`
++- `grand_wizard_backend/**`
++- `clients/ios/.gitkeep`
++- `tests/**`
++- `.omp/line/context/repo-map.md`
++- `.omp/line/runs/T1/{plan,decision,handoff}.md`
++
++## Test plan
++- Run the focused deterministic foundation tests with `python3 -m unittest discover -s tests`.
++- Run the local dev/start smoke path with `python3 -m grand_wizard_backend --smoke` to verify the backend can execute without OpenAI/Firebase/media credentials.
+diff --git a/Makefile b/Makefile
+new file mode 100644
+index 0000000..529ba36
+--- /dev/null
++++ b/Makefile
+@@ -0,0 +1,10 @@
++.PHONY: dev test smoke
++
++dev:
++	python3 -m grand_wizard_backend --host 127.0.0.1 --port 8080
++
++test:
++	python3 -m unittest discover -s tests
++
++smoke:
++	python3 -m grand_wizard_backend --smoke
+diff --git a/clients/ios/.gitkeep b/clients/ios/.gitkeep
+new file mode 100644
+index 0000000..e69de29
+diff --git a/grand_wizard_backend/__init__.py b/grand_wizard_backend/__init__.py
+new file mode 100644
+index 0000000..3efb90e
+--- /dev/null
++++ b/grand_wizard_backend/__init__.py
+@@ -0,0 +1,5 @@
++"""Grand Wizard private AI clipper backend foundation."""
++
++from .pipeline import build_local_pipeline
++
++__all__ = ["build_local_pipeline"]
+diff --git a/grand_wizard_backend/__main__.py b/grand_wizard_backend/__main__.py
+new file mode 100644
+index 0000000..22c9a2d
+--- /dev/null
++++ b/grand_wizard_backend/__main__.py
+@@ -0,0 +1,26 @@
++from __future__ import annotations
++
++import argparse
++import json
++
++from .serialization import to_primitive
++from .server import run_local_smoke, serve
++
++
++def main() -> None:
++    parser = argparse.ArgumentParser(description="Grand Wizard backend service")
++    parser.add_argument("--host", default="127.0.0.1", help="interface for the local backend service")
++    parser.add_argument("--port", default=8080, type=int, help="port for the local backend service")
++    parser.add_argument("--smoke", action="store_true", help="run the deterministic local pipeline once and print the job")
++    args = parser.parse_args()
++
++    if args.smoke:
++        job = run_local_smoke()
++        print(json.dumps(to_primitive(job), indent=2, sort_keys=True))
++        return
++
++    serve(args.host, args.port)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/grand_wizard_backend/adapters.py b/grand_wizard_backend/adapters.py
+new file mode 100644
+index 0000000..2475abd
+--- /dev/null
++++ b/grand_wizard_backend/adapters.py
+@@ -0,0 +1,357 @@
++from __future__ import annotations
++
++from dataclasses import replace
++from io import BytesIO
++from typing import Any, Callable
++
++from .domain import (
++    AudioBatch,
++    ClipJob,
++    ClipJobId,
++    DeliveryManifest,
++    FullTextOutputArtifact,
++    HighlightId,
++    HighlightRange,
++    HighlightTextOutputArtifact,
++    MediaAssetId,
++    PlatformHighlightText,
++    RenderedClipAsset,
++    TimestampRange,
++    TranscriptSegment,
++    TranscriptSegmentId,
++)
++from .ports import (
++    AssetStore,
++    AttachNarrationRequest,
++    AudioExtractionRequest,
++    AudioExtractionResult,
++    ClipRenderRequest,
++    HighlightSelectionRequest,
++    HighlightSelectionResult,
++    NarrationRequest,
++    NarrationResult,
++    TextGenerationRequest,
++    TextGenerationResult,
++    TranscriptionRequest,
++    TranscriptionResult,
++)
++from .serialization import to_primitive
++
++
++class LocalJobStateStore:
++    def __init__(self) -> None:
++        self._jobs: dict[ClipJobId, ClipJob] = {}
++
++    def save(self, job: ClipJob) -> None:
++        self._jobs[job.job_id] = job
++
++    def get(self, job_id: ClipJobId) -> ClipJob:
++        try:
++            return self._jobs[job_id]
++        except KeyError as exc:
++            raise KeyError(f"unknown clip job {job_id.value}") from exc
++
++
++class LocalAssetStore:
++    def __init__(self) -> None:
++        self._assets: dict[MediaAssetId, tuple[str, bytes]] = {}
++
++    def put_bytes(self, asset_id: MediaAssetId, content_type: str, data: bytes) -> str:
++        if not data:
++            raise ValueError("asset data cannot be empty")
++        self._assets[asset_id] = (content_type, bytes(data))
++        return f"local://assets/{asset_id.value}"
++
++    def get_bytes(self, asset_id: MediaAssetId) -> bytes:
++        return self._assets[asset_id][1]
++
++
++class FirebaseJobStateStore:
++    """Firestore-shaped boundary; runtime must inject real clients and decoders."""
++
++    def __init__(self, firestore_client: Any, decode_job: Callable[[dict[str, Any]], ClipJob]) -> None:
++        self._firestore_client = firestore_client
++        self._decode_job = decode_job
++
++    def save(self, job: ClipJob) -> None:
++        self._firestore_client.collection("clip_jobs").document(job.job_id.value).set(to_primitive(job))
++
++    def get(self, job_id: ClipJobId) -> ClipJob:
++        snapshot = self._firestore_client.collection("clip_jobs").document(job_id.value).get()
++        data = snapshot.to_dict()
++        if data is None:
++            raise KeyError(f"unknown clip job {job_id.value}")
++        return self._decode_job(data)
++
++
++class FirebaseAssetStore:
++    """Cloud Storage-shaped boundary for rendered clips and text artifacts."""
++
++    def __init__(self, storage_bucket: Any, prefix: str = "grand-wizard") -> None:
++        self._storage_bucket = storage_bucket
++        self._prefix = prefix.strip("/")
++
++    def put_bytes(self, asset_id: MediaAssetId, content_type: str, data: bytes) -> str:
++        if not data:
++            raise ValueError("asset data cannot be empty")
++        blob = self._storage_bucket.blob(f"{self._prefix}/{asset_id.value}")
++        blob.upload_from_file(BytesIO(data), content_type=content_type, rewind=True)
++        return f"gs://{self._storage_bucket.name}/{blob.name}"
++
++
++class OpenAIWhisperTranscriptionService:
++    """Whisper-compatible boundary; local runtime never constructs this adapter."""
++
++    def __init__(self, openai_client: Any, audio_loader: Callable[[AudioBatch], bytes], model: str = "whisper-1") -> None:
++        self._openai_client = openai_client
++        self._audio_loader = audio_loader
++        self._model = model
++
++    def transcribe(self, request: TranscriptionRequest) -> TranscriptionResult:
++        segments: list[TranscriptSegment] = []
++        for batch_index, batch in enumerate(request.audio_batches):
++            audio_bytes = self._audio_loader(batch)
++            if not audio_bytes:
++                raise ValueError(f"audio batch {batch.asset_id.value} is empty")
++            response = self._openai_client.audio.transcriptions.create(
++                model=self._model,
++                file=(f"{batch.asset_id.value}.wav", audio_bytes),
++                response_format="verbose_json",
++                timestamp_granularities=["segment"],
++            )
++            for segment_index, item in enumerate(_field(response, "segments") or ()):
++                start_ms = batch.source_range.start_ms + int(float(_field(item, "start")) * 1000)
++                end_ms = batch.source_range.start_ms + int(float(_field(item, "end")) * 1000)
++                source_range = TimestampRange(start_ms, end_ms)
++                if not batch.source_range.contains(source_range):
++                    raise ValueError("Whisper segment timestamp escaped its audio batch range")
++                segments.append(
++                    TranscriptSegment(
++                        segment_id=TranscriptSegmentId(f"seg-{batch_index:02d}-{segment_index:02d}"),
++                        source_range=source_range,
++                        text=str(_field(item, "text")).strip(),
++                        confidence=_confidence_from_logprob(_field(item, "avg_logprob")),
++                    )
++                )
++        if not segments:
++            raise ValueError("Whisper returned no timestamped transcript segments")
++        return TranscriptionResult(tuple(segments))
++
++
++class OpenAITtsNarrationService:
++    """OpenAI TTS-compatible boundary; local runtime never constructs this adapter."""
++
++    def __init__(
++        self,
++        openai_client: Any,
++        asset_store: AssetStore,
++        model: str = "tts-1",
++        voice: str = "alloy",
++    ) -> None:
++        self._openai_client = openai_client
++        self._asset_store = asset_store
++        self._model = model
++        self._voice = voice
++
++    def synthesize(self, request: NarrationRequest) -> NarrationResult:
++        speech = self._openai_client.audio.speech.create(
++            model=self._model,
++            voice=self._voice,
++            input=request.script,
++        )
++        audio_bytes = speech.read() if hasattr(speech, "read") else bytes(speech)
++        asset_id = MediaAssetId(f"{request.job_id.value}-{request.highlight.highlight_id.value}-tts")
++        uri = self._asset_store.put_bytes(asset_id, "audio/mpeg", audio_bytes)
++        return NarrationResult(
++            asset_id=asset_id,
++            uri=uri,
++            source_range=request.highlight.source_range,
++            script=request.script,
++        )
++
++
++def _field(value: Any, name: str) -> Any:
++    if isinstance(value, dict):
++        return value[name]
++    return getattr(value, name)
++
++
++def _confidence_from_logprob(avg_logprob: Any) -> float:
++    if avg_logprob is None:
++        return 1.0
++    score = 1.0 + float(avg_logprob)
++    return min(1.0, max(0.0, score))
++
++
++class DeterministicMediaProcessor:
++    def __init__(self, asset_store: AssetStore) -> None:
++        self._asset_store = asset_store
++
++    def extract_audio(self, request: AudioExtractionRequest) -> AudioExtractionResult:
++        if request.batch_duration_ms <= 0:
++            raise ValueError("batch_duration_ms must be positive")
++        batches: list[AudioBatch] = []
++        batch_index = 0
++        for start_ms in range(0, request.source.duration_ms, request.batch_duration_ms):
++            end_ms = min(start_ms + request.batch_duration_ms, request.source.duration_ms)
++            asset_id = MediaAssetId(f"{request.job_id.value}-audio-{batch_index:02d}")
++            payload = f"audio:{request.source.source_id.value}:{start_ms}:{end_ms}".encode()
++            uri = self._asset_store.put_bytes(asset_id, "audio/wav", payload)
++            batches.append(
++                AudioBatch(
++                    asset_id=asset_id,
++                    source_range=TimestampRange(start_ms, end_ms),
++                    uri=uri,
++                    sample_rate_hz=48_000,
++                )
++            )
++            batch_index += 1
++        return AudioExtractionResult(tuple(batches))
++
++    def render_clip(self, request: ClipRenderRequest) -> RenderedClipAsset:
++        highlight = request.highlight
++        asset_id = MediaAssetId(f"{request.job_id.value}-{highlight.highlight_id.value}-clip")
++        payload = (
++            f"clip:{request.source.source_id.value}:"
++            f"{highlight.source_range.start_ms}:{highlight.source_range.end_ms}"
++        ).encode()
++        uri = self._asset_store.put_bytes(asset_id, "video/mp4", payload)
++        return RenderedClipAsset(
++            asset_id=asset_id,
++            highlight_id=highlight.highlight_id,
++            source_range=highlight.source_range,
++            uri=uri,
++            filename=f"{request.job_id.value}-{highlight.highlight_id.value}.mp4",
++            content_type="video/mp4",
++            byte_size=max(1, highlight.source_range.duration_ms * 12),
++            video_codec="h264",
++            audio_codec="aac",
++        )
++
++    def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
++        asset_id = MediaAssetId(f"{request.clip.asset_id.value}-narrated")
++        payload = f"narrated:{request.clip.asset_id.value}:{request.narration.asset_id.value}".encode()
++        uri = self._asset_store.put_bytes(asset_id, request.clip.content_type, payload)
++        return replace(
++            request.clip,
++            asset_id=asset_id,
++            uri=uri,
++            filename=request.clip.filename.replace(".mp4", "-narrated.mp4"),
++            byte_size=request.clip.byte_size + len(request.narration.script.encode()),
++            audio_codec="aac+narration",
++            narration_asset_id=request.narration.asset_id,
++        )
++
++
++class DeterministicTranscriptionService:
++    def transcribe(self, request: TranscriptionRequest) -> TranscriptionResult:
++        if not request.audio_batches:
++            raise ValueError("audio batches are required for transcription")
++        segments: list[TranscriptSegment] = []
++        phrases = (
++            "Opening context sets up the source footage.",
++            "Milestone moment lands with a clear reaction and useful posting hook.",
++            "Follow through explains why the moment matters for the audience.",
++        )
++        for index, batch in enumerate(request.audio_batches):
++            segments.append(
++                TranscriptSegment(
++                    segment_id=TranscriptSegmentId(f"seg-{index:02d}"),
++                    source_range=batch.source_range,
++                    text=phrases[index % len(phrases)],
++                    confidence=0.98,
++                )
++            )
++        return TranscriptionResult(tuple(segments))
++
++
++class DeterministicHighlightSelector:
++    def select(self, request: HighlightSelectionRequest) -> HighlightSelectionResult:
++        if not request.transcript_segments:
++            raise ValueError("transcript segments are required for highlight selection")
++        selected = next(
++            (segment for segment in request.transcript_segments if "milestone" in segment.text.lower()),
++            request.transcript_segments[0],
++        )
++        if not request.source.range.contains(selected.source_range):
++            raise ValueError("selected highlight falls outside the source media")
++        return HighlightSelectionResult(
++            (
++                HighlightRange(
++                    highlight_id=HighlightId("highlight-01"),
++                    source_range=selected.source_range,
++                    title="Milestone reaction",
++                    reason="The transcript marks this range as the strongest standalone posting hook.",
++                    source_segment_ids=(selected.segment_id,),
++                ),
++            )
++        )
++
++
++class DeterministicNarrationService:
++    def __init__(self, asset_store: AssetStore) -> None:
++        self._asset_store = asset_store
++
++    def synthesize(self, request: NarrationRequest) -> NarrationResult:
++        if not request.script.strip():
++            raise ValueError("narration script cannot be blank")
++        asset_id = MediaAssetId(f"{request.job_id.value}-{request.highlight.highlight_id.value}-narration")
++        uri = self._asset_store.put_bytes(asset_id, "audio/mpeg", request.script.encode())
++        return NarrationResult(
++            asset_id=asset_id,
++            uri=uri,
++            source_range=request.highlight.source_range,
++            script=request.script,
++        )
++
++
++class DeterministicTextGenerationService:
++    def generate(self, request: TextGenerationRequest) -> TextGenerationResult:
++        if not request.platform_configs:
++            raise ValueError("platform configs are required")
++        transcript_text = " ".join(segment.text for segment in request.transcript_segments)
++        full_output = FullTextOutputArtifact(
++            asset_id=MediaAssetId(f"{request.job_id.value}-full-text"),
++            uri=f"local://jobs/{request.job_id.value}/full-text.json",
++            transcript_text=transcript_text,
++            summary=f"{request.source.filename}: {len(request.highlights)} highlight selected from {len(request.transcript_segments)} transcript segments.",
++            segment_count=len(request.transcript_segments),
++        )
++        highlight_outputs: list[HighlightTextOutputArtifact] = []
++        for highlight in request.highlights:
++            by_platform: dict[Any, PlatformHighlightText] = {}
++            for config in request.platform_configs:
++                caption = self._caption_for(config.prompt_description, highlight, config.max_caption_chars)
++                by_platform[config.platform_id] = PlatformHighlightText(
++                    platform_id=config.platform_id,
++                    headline=highlight.title if config.headline_required else "",
++                    caption=caption,
++                    tags=self._tags_for(config.hashtag_style, config.platform_id.value),
++                )
++            highlight_outputs.append(
++                HighlightTextOutputArtifact(highlight_id=highlight.highlight_id, by_platform=by_platform)
++            )
++        return TextGenerationResult(full_output, tuple(highlight_outputs))
++
++    @staticmethod
++    def _caption_for(prompt_description: str, highlight: HighlightRange, max_chars: int) -> str:
++        caption = f"{highlight.title}: {highlight.reason} Prompt: {prompt_description}"
++        if len(caption) <= max_chars:
++            return caption
++        return caption[: max_chars - 1].rstrip() + "…"
++
++    @staticmethod
++    def _tags_for(hashtag_style: str, platform_value: str) -> tuple[str, ...]:
++        style_token = hashtag_style.split()[0].strip("-_").lower() or "clip"
++        return ("#GrandWizard", f"#{platform_value.replace('_', '').title()}", f"#{style_token.title()}")
++
++
++class LocalDeliveryService:
++    def deliver(self, job: ClipJob) -> DeliveryManifest:
++        if job.full_text_output is None:
++            raise ValueError("full text output is required before delivery")
++        return DeliveryManifest(
++            clip_assets=job.rendered_clips,
++            full_text_output=job.full_text_output,
++            highlight_text_outputs=job.highlight_text_outputs,
++        )
+diff --git a/grand_wizard_backend/domain.py b/grand_wizard_backend/domain.py
+new file mode 100644
+index 0000000..c5ba121
+--- /dev/null
++++ b/grand_wizard_backend/domain.py
+@@ -0,0 +1,299 @@
++from __future__ import annotations
++
++from dataclasses import dataclass, replace
++from enum import Enum
++from typing import Mapping
++
++
++class ClipJobState(str, Enum):
++    CREATED = "created"
++    VIDEO_INGESTED = "video_ingested"
++    AUDIO_EXTRACTED = "audio_extracted"
++    TRANSCRIBED = "transcribed"
++    HIGHLIGHTS_SELECTED = "highlights_selected"
++    CLIPS_RENDERED = "clips_rendered"
++    NARRATION_ATTACHED = "narration_attached"
++    TEXT_OUTPUTS_GENERATED = "text_outputs_generated"
++    DELIVERED = "delivered"
++    FAILED = "failed"
++
++
++WORKFLOW_STATES: tuple[ClipJobState, ...] = (
++    ClipJobState.CREATED,
++    ClipJobState.VIDEO_INGESTED,
++    ClipJobState.AUDIO_EXTRACTED,
++    ClipJobState.TRANSCRIBED,
++    ClipJobState.HIGHLIGHTS_SELECTED,
++    ClipJobState.CLIPS_RENDERED,
++    ClipJobState.NARRATION_ATTACHED,
++    ClipJobState.TEXT_OUTPUTS_GENERATED,
++    ClipJobState.DELIVERED,
++)
++
++
++@dataclass(frozen=True, slots=True)
++class _Identifier:
++    value: str
++
++    def __post_init__(self) -> None:
++        if not self.value or not self.value.strip():
++            raise ValueError(f"{type(self).__name__} cannot be blank")
++
++    def __str__(self) -> str:
++        return self.value
++
++
++@dataclass(frozen=True, slots=True)
++class MediaAssetId(_Identifier):
++    pass
++
++
++@dataclass(frozen=True, slots=True)
++class MediaSourceId(_Identifier):
++    pass
++
++
++@dataclass(frozen=True, slots=True)
++class ClipJobId(_Identifier):
++    pass
++
++
++@dataclass(frozen=True, slots=True)
++class TranscriptSegmentId(_Identifier):
++    pass
++
++
++@dataclass(frozen=True, slots=True)
++class HighlightId(_Identifier):
++    pass
++
++
++@dataclass(frozen=True, slots=True)
++class PlatformId(_Identifier):
++    pass
++
++
++@dataclass(frozen=True, slots=True)
++class TimestampRange:
++    start_ms: int
++    end_ms: int
++
++    def __post_init__(self) -> None:
++        if self.start_ms < 0:
++            raise ValueError("start_ms must be non-negative")
++        if self.end_ms <= self.start_ms:
++            raise ValueError("end_ms must be after start_ms")
++
++    @property
++    def duration_ms(self) -> int:
++        return self.end_ms - self.start_ms
++
++    def contains(self, other: "TimestampRange") -> bool:
++        return self.start_ms <= other.start_ms and other.end_ms <= self.end_ms
++
++
++@dataclass(frozen=True, slots=True)
++class MediaSource:
++    source_id: MediaSourceId
++    original_uri: str
++    filename: str
++    duration_ms: int
++    content_type: str
++
++    def __post_init__(self) -> None:
++        if self.duration_ms <= 0:
++            raise ValueError("duration_ms must be positive")
++        if not self.original_uri:
++            raise ValueError("original_uri is required")
++        if not self.filename:
++            raise ValueError("filename is required")
++
++    @property
++    def range(self) -> TimestampRange:
++        return TimestampRange(0, self.duration_ms)
++
++
++@dataclass(frozen=True, slots=True)
++class AudioBatch:
++    asset_id: MediaAssetId
++    source_range: TimestampRange
++    uri: str
++    sample_rate_hz: int
++
++
++@dataclass(frozen=True, slots=True)
++class TranscriptSegment:
++    segment_id: TranscriptSegmentId
++    source_range: TimestampRange
++    text: str
++    confidence: float
++
++    def __post_init__(self) -> None:
++        if not self.text.strip():
++            raise ValueError("transcript text cannot be blank")
++        if not 0 <= self.confidence <= 1:
++            raise ValueError("confidence must be between 0 and 1")
++
++
++@dataclass(frozen=True, slots=True)
++class HighlightRange:
++    highlight_id: HighlightId
++    source_range: TimestampRange
++    title: str
++    reason: str
++    source_segment_ids: tuple[TranscriptSegmentId, ...]
++
++    def __post_init__(self) -> None:
++        if not self.title.strip():
++            raise ValueError("highlight title cannot be blank")
++        if not self.reason.strip():
++            raise ValueError("highlight reason cannot be blank")
++        if not self.source_segment_ids:
++            raise ValueError("highlight must reference transcript segments")
++
++
++@dataclass(frozen=True, slots=True)
++class RenderedClipAsset:
++    asset_id: MediaAssetId
++    highlight_id: HighlightId
++    source_range: TimestampRange
++    uri: str
++    filename: str
++    content_type: str
++    byte_size: int
++    video_codec: str
++    audio_codec: str
++    narration_asset_id: MediaAssetId | None = None
++
++    def __post_init__(self) -> None:
++        if self.byte_size <= 0:
++            raise ValueError("byte_size must be positive")
++        if not self.uri:
++            raise ValueError("rendered clip uri is required")
++        if not self.filename:
++            raise ValueError("rendered clip filename is required")
++
++
++@dataclass(frozen=True, slots=True)
++class PlatformTextConfig:
++    platform_id: PlatformId
++    display_name: str
++    prompt_description: str
++    max_caption_chars: int
++    headline_required: bool
++    hashtag_style: str
++
++    def __post_init__(self) -> None:
++        if not self.display_name.strip():
++            raise ValueError("display_name cannot be blank")
++        if not self.prompt_description.strip():
++            raise ValueError("prompt_description cannot be blank")
++        if self.max_caption_chars <= 0:
++            raise ValueError("max_caption_chars must be positive")
++
++
++@dataclass(frozen=True, slots=True)
++class FullTextOutputArtifact:
++    asset_id: MediaAssetId
++    uri: str
++    transcript_text: str
++    summary: str
++    segment_count: int
++
++    def __post_init__(self) -> None:
++        if self.segment_count <= 0:
++            raise ValueError("segment_count must be positive")
++        if not self.transcript_text.strip():
++            raise ValueError("transcript_text cannot be blank")
++        if not self.summary.strip():
++            raise ValueError("summary cannot be blank")
++
++
++@dataclass(frozen=True, slots=True)
++class PlatformHighlightText:
++    platform_id: PlatformId
++    headline: str
++    caption: str
++    tags: tuple[str, ...]
++
++    def __post_init__(self) -> None:
++        if not self.caption.strip():
++            raise ValueError("caption cannot be blank")
++
++
++@dataclass(frozen=True, slots=True)
++class HighlightTextOutputArtifact:
++    highlight_id: HighlightId
++    by_platform: Mapping[PlatformId, PlatformHighlightText]
++
++    def __post_init__(self) -> None:
++        if not self.by_platform:
++            raise ValueError("highlight text must include at least one platform")
++
++
++@dataclass(frozen=True, slots=True)
++class DeliveryManifest:
++    clip_assets: tuple[RenderedClipAsset, ...]
++    full_text_output: FullTextOutputArtifact
++    highlight_text_outputs: tuple[HighlightTextOutputArtifact, ...]
++
++    def __post_init__(self) -> None:
++        if not self.clip_assets:
++            raise ValueError("delivery requires rendered clip assets")
++        if not self.highlight_text_outputs:
++            raise ValueError("delivery requires highlight text outputs")
++
++
++@dataclass(frozen=True, slots=True)
++class JobStateEvent:
++    state: ClipJobState
++    step: int
++
++
++@dataclass(frozen=True, slots=True)
++class ClipJob:
++    job_id: ClipJobId
++    owner_id: str
++    source: MediaSource
++    state: ClipJobState = ClipJobState.CREATED
++    state_history: tuple[JobStateEvent, ...] = (JobStateEvent(ClipJobState.CREATED, 0),)
++    audio_batches: tuple[AudioBatch, ...] = ()
++    transcript_segments: tuple[TranscriptSegment, ...] = ()
++    highlights: tuple[HighlightRange, ...] = ()
++    rendered_clips: tuple[RenderedClipAsset, ...] = ()
++    full_text_output: FullTextOutputArtifact | None = None
++    highlight_text_outputs: tuple[HighlightTextOutputArtifact, ...] = ()
++    delivery: DeliveryManifest | None = None
++    failure_reason: str | None = None
++
++    def __post_init__(self) -> None:
++        if not self.owner_id.strip():
++            raise ValueError("owner_id cannot be blank")
++        if self.state_history[-1].state != self.state:
++            raise ValueError("state_history must end at the current state")
++        if self.state is ClipJobState.FAILED and not self.failure_reason:
++            raise ValueError("failed jobs require failure_reason")
++
++    def transition(self, state: ClipJobState, **changes: object) -> "ClipJob":
++        if self.state is ClipJobState.FAILED:
++            raise ValueError("failed jobs cannot transition")
++        if self.state is ClipJobState.DELIVERED:
++            raise ValueError("delivered jobs cannot transition")
++        if state is not ClipJobState.FAILED:
++            current_index = WORKFLOW_STATES.index(self.state)
++            expected = WORKFLOW_STATES[current_index + 1]
++            if state is not expected:
++                raise ValueError(f"invalid transition {self.state.value} -> {state.value}; expected {expected.value}")
++        next_event = JobStateEvent(state, self.state_history[-1].step + 1)
++        return replace(self, state=state, state_history=(*self.state_history, next_event), **changes)
++
++    def fail(self, reason: str) -> "ClipJob":
++        if not reason.strip():
++            raise ValueError("failure reason cannot be blank")
++        next_event = JobStateEvent(ClipJobState.FAILED, self.state_history[-1].step + 1)
++        return replace(
++            self,
++            state=ClipJobState.FAILED,
++            state_history=(*self.state_history, next_event),
++            failure_reason=reason,
++        )
+diff --git a/grand_wizard_backend/pipeline.py b/grand_wizard_backend/pipeline.py
+new file mode 100644
+index 0000000..d01cc7b
+--- /dev/null
++++ b/grand_wizard_backend/pipeline.py
+@@ -0,0 +1,198 @@
++from __future__ import annotations
++
++from dataclasses import dataclass
++
++from .adapters import (
++    DeterministicHighlightSelector,
++    DeterministicMediaProcessor,
++    DeterministicNarrationService,
++    DeterministicTextGenerationService,
++    DeterministicTranscriptionService,
++    LocalAssetStore,
++    LocalDeliveryService,
++    LocalJobStateStore,
++)
++from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, RenderedClipAsset
++from .platforms import PlatformRegistry, default_platform_registry
++from .ports import (
++    AssetStore,
++    AttachNarrationRequest,
++    AudioExtractionRequest,
++    ClipRenderRequest,
++    DeliveryService,
++    HighlightSelectionRequest,
++    HighlightSelector,
++    JobStateStore,
++    MediaProcessor,
++    NarrationRequest,
++    NarrationService,
++    TextGenerationRequest,
++    TextGenerationService,
++    TranscriptionRequest,
++    TranscriptionService,
++    VideoIngestRequest,
++)
++
++
++@dataclass(frozen=True, slots=True)
++class PipelineComponents:
++    job_store: JobStateStore
++    asset_store: AssetStore
++    media_processor: MediaProcessor
++    transcriber: TranscriptionService
++    highlight_selector: HighlightSelector
++    narrator: NarrationService
++    text_generator: TextGenerationService
++    delivery: DeliveryService
++    platform_registry: PlatformRegistry
++
++
++class ClipPipeline:
++    def __init__(self, components: PipelineComponents) -> None:
++        self._components = components
++
++    @property
++    def job_store(self) -> JobStateStore:
++        return self._components.job_store
++
++    def run(self, request: VideoIngestRequest) -> ClipJob:
++        job = self._new_job(request)
++        self._components.job_store.save(job)
++        try:
++            job = job.transition(ClipJobState.VIDEO_INGESTED)
++            self._components.job_store.save(job)
++
++            audio_result = self._components.media_processor.extract_audio(
++                AudioExtractionRequest(job_id=job.job_id, source=job.source)
++            )
++            job = job.transition(ClipJobState.AUDIO_EXTRACTED, audio_batches=audio_result.batches)
++            self._components.job_store.save(job)
++
++            transcription_result = self._components.transcriber.transcribe(
++                TranscriptionRequest(job_id=job.job_id, audio_batches=job.audio_batches)
++            )
++            job = job.transition(
++                ClipJobState.TRANSCRIBED,
++                transcript_segments=transcription_result.segments,
++            )
++            self._components.job_store.save(job)
++
++            highlight_result = self._components.highlight_selector.select(
++                HighlightSelectionRequest(
++                    job_id=job.job_id,
++                    source=job.source,
++                    transcript_segments=job.transcript_segments,
++                )
++            )
++            job = job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlight_result.highlights)
++            self._components.job_store.save(job)
++
++            clips = tuple(
++                self._components.media_processor.render_clip(
++                    ClipRenderRequest(
++                        job_id=job.job_id,
++                        source=job.source,
++                        highlight=highlight,
++                    )
++                )
++                for highlight in job.highlights
++            )
++            job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=clips)
++            self._components.job_store.save(job)
++
++            narrated_clips = tuple(self._attach_narration(job, clip) for clip in job.rendered_clips)
++            job = job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=narrated_clips)
++            self._components.job_store.save(job)
++
++            text_result = self._components.text_generator.generate(
++                TextGenerationRequest(
++                    job_id=job.job_id,
++                    source=job.source,
++                    transcript_segments=job.transcript_segments,
++                    highlights=job.highlights,
++                    platform_configs=self._components.platform_registry.configs(),
++                )
++            )
++            job = job.transition(
++                ClipJobState.TEXT_OUTPUTS_GENERATED,
++                full_text_output=text_result.full_text_output,
++                highlight_text_outputs=text_result.highlight_text_outputs,
++            )
++            self._components.job_store.save(job)
++
++            delivery = self._components.delivery.deliver(job)
++            job = job.transition(ClipJobState.DELIVERED, delivery=delivery)
++            self._components.job_store.save(job)
++            return job
++        except Exception as exc:
++            failed_job = job.fail(str(exc))
++            self._components.job_store.save(failed_job)
++            raise
++
++    def _attach_narration(self, job: ClipJob, clip: RenderedClipAsset) -> RenderedClipAsset:
++        highlight = next(item for item in job.highlights if item.highlight_id == clip.highlight_id)
++        narration = self._components.narrator.synthesize(
++            NarrationRequest(
++                job_id=job.job_id,
++                highlight=highlight,
++                script=f"Narration for {highlight.title}: {highlight.reason}",
++            )
++        )
++        return self._components.media_processor.attach_narration(
++            AttachNarrationRequest(job_id=job.job_id, clip=clip, narration=narration)
++        )
++
++    @staticmethod
++    def _new_job(request: VideoIngestRequest) -> ClipJob:
++        source_id = MediaSourceId(_slug(f"{request.owner_id}-{request.filename}"))
++        source = MediaSource(
++            source_id=source_id,
++            original_uri=request.source_uri,
++            filename=request.filename,
++            duration_ms=request.duration_ms,
++            content_type=request.content_type,
++        )
++        return ClipJob(job_id=ClipJobId(f"job-{source_id.value}"), owner_id=request.owner_id, source=source)
++
++
++def build_pipeline(components: PipelineComponents) -> ClipPipeline:
++    return ClipPipeline(components)
++
++
++def build_local_pipeline(platform_registry: PlatformRegistry | None = None) -> ClipPipeline:
++    asset_store = LocalAssetStore()
++    return build_pipeline(
++        PipelineComponents(
++            job_store=LocalJobStateStore(),
++            asset_store=asset_store,
++            media_processor=DeterministicMediaProcessor(asset_store),
++            transcriber=DeterministicTranscriptionService(),
++            highlight_selector=DeterministicHighlightSelector(),
++            narrator=DeterministicNarrationService(asset_store),
++            text_generator=DeterministicTextGenerationService(),
++            delivery=LocalDeliveryService(),
++            platform_registry=platform_registry or default_platform_registry(),
++        )
++    )
++
++
++def sample_video_request() -> VideoIngestRequest:
++    return VideoIngestRequest(
++        owner_id="owner-local",
++        source_uri="file://local-dev/sample-footage.mp4",
++        filename="sample-footage.mp4",
++        duration_ms=75_000,
++    )
++
++
++def _slug(value: str) -> str:
++    cleaned = []
++    previous_dash = False
++    for char in value.lower():
++        if char.isalnum():
++            cleaned.append(char)
++            previous_dash = False
++        elif not previous_dash:
++            cleaned.append("-")
++            previous_dash = True
++    return "".join(cleaned).strip("-") or "media-source"
+diff --git a/grand_wizard_backend/platforms.py b/grand_wizard_backend/platforms.py
+new file mode 100644
+index 0000000..a031f99
+--- /dev/null
++++ b/grand_wizard_backend/platforms.py
+@@ -0,0 +1,65 @@
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Iterable, Iterator, Mapping
++
++from .domain import PlatformId, PlatformTextConfig
++
++
++@dataclass(frozen=True, slots=True)
++class PlatformRegistry:
++    """Configuration-only registry for platform-specific copy generation."""
++
++    _configs: Mapping[PlatformId, PlatformTextConfig]
++
++    @classmethod
++    def from_configs(cls, configs: Iterable[PlatformTextConfig]) -> "PlatformRegistry":
++        items = tuple(configs)
++        if not items:
++            raise ValueError("at least one platform config is required")
++        return cls({config.platform_id: config for config in items})
++
++    def get(self, platform_id: PlatformId) -> PlatformTextConfig:
++        return self._configs[platform_id]
++
++    def configs(self) -> tuple[PlatformTextConfig, ...]:
++        return tuple(self._configs.values())
++
++    def with_config(self, config: PlatformTextConfig) -> "PlatformRegistry":
++        updated = dict(self._configs)
++        updated[config.platform_id] = config
++        return PlatformRegistry(updated)
++
++    def __iter__(self) -> Iterator[PlatformTextConfig]:
++        return iter(self._configs.values())
++
++
++def default_platform_registry() -> PlatformRegistry:
++    return PlatformRegistry.from_configs(
++        (
++            PlatformTextConfig(
++                platform_id=PlatformId("tiktok"),
++                display_name="TikTok",
++                prompt_description="Write a short high-energy caption that foregrounds the hook and keeps the first line punchy.",
++                max_caption_chars=220,
++                headline_required=True,
++                hashtag_style="3-5 concise discovery tags",
++            ),
++            PlatformTextConfig(
++                platform_id=PlatformId("instagram_reels"),
++                display_name="Instagram Reels",
++                prompt_description="Write polished creator copy with a clear payoff, one call to action, and skimmable formatting.",
++                max_caption_chars=400,
++                headline_required=True,
++                hashtag_style="5-8 mixed niche and broad tags",
++            ),
++            PlatformTextConfig(
++                platform_id=PlatformId("youtube_shorts"),
++                display_name="YouTube Shorts",
++                prompt_description="Write searchable title-first copy with the core moment and plain-language context.",
++                max_caption_chars=300,
++                headline_required=True,
++                hashtag_style="2-4 search-friendly tags",
++            ),
++        )
++    )
+diff --git a/grand_wizard_backend/ports.py b/grand_wizard_backend/ports.py
+new file mode 100644
+index 0000000..9d93cc6
+--- /dev/null
++++ b/grand_wizard_backend/ports.py
+@@ -0,0 +1,157 @@
++from __future__ import annotations
++
++from dataclasses import dataclass
++from typing import Protocol
++
++from .domain import (
++    AudioBatch,
++    ClipJob,
++    ClipJobId,
++    DeliveryManifest,
++    FullTextOutputArtifact,
++    HighlightRange,
++    HighlightTextOutputArtifact,
++    MediaAssetId,
++    MediaSource,
++    PlatformTextConfig,
++    RenderedClipAsset,
++    TimestampRange,
++    TranscriptSegment,
++)
++
++
++@dataclass(frozen=True, slots=True)
++class VideoIngestRequest:
++    owner_id: str
++    source_uri: str
++    filename: str
++    duration_ms: int
++    content_type: str = "video/mp4"
++
++
++@dataclass(frozen=True, slots=True)
++class AudioExtractionRequest:
++    job_id: ClipJobId
++    source: MediaSource
++    batch_duration_ms: int = 30_000
++
++
++@dataclass(frozen=True, slots=True)
++class AudioExtractionResult:
++    batches: tuple[AudioBatch, ...]
++
++
++@dataclass(frozen=True, slots=True)
++class TranscriptionRequest:
++    job_id: ClipJobId
++    audio_batches: tuple[AudioBatch, ...]
++
++
++@dataclass(frozen=True, slots=True)
++class TranscriptionResult:
++    segments: tuple[TranscriptSegment, ...]
++
++
++@dataclass(frozen=True, slots=True)
++class HighlightSelectionRequest:
++    job_id: ClipJobId
++    source: MediaSource
++    transcript_segments: tuple[TranscriptSegment, ...]
++
++
++@dataclass(frozen=True, slots=True)
++class HighlightSelectionResult:
++    highlights: tuple[HighlightRange, ...]
++
++
++@dataclass(frozen=True, slots=True)
++class ClipRenderRequest:
++    job_id: ClipJobId
++    source: MediaSource
++    highlight: HighlightRange
++
++
++@dataclass(frozen=True, slots=True)
++class NarrationRequest:
++    job_id: ClipJobId
++    highlight: HighlightRange
++    script: str
++
++
++@dataclass(frozen=True, slots=True)
++class NarrationResult:
++    asset_id: MediaAssetId
++    uri: str
++    source_range: TimestampRange
++    script: str
++
++
++@dataclass(frozen=True, slots=True)
++class AttachNarrationRequest:
++    job_id: ClipJobId
++    clip: RenderedClipAsset
++    narration: NarrationResult
++
++
++@dataclass(frozen=True, slots=True)
++class TextGenerationRequest:
++    job_id: ClipJobId
++    source: MediaSource
++    transcript_segments: tuple[TranscriptSegment, ...]
++    highlights: tuple[HighlightRange, ...]
++    platform_configs: tuple[PlatformTextConfig, ...]
++
++
++@dataclass(frozen=True, slots=True)
++class TextGenerationResult:
++    full_text_output: FullTextOutputArtifact
++    highlight_text_outputs: tuple[HighlightTextOutputArtifact, ...]
++
++
++class JobStateStore(Protocol):
++    def save(self, job: ClipJob) -> None:
++        """Persist the complete job state."""
++
++    def get(self, job_id: ClipJobId) -> ClipJob:
++        """Load the latest complete job state."""
++
++
++class AssetStore(Protocol):
++    def put_bytes(self, asset_id: MediaAssetId, content_type: str, data: bytes) -> str:
++        """Persist asset bytes and return a delivery URI."""
++
++
++class MediaProcessor(Protocol):
++    def extract_audio(self, request: AudioExtractionRequest) -> AudioExtractionResult:
++        """Extract source audio into timestamp-preserving batches."""
++
++    def render_clip(self, request: ClipRenderRequest) -> RenderedClipAsset:
++        """Cut one highlight clip from the original media source."""
++
++    def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
++        """Attach narration while preserving source highlight metadata."""
++
++
++class TranscriptionService(Protocol):
++    def transcribe(self, request: TranscriptionRequest) -> TranscriptionResult:
++        """Transcribe audio batches and preserve source timestamps."""
++
++
++class HighlightSelector(Protocol):
++    def select(self, request: HighlightSelectionRequest) -> HighlightSelectionResult:
++        """Choose timestamped highlights from transcript/audio context."""
++
++
++class NarrationService(Protocol):
++    def synthesize(self, request: NarrationRequest) -> NarrationResult:
++        """Create narration audio for a highlight."""
++
++
++class TextGenerationService(Protocol):
++    def generate(self, request: TextGenerationRequest) -> TextGenerationResult:
++        """Generate full-text and platform-specific highlight text artifacts."""
++
++
++class DeliveryService(Protocol):
++    def deliver(self, job: ClipJob) -> DeliveryManifest:
++        """Expose rendered clips and text artifacts for the owner."""
+diff --git a/grand_wizard_backend/serialization.py b/grand_wizard_backend/serialization.py
+new file mode 100644
+index 0000000..2fa49ed
+--- /dev/null
++++ b/grand_wizard_backend/serialization.py
+@@ -0,0 +1,22 @@
++from __future__ import annotations
++
++from enum import Enum
++from typing import Any, Mapping
++
++from .domain import _Identifier
++
++
++def to_primitive(value: Any) -> Any:
++    if isinstance(value, Enum):
++        return value.value
++    if isinstance(value, _Identifier):
++        return value.value
++    if hasattr(value, "__dataclass_fields__"):
++        return {field: to_primitive(getattr(value, field)) for field in value.__dataclass_fields__}
++    if isinstance(value, Mapping):
++        return {to_primitive(key): to_primitive(item) for key, item in value.items()}
++    if isinstance(value, tuple):
++        return [to_primitive(item) for item in value]
++    if isinstance(value, list):
++        return [to_primitive(item) for item in value]
++    return value
+diff --git a/grand_wizard_backend/server.py b/grand_wizard_backend/server.py
+new file mode 100644
+index 0000000..2d04984
+--- /dev/null
++++ b/grand_wizard_backend/server.py
+@@ -0,0 +1,52 @@
++from __future__ import annotations
++
++import json
++from http import HTTPStatus
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from typing import Callable
++
++from .domain import ClipJob
++from .pipeline import ClipPipeline, build_local_pipeline, sample_video_request
++from .serialization import to_primitive
++
++
++def run_local_smoke(pipeline: ClipPipeline | None = None) -> ClipJob:
++    service = pipeline or build_local_pipeline()
++    return service.run(sample_video_request())
++
++
++def make_handler(pipeline_factory: Callable[[], ClipPipeline] = build_local_pipeline) -> type[BaseHTTPRequestHandler]:
++    class GrandWizardHandler(BaseHTTPRequestHandler):
++        server_version = "GrandWizardBackend/0.1"
++
++        def do_GET(self) -> None:
++            if self.path == "/health":
++                self._write_json(HTTPStatus.OK, {"ok": True, "service": "grand-wizard-backend"})
++                return
++            self._write_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
++
++        def do_POST(self) -> None:
++            if self.path == "/jobs/sample":
++                job = pipeline_factory().run(sample_video_request())
++                self._write_json(HTTPStatus.CREATED, to_primitive(job))
++                return
++            self._write_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
++
++        def log_message(self, format: str, *args: object) -> None:
++            return
++
++        def _write_json(self, status: HTTPStatus, payload: object) -> None:
++            body = json.dumps(payload, sort_keys=True).encode()
++            self.send_response(status.value)
++            self.send_header("Content-Type", "application/json")
++            self.send_header("Content-Length", str(len(body)))
++            self.end_headers()
++            self.wfile.write(body)
++
++    return GrandWizardHandler
++
++
++def serve(host: str, port: int) -> None:
++    server = ThreadingHTTPServer((host, port), make_handler())
++    print(f"Grand Wizard backend listening on http://{host}:{port}", flush=True)
++    server.serve_forever()
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+index 0000000..cfcbfad
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,13 @@
++[project]
++name = "grand-wizard"
++version = "0.1.0"
++description = "Private AI clipper backend foundation"
++requires-python = ">=3.11"
++
++[project.scripts]
++grand-wizard-backend = "grand_wizard_backend.__main__:main"
++
++[tool.grand-wizard.commands]
++dev = "python3 -m grand_wizard_backend --host 127.0.0.1 --port 8080"
++test = "python3 -m unittest discover -s tests"
++smoke = "python3 -m grand_wizard_backend --smoke"
+diff --git a/tests/test_foundation.py b/tests/test_foundation.py
+new file mode 100644
+index 0000000..73d6808
+--- /dev/null
++++ b/tests/test_foundation.py
+@@ -0,0 +1,295 @@
++from __future__ import annotations
++
++import json
++from http.client import HTTPConnection
++from http.server import ThreadingHTTPServer
++from threading import Thread
++import unittest
++
++from grand_wizard_backend.adapters import (
++    FirebaseAssetStore,
++    FirebaseJobStateStore,
++    LocalAssetStore,
++    OpenAITtsNarrationService,
++    OpenAIWhisperTranscriptionService,
++)
++from grand_wizard_backend.domain import (
++    AudioBatch,
++    ClipJobState,
++    HighlightId,
++    HighlightRange,
++    MediaAssetId,
++    PlatformId,
++    PlatformTextConfig,
++    TimestampRange,
++    TranscriptSegmentId,
++    WORKFLOW_STATES,
++)
++from grand_wizard_backend.pipeline import build_local_pipeline, sample_video_request
++from grand_wizard_backend.platforms import PlatformRegistry
++from grand_wizard_backend.ports import NarrationRequest, TranscriptionRequest
++from grand_wizard_backend.server import make_handler
++
++
++class FoundationSmokeTests(unittest.TestCase):
++    def test_local_pipeline_runs_full_private_clipper_workflow(self) -> None:
++        pipeline = build_local_pipeline()
++
++        job = pipeline.run(sample_video_request())
++
++        self.assertEqual(job.state, ClipJobState.DELIVERED)
++        self.assertEqual([event.state for event in job.state_history], list(WORKFLOW_STATES))
++        self.assertEqual(pipeline.job_store.get(job.job_id), job)
++        self.assertEqual(job.source.filename, "sample-footage.mp4")
++
++        self.assertGreaterEqual(len(job.audio_batches), 2)
++        self.assertEqual(job.audio_batches[0].source_range.start_ms, 0)
++        self.assertEqual(job.audio_batches[-1].source_range.end_ms, job.source.duration_ms)
++        for earlier, later in zip(job.audio_batches, job.audio_batches[1:]):
++            self.assertEqual(earlier.source_range.end_ms, later.source_range.start_ms)
++
++        self.assertEqual(len(job.transcript_segments), len(job.audio_batches))
++        for batch, segment in zip(job.audio_batches, job.transcript_segments):
++            self.assertEqual(batch.source_range, segment.source_range)
++            self.assertTrue(job.source.range.contains(segment.source_range))
++
++        self.assertEqual(len(job.highlights), 1)
++        highlight = job.highlights[0]
++        self.assertTrue(job.source.range.contains(highlight.source_range))
++        self.assertEqual(highlight.source_segment_ids, (job.transcript_segments[1].segment_id,))
++
++        self.assertEqual(len(job.rendered_clips), 1)
++        clip = job.rendered_clips[0]
++        self.assertEqual(clip.highlight_id, highlight.highlight_id)
++        self.assertEqual(clip.source_range, highlight.source_range)
++        self.assertIsNotNone(clip.narration_asset_id)
++        self.assertIn("-narrated", clip.filename)
++
++        self.assertIsNotNone(job.full_text_output)
++        self.assertIn("Milestone moment", job.full_text_output.transcript_text)
++        self.assertEqual(job.full_text_output.segment_count, len(job.transcript_segments))
++        self.assertEqual(len(job.highlight_text_outputs), 1)
++        platform_text = job.highlight_text_outputs[0].by_platform
++        self.assertEqual({platform.value for platform in platform_text}, {"tiktok", "instagram_reels", "youtube_shorts"})
++        for platform_id, output in platform_text.items():
++            self.assertEqual(output.platform_id, platform_id)
++            self.assertTrue(output.caption)
++            self.assertTrue(output.tags)
++
++        self.assertIsNotNone(job.delivery)
++        self.assertEqual(job.delivery.clip_assets, job.rendered_clips)
++        self.assertEqual(job.delivery.full_text_output, job.full_text_output)
++        self.assertEqual(job.delivery.highlight_text_outputs, job.highlight_text_outputs)
++
++    def test_platforms_extend_by_config_without_pipeline_contract_changes(self) -> None:
++        registry = PlatformRegistry.from_configs(
++            (
++                PlatformTextConfig(
++                    platform_id=PlatformId("threads"),
++                    display_name="Threads",
++                    prompt_description="Write conversational text for a private owner reviewing a clip before posting.",
++                    max_caption_chars=180,
++                    headline_required=False,
++                    hashtag_style="2 calm tags",
++                ),
++            )
++        )
++        job = build_local_pipeline(platform_registry=registry).run(sample_video_request())
++
++        output = job.highlight_text_outputs[0].by_platform
++        self.assertEqual(tuple(output.keys()), (PlatformId("threads"),))
++        self.assertEqual(output[PlatformId("threads")].headline, "")
++        self.assertLessEqual(len(output[PlatformId("threads")].caption), 180)
++
++    def test_domain_rejects_invalid_timestamp_ranges_and_state_skips(self) -> None:
++        with self.assertRaises(ValueError):
++            TimestampRange(100, 100)
++
++        pipeline = build_local_pipeline()
++        job = pipeline._new_job(sample_video_request())
++        with self.assertRaises(ValueError):
++            job.transition(ClipJobState.TRANSCRIBED)
++
++
++    def test_http_backend_serves_health_and_sample_job_without_credentials(self) -> None:
++        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler())
++        thread = Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        try:
++            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
++            connection.request("GET", "/health")
++            response = connection.getresponse()
++            self.assertEqual(response.status, 200)
++            self.assertEqual(json.loads(response.read()), {"ok": True, "service": "grand-wizard-backend"})
++
++            connection.request("POST", "/jobs/sample")
++            response = connection.getresponse()
++            payload = json.loads(response.read())
++            self.assertEqual(response.status, 201)
++            self.assertEqual(payload["state"], ClipJobState.DELIVERED.value)
++            self.assertEqual(payload["state_history"][-1]["state"], ClipJobState.DELIVERED.value)
++        finally:
++            server.shutdown()
++            server.server_close()
++
++class FirebaseBoundaryTests(unittest.TestCase):
++    def test_firestore_boundary_saves_serialized_job_and_decodes_loaded_snapshot(self) -> None:
++        client = RecordingFirestoreClient()
++        pipeline = build_local_pipeline()
++        job = pipeline._new_job(sample_video_request())
++        store = FirebaseJobStateStore(client, decode_job=lambda data: data)  # type: ignore[arg-type,return-value]
++
++        store.save(job)
++        loaded = store.get(job.job_id)
++
++        self.assertEqual(loaded["job_id"], job.job_id.value)
++        self.assertEqual(loaded["state"], ClipJobState.CREATED.value)
++        self.assertEqual(client.documents[job.job_id.value]["source"]["source_id"], job.source.source_id.value)
++
++    def test_storage_boundary_uploads_bytes_and_returns_gs_uri(self) -> None:
++        bucket = RecordingBucket("grand-wizard-test")
++        store = FirebaseAssetStore(bucket, prefix="owner-assets")
++
++        uri = store.put_bytes(asset_id=job_asset_id(), content_type="text/plain", data=b"metadata")
++
++        self.assertEqual(uri, "gs://grand-wizard-test/owner-assets/test-asset")
++        self.assertEqual(bucket.blobs["owner-assets/test-asset"].content_type, "text/plain")
++        self.assertEqual(bucket.blobs["owner-assets/test-asset"].data, b"metadata")
++
++
++class OpenAIBoundaryTests(unittest.TestCase):
++    def test_whisper_boundary_maps_openai_segments_to_source_timestamps(self) -> None:
++        batch = AudioBatch(
++            asset_id=MediaAssetId("batch-01"),
++            source_range=TimestampRange(30_000, 60_000),
++            uri="gs://bucket/batch-01.wav",
++            sample_rate_hz=48_000,
++        )
++        client = RecordingOpenAIClient()
++        transcriber = OpenAIWhisperTranscriptionService(client, audio_loader=lambda _: b"wav")
++
++        result = transcriber.transcribe(TranscriptionRequest(job_id=build_local_pipeline()._new_job(sample_video_request()).job_id, audio_batches=(batch,)))
++
++        self.assertEqual(client.transcription_request["model"], "whisper-1")
++        self.assertEqual(result.segments[0].text, "Hook lands")
++        self.assertEqual(result.segments[0].source_range, TimestampRange(31_000, 32_500))
++
++    def test_tts_boundary_stores_openai_speech_as_narration_asset(self) -> None:
++        asset_store = LocalAssetStore()
++        client = RecordingOpenAIClient()
++        job = build_local_pipeline()._new_job(sample_video_request())
++        highlight = HighlightRange(
++            highlight_id=HighlightId("highlight-tts"),
++            source_range=TimestampRange(1_000, 3_000),
++            title="TTS moment",
++            reason="Narration test",
++            source_segment_ids=(TranscriptSegmentId("seg-tts"),),
++        )
++        narrator = OpenAITtsNarrationService(client, asset_store)
++
++        result = narrator.synthesize(NarrationRequest(job_id=job.job_id, highlight=highlight, script="Read this"))
++
++        self.assertEqual(client.speech_request["input"], "Read this")
++        self.assertEqual(result.asset_id.value, f"{job.job_id.value}-highlight-tts-tts")
++        self.assertEqual(asset_store.get_bytes(result.asset_id), b"speech")
++
++
++def job_asset_id():
++    from grand_wizard_backend.domain import MediaAssetId
++
++    return MediaAssetId("test-asset")
++
++
++class RecordingFirestoreClient:
++    def __init__(self) -> None:
++        self.documents: dict[str, dict] = {}
++
++    def collection(self, name: str):
++        self.collection_name = name
++        return self
++
++    def document(self, document_id: str):
++        self.document_id = document_id
++        return self
++
++    def set(self, payload: dict) -> None:
++        self.documents[self.document_id] = payload
++
++    def get(self):
++        return RecordingSnapshot(self.documents.get(self.document_id))
++
++
++class RecordingSnapshot:
++    def __init__(self, payload: dict | None) -> None:
++        self._payload = payload
++
++    def to_dict(self) -> dict | None:
++        return self._payload
++
++
++class RecordingBucket:
++    def __init__(self, name: str) -> None:
++        self.name = name
++        self.blobs: dict[str, RecordingBlob] = {}
++
++    def blob(self, name: str):
++        blob = RecordingBlob(name)
++        self.blobs[name] = blob
++        return blob
++
++
++class RecordingBlob:
++    def __init__(self, name: str) -> None:
++        self.name = name
++        self.content_type = ""
++        self.data = b""
++
++    def upload_from_file(self, file_obj, content_type: str, rewind: bool) -> None:
++        if rewind:
++            file_obj.seek(0)
++        self.content_type = content_type
++        self.data = file_obj.read()
++
++
++
++class RecordingOpenAIClient:
++    def __init__(self) -> None:
++        self.transcription_request: dict = {}
++        self.speech_request: dict = {}
++        self.audio = RecordingOpenAIAudio(self)
++
++
++class RecordingOpenAIAudio:
++    def __init__(self, client: RecordingOpenAIClient) -> None:
++        self.transcriptions = RecordingTranscriptions(client)
++        self.speech = RecordingSpeech(client)
++
++
++class RecordingTranscriptions:
++    def __init__(self, client: RecordingOpenAIClient) -> None:
++        self._client = client
++
++    def create(self, **kwargs):
++        self._client.transcription_request = kwargs
++        return {
++            "segments": [
++                {"start": 1.0, "end": 2.5, "text": " Hook lands ", "avg_logprob": -0.05},
++            ]
++        }
++
++
++class RecordingSpeech:
++    def __init__(self, client: RecordingOpenAIClient) -> None:
++        self._client = client
++
++    def create(self, **kwargs):
++        self._client.speech_request = kwargs
++        return RecordingSpeechResponse()
++
++
++class RecordingSpeechResponse:
++    def read(self) -> bytes:
++        return b"speech"
++
++if __name__ == "__main__":
++    unittest.main()
