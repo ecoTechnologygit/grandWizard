@@ -1,0 +1,1853 @@
+ede4630 T7: wire production OpenAI ffmpeg media pipeline
+
+diff --git a/.env.example b/.env.example
+index b24043a..eb52010 100644
+--- a/.env.example
++++ b/.env.example
+@@ -23,8 +23,14 @@ GRAND_WIZARD_FIREBASE_STORAGE_BUCKET=grand-wizard-ai-clipper.firebasestorage.app
+ FIREBASE_PROJECT_ID=
+ FIREBASE_STORAGE_BUCKET=
+ 
+-# OpenAI settings for future transcription and narration adapters. Do not commit real API keys.
++# OpenAI production media pipeline settings. Do not commit real API keys.
++# Required in GRAND_WIZARD_ENV=production before running non-sample media jobs.
+ OPENAI_API_KEY=
+ OPENAI_TRANSCRIPTION_MODEL=whisper-1
++OPENAI_TEXT_MODEL=gpt-4.1-mini
+ OPENAI_TTS_MODEL=tts-1
+ OPENAI_TTS_VOICE=alloy
++
++# Optional temp directory for downloaded sources, audio batches, narration, and ffmpeg renders.
++# Leave blank to use the runtime default temp directory.
++GRAND_WIZARD_TEMP_DIR=
+diff --git a/.omp/line/context/decisions.md b/.omp/line/context/decisions.md
+index 9b6e4c7..ae31180 100644
+--- a/.omp/line/context/decisions.md
++++ b/.omp/line/context/decisions.md
+@@ -8,3 +8,4 @@ T3 — Keep job HTTP routing shared and fail closed for production Firebase runt
+ T4 — Keep upload sessions outside the job pipeline — clients upload large videos directly to Storage, while the Function only mints owner-scoped instructions and returns a job-ready source URI.
+ T5 — Serve the browser console as dependency-free Firebase Hosting static assets — avoids a secret-bearing build step while exercising the live upload/job/delivery API directly from the owner’s browser.
+ T6 — Bind Firebase Storage resumable sessions to the HTTP Origin header — Google Cloud Storage needs origin context at session creation for browser-readable direct-upload responses while the `/uploads` JSON contract stays metadata-only.
++T7 — Production media jobs use Firebase Storage downloads, OpenAI transcription/responses/speech, and ffmpeg temp-file rendering behind explicit production config — deployed non-sample jobs must fail closed without credentials while local dev/tests stay deterministic.
+diff --git a/.omp/line/context/repo-map.md b/.omp/line/context/repo-map.md
+index 55da50f..1a480c1 100644
+--- a/.omp/line/context/repo-map.md
++++ b/.omp/line/context/repo-map.md
+@@ -7,14 +7,15 @@ refresh when structure shifts. Keep under ~150 lines.
+ - `pyproject.toml` — project metadata and discoverable command strings for dev/test/web-test/smoke/emulate/deploy hosting and Functions workflows.
+ - `firebase.json`, `.firebaserc`, and root `main.py` — Firebase Cloud Functions Python 2nd gen configuration, project alias (`grand-wizard-ai-clipper`), HTTP function entry point (`api`) that routes to the shared backend HTTP API, plus Firebase Hosting config serving the private static browser console from `web/`.
+ - `web/` — dependency-free Firebase Hosting browser console for owner-local backend URL/token storage, direct-to-Storage video upload via `POST /uploads`, job creation, delivery fetch, and post-ready delivery review.
+-- `requirements.txt` — deploy-time Firebase Functions/Admin dependencies for Cloud Functions.
+-- `.env.example` — non-secret setup template for future OpenAI/Firebase/runtime keys; real `.env*` files and service-account JSON are ignored.
++- `requirements.txt` — deploy-time Firebase Functions/Admin dependencies plus OpenAI SDK and bundled ffmpeg executable support for production media jobs.
++- `.env.example` — non-secret setup template for OpenAI/Firebase/runtime keys, OpenAI model names, and temp-dir config; real `.env*` files and service-account JSON are ignored.
+ - `grand_wizard_backend/domain.py` — typed media/job/transcript/highlight/rendered-asset/platform-text/delivery contracts and workflow states.
+-- `grand_wizard_backend/ports.py` — concrete request/response types for HTTP job creation/delivery and raw video upload sessions plus ports for Firebase state/storage, media processing, transcription, narration, text generation, and delivery.
+-- `grand_wizard_backend/adapters.py` — deterministic local adapters for development/tests plus injected-client Firebase Firestore/Storage, direct Storage upload-session, and OpenAI Whisper/TTS boundary adapters.
++- `grand_wizard_backend/ports.py` — concrete request/response types for HTTP job creation/delivery and raw video upload sessions plus ports for Firebase state/storage, source loading, media processing, transcription, narration, text generation, and delivery.
++- `grand_wizard_backend/adapters.py` — deterministic local adapters for development/tests plus injected-client Firebase Firestore/Storage, direct Storage upload-session, Firebase Storage source loading, ffmpeg temp-file media processing, and OpenAI Whisper/Responses/TTS boundary adapters.
+ - `grand_wizard_backend/platforms.py` — config registry for platform-specific prompt/caption constraints; adding a platform is a config addition.
+-- `grand_wizard_backend/pipeline.py` — orchestrates ingest → audio batches → transcription → highlights → clipping → narration → text outputs → delivery and builds local/Firebase-shaped runtimes without local production fallback.
++- `grand_wizard_backend/pipeline.py` — orchestrates ingest → audio batches → transcription → highlights → clipping → narration → text outputs → delivery and builds local/Firebase-shaped runtimes without local production fallback; production media jobs require OpenAI config and wire Firebase Storage downloads, OpenAI services, and ffmpeg.
+ - `grand_wizard_backend/server.py` and `grand_wizard_backend/__main__.py` — HTTP service entry point (`/health`, owner-authenticated `/uploads`, `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/delivery`, `/jobs/sample`) and CLI smoke path.
+-- `tests/test_foundation.py` — focused deterministic foundation tests covering workflow transitions, platform config extension, Firebase/OpenAI boundaries, Firebase entrypoint loading, and local HTTP startup.
++- `tests/test_foundation.py` — focused deterministic foundation tests covering workflow transitions, platform config extension, Firebase/OpenAI boundaries, Firebase entrypoint loading, runtime settings, and local HTTP startup.
+ - `tests/test_http_api.py` — focused deterministic owner-authenticated upload-session/create/get/delivery route tests, safe error tests, auth enforcement, persistent local store coverage, and Firebase-shaped runtime selection.
++- `tests/test_production_media_pipeline.py` — deterministic fake-client coverage for Firebase Storage source loading, ffmpeg temp-file batching/rendering/muxing, OpenAI transcription offset math, Responses JSON validation, and missing-key safe failures.
+ - `clients/ios/` — reserved integration root for the future private iPhone/TestFlight client.
+diff --git a/.omp/line/runs/T7/decision.md b/.omp/line/runs/T7/decision.md
+new file mode 100644
+index 0000000..ccfbd58
+--- /dev/null
++++ b/.omp/line/runs/T7/decision.md
+@@ -0,0 +1,16 @@
++# T7 decision
++
++Production media jobs now use a clean production graph rather than swapping individual deterministic adapters:
++
++- Firebase Storage source loader validates `gs://` scheme, configured bucket, owner-scoped `uploads/<owner>/...` path, safe path segments, and video content type before downloading the source into the runtime temp directory.
++- ffmpeg processing works from temp files and uploads rendered outputs via `AssetStore.put_file`, avoiding full uploaded-video byte copies in Python memory. Audio extraction creates timestamped WAV batch files; clip render metadata is copied from the selected highlight range; narration muxing uses the local rendered clip and local OpenAI speech output.
++- OpenAI transcription remains a Whisper-compatible adapter with `verbose_json` segment timestamps shifted by batch start.
++- OpenAI Responses highlight selection and text generation are separate pipeline ports so the existing workflow states remain intact. Both call `responses.create` with strict JSON schema contracts and validate ranges, platform ids, captions, headline requirements, and segment references before returning pipeline mutations.
++- Production runtime now requires Firebase base config plus `OPENAI_API_KEY`/model settings for media jobs; upload-session creation only requires Firebase base config because it does not call OpenAI.
++- Local/default runtime remains fully deterministic and credential-free.
++
++Rejected alternatives:
++
++- Routing uploads through HTTP/backend routes was rejected because direct-to-Storage upload is an existing decision and constraint.
++- Storing downloaded source bytes in `AssetStore` or passing video bytes through adapters was rejected to avoid avoidable full-video memory copies.
++- Faking narration on OpenAI speech errors was rejected; production fails rather than silently generating placeholder narration.
+diff --git a/.omp/line/runs/T7/handoff.md b/.omp/line/runs/T7/handoff.md
+new file mode 100644
+index 0000000..1a65a9f
+--- /dev/null
++++ b/.omp/line/runs/T7/handoff.md
+@@ -0,0 +1,8 @@
++# T7 handoff
++
++- Production `/jobs` now fails closed without `OPENAI_API_KEY`; `/uploads` only needs Firebase base config.
++- Production media sources must be `gs://<configured bucket>/uploads/<safe owner>/...` video objects.
++- `FfmpegMediaProcessor` depends on the same instance retaining local rendered paths between render and narration mux.
++- OpenAI Responses validators intentionally reject unknown platform ids and missing per-platform copy.
++- Adding a platform remains a `PlatformTextConfig` change; the OpenAI prompt/schema derives from configs.
++- Live verification still needs deployed env config and real Firebase Storage source video; tests use fakes only.
+diff --git a/.omp/line/runs/T7/plan.md b/.omp/line/runs/T7/plan.md
+new file mode 100644
+index 0000000..6c073fd
+--- /dev/null
++++ b/.omp/line/runs/T7/plan.md
+@@ -0,0 +1,32 @@
++# T7 plan
++
++## Approach
++- Keep local/default runtime on deterministic adapters.
++- Add explicit production-only OpenAI/ffmpeg/Firebase Storage adapters and fail closed when required production config is absent.
++- Extend settings with a non-secret OpenAI text/highlight model and temp directory.
++- Implement source loading for owner-scoped `gs://<configured bucket>/uploads/<owner>/...` videos.
++- Implement ffmpeg media processing with temp files, timestamped audio batches, clip cutting, and narration muxing.
++- Implement OpenAI structured highlight/text generation via injected client boundaries, validating model JSON before mutating job state.
++- Wire production runtime to Firebase source loader, ffmpeg processor, OpenAI transcription/text/narration, and Firebase asset storage.
++- Preserve platform registry extensibility by deriving prompts/contracts from `PlatformTextConfig` entries.
++
++## Files likely touched
++- `grand_wizard_backend/settings.py`
++- `grand_wizard_backend/ports.py`
++- `grand_wizard_backend/adapters.py`
++- `grand_wizard_backend/pipeline.py`
++- `grand_wizard_backend/serialization.py` if new fields require serialization changes
++- `.env.example`
++- `requirements.txt`
++- `tests/test_foundation.py` / focused new test module
++- `.omp/line/context/repo-map.md`
++- `.omp/line/context/decisions.md`
++
++## Test plan
++- Focused deterministic unit tests only, with fake OpenAI/storage/ffmpeg runners.
++- Cover production component selection and missing OpenAI key safe failure.
++- Cover Storage source URI validation/rejection for unsupported, wrong bucket, and non-owner paths.
++- Cover ffmpeg audio batch offset math and clip metadata matching highlight ranges.
++- Cover OpenAI transcription payload and segment timestamp shifting.
++- Cover OpenAI Responses JSON validation for ranges, platform ids/captions, and segment references.
++- Cover no OpenAI key/token leakage in safe failure payloads.
+diff --git a/grand_wizard_backend/adapters.py b/grand_wizard_backend/adapters.py
+index b57e41c..c98319f 100644
+--- a/grand_wizard_backend/adapters.py
++++ b/grand_wizard_backend/adapters.py
+@@ -1,8 +1,12 @@
+ from __future__ import annotations
+ 
++import json
++import subprocess
++import tempfile
+ from dataclasses import replace
+ from io import BytesIO
+-from typing import Any, Callable
++from pathlib import Path
++from typing import Any, Callable, Mapping
+ 
+ from .domain import (
+     AudioBatch,
+@@ -15,6 +19,9 @@ from .domain import (
+     HighlightTextOutputArtifact,
+     MediaAssetId,
+     PlatformHighlightText,
++    MediaSource,
++    PlatformId,
++    PlatformTextConfig,
+     RenderedClipAsset,
+     TimestampRange,
+     TranscriptSegment,
+@@ -27,6 +34,9 @@ from .ports import (
+     AudioExtractionResult,
+     ClipRenderRequest,
+     HighlightSelectionRequest,
++    LoadedMediaSource,
++    MediaSourceLoader,
++    MediaSourceLoadRequest,
+     HighlightSelectionResult,
+     NarrationRequest,
+     RawVideoUploadInstructions,
+@@ -66,6 +76,10 @@ class LocalAssetStore:
+         self._assets[asset_id] = (content_type, bytes(data))
+         return f"local://assets/{asset_id.value}"
+ 
++    def put_file(self, asset_id: MediaAssetId, content_type: str, path: str) -> str:
++        data = Path(path).read_bytes()
++        return self.put_bytes(asset_id, content_type, data)
++
+     def get_bytes(self, asset_id: MediaAssetId) -> bytes:
+         return self._assets[asset_id][1]
+ 
+@@ -102,6 +116,15 @@ class FirebaseAssetStore:
+         blob.upload_from_file(BytesIO(data), content_type=content_type, rewind=True)
+         return f"gs://{self._storage_bucket.name}/{blob.name}"
+ 
++    def put_file(self, asset_id: MediaAssetId, content_type: str, path: str) -> str:
++        file_path = Path(path)
++        if not file_path.is_file() or file_path.stat().st_size <= 0:
++            raise ValueError("asset file cannot be empty")
++        blob = self._storage_bucket.blob(f"{self._prefix}/{asset_id.value}")
++        with file_path.open("rb") as file_obj:
++            blob.upload_from_file(file_obj, content_type=content_type, rewind=True)
++        return f"gs://{self._storage_bucket.name}/{blob.name}"
++
+ class LocalRawVideoUploadSessionCreator:
+     """Deterministic upload-session adapter for local tests and development."""
+ 
+@@ -218,6 +241,232 @@ def _safe_path_segment(value: str, fallback: str) -> str:
+     return "".join(cleaned).strip("-_") or fallback
+ 
+ 
++class LocalMediaSourceLoader:
++    """Deterministic local source loader; production uses Firebase Storage."""
++
++    def load_source(self, request: MediaSourceLoadRequest) -> LoadedMediaSource:
++        if not request.source.original_uri.strip():
++            raise ValueError("source uri is required")
++        path = request.source.original_uri.removeprefix("file://")
++        return LoadedMediaSource(source=request.source, local_path=path)
++
++
++class FirebaseStorageMediaSourceLoader:
++    """Validate owner-scoped Storage source URIs and materialize them under temp."""
++
++    def __init__(self, storage_bucket: Any, configured_bucket: str, temp_dir: str | None = None) -> None:
++        self._storage_bucket = storage_bucket
++        self._configured_bucket = configured_bucket.strip()
++        self._temp_dir = Path(temp_dir or tempfile.gettempdir())
++        self._loaded_paths: dict[tuple[str, str], str] = {}
++
++    def load_source(self, request: MediaSourceLoadRequest) -> LoadedMediaSource:
++        bucket_name, blob_name = self._validated_blob_name(request)
++        cache_key = (bucket_name, blob_name)
++        cached = self._loaded_paths.get(cache_key)
++        if cached and Path(cached).is_file():
++            return LoadedMediaSource(source=request.source, local_path=cached)
++
++        source_dir = self._temp_dir / "grand-wizard" / request.job_id.value / "source"
++        source_dir.mkdir(parents=True, exist_ok=True)
++        local_path = source_dir / _safe_filename(request.source.filename)
++        blob = self._storage_bucket.blob(blob_name)
++        download = getattr(blob, "download_to_filename", None)
++        if not callable(download):
++            raise ValueError("Firebase Storage blob does not support source downloads")
++        download(str(local_path))
++        if not local_path.is_file() or local_path.stat().st_size <= 0:
++            raise ValueError("downloaded source video is empty")
++        self._loaded_paths[cache_key] = str(local_path)
++        return LoadedMediaSource(source=request.source, local_path=str(local_path))
++
++    def _validated_blob_name(self, request: MediaSourceLoadRequest) -> tuple[str, str]:
++        source = request.source
++        if not source.content_type.lower().startswith("video/"):
++            raise ValueError("source content_type must be a video media type")
++        parsed = _parse_gs_uri(source.original_uri)
++        if parsed is None:
++            raise ValueError("source_uri must be a gs:// Firebase Storage URI in production")
++        bucket_name, blob_name = parsed
++        configured_bucket = self._configured_bucket or str(getattr(self._storage_bucket, "name", "")).strip()
++        runtime_bucket = str(getattr(self._storage_bucket, "name", "")).strip()
++        if not configured_bucket or bucket_name != configured_bucket or (runtime_bucket and bucket_name != runtime_bucket):
++            raise ValueError("source_uri bucket is not configured for this runtime")
++        if not blob_name or blob_name.startswith("/") or ".." in blob_name.split("/"):
++            raise ValueError("source_uri path is not a safe uploaded media path")
++        owner_prefix = f"uploads/{_safe_path_segment(request.owner_id, 'owner')}/"
++        if not blob_name.startswith(owner_prefix):
++            raise ValueError("source_uri is not owned by the requesting owner")
++        if "/" not in blob_name.removeprefix(owner_prefix):
++            raise ValueError("source_uri must reference an uploaded source object")
++        return bucket_name, blob_name
++
++
++class FfmpegMediaProcessor:
++    """ffmpeg-backed media work that keeps source/video bytes on disk."""
++
++    def __init__(
++        self,
++        asset_store: AssetStore,
++        source_loader: MediaSourceLoader,
++        *,
++        temp_dir: str | None = None,
++        ffmpeg_executable: str = "ffmpeg",
++        runner: Callable[[tuple[str, ...]], None] | None = None,
++        audio_sample_rate_hz: int = 16_000,
++    ) -> None:
++        self._asset_store = asset_store
++        self._source_loader = source_loader
++        self._temp_dir = Path(temp_dir or tempfile.gettempdir())
++        self._ffmpeg_executable = ffmpeg_executable
++        self._runner = runner or self._run_ffmpeg
++        self._audio_sample_rate_hz = audio_sample_rate_hz
++        self._rendered_paths: dict[MediaAssetId, str] = {}
++
++    def extract_audio(self, request: AudioExtractionRequest) -> AudioExtractionResult:
++        if request.batch_duration_ms <= 0:
++            raise ValueError("batch_duration_ms must be positive")
++        loaded = self._source_loader.load_source(
++            MediaSourceLoadRequest(job_id=request.job_id, owner_id=request.owner_id, source=request.source)
++        )
++        audio_dir = self._job_temp_dir(request.job_id, "audio")
++        batches: list[AudioBatch] = []
++        for batch_index, start_ms in enumerate(range(0, request.source.duration_ms, request.batch_duration_ms)):
++            end_ms = min(start_ms + request.batch_duration_ms, request.source.duration_ms)
++            asset_id = MediaAssetId(f"{request.job_id.value}-audio-{batch_index:02d}")
++            output_path = audio_dir / f"{asset_id.value}.wav"
++            args = (
++                self._ffmpeg_executable,
++                "-y",
++                "-ss",
++                _seconds(start_ms),
++                "-t",
++                _seconds(end_ms - start_ms),
++                "-i",
++                loaded.local_path,
++                "-vn",
++                "-ac",
++                "1",
++                "-ar",
++                str(self._audio_sample_rate_hz),
++                "-f",
++                "wav",
++                str(output_path),
++            )
++            self._runner(args)
++            _require_non_empty_file(output_path, "extracted audio batch")
++            batches.append(
++                AudioBatch(
++                    asset_id=asset_id,
++                    source_range=TimestampRange(start_ms, end_ms),
++                    uri=f"file://{output_path}",
++                    sample_rate_hz=self._audio_sample_rate_hz,
++                )
++            )
++        return AudioExtractionResult(tuple(batches))
++
++    def render_clip(self, request: ClipRenderRequest) -> RenderedClipAsset:
++        if not request.source.range.contains(request.highlight.source_range):
++            raise ValueError("highlight range must stay within the source media")
++        loaded = self._source_loader.load_source(
++            MediaSourceLoadRequest(job_id=request.job_id, owner_id=request.owner_id, source=request.source)
++        )
++        clip_dir = self._job_temp_dir(request.job_id, "clips")
++        asset_id = MediaAssetId(f"{request.job_id.value}-{request.highlight.highlight_id.value}-clip")
++        output_path = clip_dir / f"{asset_id.value}.mp4"
++        source_range = request.highlight.source_range
++        args = (
++            self._ffmpeg_executable,
++            "-y",
++            "-ss",
++            _seconds(source_range.start_ms),
++            "-t",
++            _seconds(source_range.duration_ms),
++            "-i",
++            loaded.local_path,
++            "-map",
++            "0:v:0?",
++            "-map",
++            "0:a:0?",
++            "-c:v",
++            "libx264",
++            "-c:a",
++            "aac",
++            "-movflags",
++            "+faststart",
++            str(output_path),
++        )
++        self._runner(args)
++        _require_non_empty_file(output_path, "rendered clip")
++        uri = self._asset_store.put_file(asset_id, "video/mp4", str(output_path))
++        self._rendered_paths[asset_id] = str(output_path)
++        return RenderedClipAsset(
++            asset_id=asset_id,
++            highlight_id=request.highlight.highlight_id,
++            source_range=source_range,
++            uri=uri,
++            filename=f"{request.job_id.value}-{request.highlight.highlight_id.value}.mp4",
++            content_type="video/mp4",
++            byte_size=output_path.stat().st_size,
++            video_codec="h264",
++            audio_codec="aac",
++        )
++
++    def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
++        narration_path = _file_uri_path(request.narration.local_uri or request.narration.uri)
++        if narration_path is None:
++            raise ValueError("narration audio must be materialized locally before ffmpeg muxing")
++        _require_non_empty_file(Path(narration_path), "narration audio")
++        output_dir = self._job_temp_dir(request.job_id, "narrated")
++        asset_id = MediaAssetId(f"{request.clip.asset_id.value}-narrated")
++        output_path = output_dir / f"{asset_id.value}.mp4"
++        clip_path = self._rendered_paths.get(request.clip.asset_id) or _file_uri_path(request.clip.uri)
++        if clip_path is None:
++            raise ValueError("rendered clip must be materialized locally before narration muxing")
++        args = (
++            self._ffmpeg_executable,
++            "-y",
++            "-i",
++            clip_path,
++            "-i",
++            narration_path,
++            "-map",
++            "0:v:0?",
++            "-map",
++            "0:a:0?",
++            "-map",
++            "1:a:0",
++            "-c:v",
++            "copy",
++            "-c:a",
++            "aac",
++            "-shortest",
++            str(output_path),
++        )
++        self._runner(args)
++        _require_non_empty_file(output_path, "narrated clip")
++        uri = self._asset_store.put_file(asset_id, request.clip.content_type, str(output_path))
++        self._rendered_paths[asset_id] = str(output_path)
++        return replace(
++            request.clip,
++            asset_id=asset_id,
++            uri=uri,
++            filename=request.clip.filename.replace(".mp4", "-narrated.mp4"),
++            byte_size=output_path.stat().st_size,
++            audio_codec="aac+narration",
++            narration_asset_id=request.narration.asset_id,
++        )
++
++    def _job_temp_dir(self, job_id: ClipJobId, stage: str) -> Path:
++        path = self._temp_dir / "grand-wizard" / job_id.value / stage
++        path.mkdir(parents=True, exist_ok=True)
++        return path
++
++    @staticmethod
++    def _run_ffmpeg(args: tuple[str, ...]) -> None:
++        subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++
++
+ class OpenAIWhisperTranscriptionService:
+     """Whisper-compatible boundary; local runtime never constructs this adapter."""
+ 
+@@ -266,11 +515,13 @@ class OpenAITtsNarrationService:
+         asset_store: AssetStore,
+         model: str = "tts-1",
+         voice: str = "alloy",
++        temp_dir: str | None = None,
+     ) -> None:
+         self._openai_client = openai_client
+         self._asset_store = asset_store
+         self._model = model
+         self._voice = voice
++        self._temp_dir = Path(temp_dir or tempfile.gettempdir())
+ 
+     def synthesize(self, request: NarrationRequest) -> NarrationResult:
+         speech = self._openai_client.audio.speech.create(
+@@ -279,13 +530,25 @@ class OpenAITtsNarrationService:
+             input=request.script,
+         )
+         audio_bytes = speech.read() if hasattr(speech, "read") else bytes(speech)
++        if not audio_bytes:
++            raise ValueError("OpenAI speech returned empty narration audio")
+         asset_id = MediaAssetId(f"{request.job_id.value}-{request.highlight.highlight_id.value}-tts")
+-        uri = self._asset_store.put_bytes(asset_id, "audio/mpeg", audio_bytes)
++        local_uri = None
++        if self._temp_dir is not None:
++            narration_dir = self._temp_dir / "grand-wizard" / request.job_id.value / "narration"
++            narration_dir.mkdir(parents=True, exist_ok=True)
++            local_path = narration_dir / f"{asset_id.value}.mp3"
++            local_path.write_bytes(audio_bytes)
++            local_uri = f"file://{local_path}"
++            uri = self._asset_store.put_file(asset_id, "audio/mpeg", str(local_path))
++        else:
++            uri = self._asset_store.put_bytes(asset_id, "audio/mpeg", audio_bytes)
+         return NarrationResult(
+             asset_id=asset_id,
+             uri=uri,
+             source_range=request.highlight.source_range,
+             script=request.script,
++            local_uri=local_uri,
+         )
+ 
+ 
+@@ -302,6 +565,404 @@ def _confidence_from_logprob(avg_logprob: Any) -> float:
+     return min(1.0, max(0.0, score))
+ 
+ 
++class OpenAIResponsesHighlightSelector:
++    """Select source-bounded highlights with OpenAI structured output."""
++
++    def __init__(self, openai_client: Any, model: str) -> None:
++        self._openai_client = openai_client
++        self._model = model
++
++    def select(self, request: HighlightSelectionRequest) -> HighlightSelectionResult:
++        if not request.transcript_segments:
++            raise ValueError("transcript segments are required for highlight selection")
++        response = self._openai_client.responses.create(
++            model=self._model,
++            input=_highlight_prompt(request),
++            text={"format": _highlight_json_schema()},
++        )
++        payload = _json_response_payload(response)
++        raw_highlights = payload.get("highlights")
++        if not isinstance(raw_highlights, list) or not raw_highlights:
++            raise ValueError("OpenAI highlight output must include highlights")
++        known_segments = {segment.segment_id.value: segment for segment in request.transcript_segments}
++        highlights: list[HighlightRange] = []
++        seen_ids: set[str] = set()
++        for index, raw in enumerate(raw_highlights, start=1):
++            item = _require_mapping(raw, "highlight")
++            highlight_id_value = _required_payload_text(item, "id")
++            if highlight_id_value in seen_ids:
++                raise ValueError("OpenAI highlight output contains duplicate highlight ids")
++            seen_ids.add(highlight_id_value)
++            source_range = TimestampRange(_required_payload_int(item, "start_ms"), _required_payload_int(item, "end_ms"))
++            if not request.source.range.contains(source_range):
++                raise ValueError("OpenAI highlight range falls outside the source media")
++            segment_ids = _validated_segment_ids(item.get("segment_ids"), known_segments)
++            highlights.append(
++                HighlightRange(
++                    highlight_id=HighlightId(highlight_id_value or f"highlight-{index:02d}"),
++                    source_range=source_range,
++                    title=_required_payload_text(item, "title"),
++                    reason=_required_payload_text(item, "reason"),
++                    source_segment_ids=segment_ids,
++                )
++            )
++        return HighlightSelectionResult(tuple(highlights))
++
++
++class OpenAIResponsesTextGenerationService:
++    """Generate full transcript summary and platform copy from structured output."""
++
++    def __init__(self, openai_client: Any, asset_store: AssetStore, model: str) -> None:
++        self._openai_client = openai_client
++        self._asset_store = asset_store
++        self._model = model
++
++    def generate(self, request: TextGenerationRequest) -> TextGenerationResult:
++        if not request.highlights:
++            raise ValueError("highlights are required for text generation")
++        if not request.platform_configs:
++            raise ValueError("platform configs are required")
++        response = self._openai_client.responses.create(
++            model=self._model,
++            input=_text_generation_prompt(request),
++            text={"format": _text_output_json_schema(request.platform_configs)},
++        )
++        payload = _json_response_payload(response)
++        summary = _required_payload_text(payload, "full_transcript_summary")
++        raw_highlights = payload.get("highlights")
++        if not isinstance(raw_highlights, list):
++            raise ValueError("OpenAI text output must include highlight copy")
++
++        configs_by_id = {config.platform_id.value: config for config in request.platform_configs}
++        highlight_ids = {highlight.highlight_id.value for highlight in request.highlights}
++        outputs_by_id: dict[str, HighlightTextOutputArtifact] = {}
++        for raw in raw_highlights:
++            item = _require_mapping(raw, "highlight text")
++            highlight_id = _required_payload_text(item, "id")
++            if highlight_id not in highlight_ids:
++                raise ValueError("OpenAI text output referenced an unknown highlight id")
++            platforms = _require_mapping(item.get("platforms"), "platform copy")
++            by_platform: dict[PlatformId, PlatformHighlightText] = {}
++            unknown_platforms = sorted(str(platform_id) for platform_id in platforms if str(platform_id) not in configs_by_id)
++            if unknown_platforms:
++                raise ValueError("OpenAI text output referenced an unknown platform id")
++            for platform_id_value, config in configs_by_id.items():
++                platform_payload = _require_mapping(platforms.get(platform_id_value), "platform copy")
++                caption = _required_payload_text(platform_payload, "caption")
++                if len(caption) > config.max_caption_chars:
++                    raise ValueError("OpenAI platform caption exceeds configured limit")
++                headline = str(platform_payload.get("headline", "")).strip()
++                if config.headline_required and not headline:
++                    raise ValueError("OpenAI platform headline is required by platform config")
++                by_platform[config.platform_id] = PlatformHighlightText(
++                    platform_id=config.platform_id,
++                    headline=headline,
++                    caption=caption,
++                    tags=_validated_tags(platform_payload.get("tags")),
++                )
++            outputs_by_id[highlight_id] = HighlightTextOutputArtifact(
++                highlight_id=HighlightId(highlight_id),
++                by_platform=by_platform,
++            )
++
++        if set(outputs_by_id) != highlight_ids:
++            raise ValueError("OpenAI text output must include copy for every highlight")
++        transcript_text = " ".join(segment.text for segment in request.transcript_segments)
++        artifact_payload = {
++            "source_uri": request.source.original_uri,
++            "summary": summary,
++            "transcript_text": transcript_text,
++            "segments": [_segment_payload(segment) for segment in request.transcript_segments],
++            "highlights": [
++                {
++                    "id": highlight.highlight_id.value,
++                    "start_ms": highlight.source_range.start_ms,
++                    "end_ms": highlight.source_range.end_ms,
++                    "title": highlight.title,
++                    "reason": highlight.reason,
++                    "segment_ids": [segment_id.value for segment_id in highlight.source_segment_ids],
++                }
++                for highlight in request.highlights
++            ],
++            "platform_copy": {
++                highlight_id: {
++                    platform_id.value: to_primitive(platform_text)
++                    for platform_id, platform_text in output.by_platform.items()
++                }
++                for highlight_id, output in outputs_by_id.items()
++            },
++        }
++        asset_id = MediaAssetId(f"{request.job_id.value}-full-text")
++        uri = self._asset_store.put_bytes(
++            asset_id,
++            "application/json",
++            json.dumps(artifact_payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
++        )
++        full_output = FullTextOutputArtifact(
++            asset_id=asset_id,
++            uri=uri,
++            transcript_text=transcript_text,
++            summary=summary,
++            segment_count=len(request.transcript_segments),
++        )
++        ordered_outputs = tuple(outputs_by_id[highlight.highlight_id.value] for highlight in request.highlights)
++        return TextGenerationResult(full_output, ordered_outputs)
++
++
++
++def audio_batch_file_loader(batch: AudioBatch) -> bytes:
++    path = _file_uri_path(batch.uri)
++    if path is None:
++        raise ValueError("audio batch URI must be a local file for OpenAI transcription")
++    return Path(path).read_bytes()
++
++
++def _highlight_prompt(request: HighlightSelectionRequest) -> str:
++    payload = {
++        "task": "Select concise posting highlights from transcript segments.",
++        "source": {
++            "uri": request.source.original_uri,
++            "filename": request.source.filename,
++            "duration_ms": request.source.duration_ms,
++        },
++        "segments": [_segment_payload(segment) for segment in request.transcript_segments],
++        "rules": [
++            "Return ranges in source milliseconds.",
++            "Ranges must stay inside 0..duration_ms.",
++            "Every highlight must reference existing segment ids.",
++        ],
++    }
++    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
++
++
++def _text_generation_prompt(request: TextGenerationRequest) -> str:
++    payload = {
++        "task": "Generate a transcript summary and platform-specific copy for configured platforms.",
++        "source": {
++            "uri": request.source.original_uri,
++            "filename": request.source.filename,
++            "duration_ms": request.source.duration_ms,
++        },
++        "segments": [_segment_payload(segment) for segment in request.transcript_segments],
++        "highlights": [
++            {
++                "id": highlight.highlight_id.value,
++                "start_ms": highlight.source_range.start_ms,
++                "end_ms": highlight.source_range.end_ms,
++                "title": highlight.title,
++                "reason": highlight.reason,
++                "segment_ids": [segment_id.value for segment_id in highlight.source_segment_ids],
++            }
++            for highlight in request.highlights
++        ],
++        "platforms": [
++            {
++                "id": config.platform_id.value,
++                "display_name": config.display_name,
++                "prompt": config.prompt_description,
++                "max_caption_chars": config.max_caption_chars,
++                "headline_required": config.headline_required,
++                "hashtag_style": config.hashtag_style,
++            }
++            for config in request.platform_configs
++        ],
++    }
++    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
++
++
++def _highlight_json_schema() -> dict[str, object]:
++    return {
++        "type": "json_schema",
++        "name": "grand_wizard_highlight_selection",
++        "strict": True,
++        "schema": {
++            "type": "object",
++            "additionalProperties": False,
++            "required": ["highlights"],
++            "properties": {
++                "highlights": {
++                    "type": "array",
++                    "minItems": 1,
++                    "items": {
++                        "type": "object",
++                        "additionalProperties": False,
++                        "required": ["id", "start_ms", "end_ms", "title", "reason", "segment_ids"],
++                        "properties": {
++                            "id": {"type": "string", "minLength": 1},
++                            "start_ms": {"type": "integer", "minimum": 0},
++                            "end_ms": {"type": "integer", "minimum": 1},
++                            "title": {"type": "string", "minLength": 1},
++                            "reason": {"type": "string", "minLength": 1},
++                            "segment_ids": {
++                                "type": "array",
++                                "minItems": 1,
++                                "items": {"type": "string", "minLength": 1},
++                            },
++                        },
++                    },
++                }
++            },
++        },
++    }
++
++
++def _text_output_json_schema(platform_configs: tuple[PlatformTextConfig, ...]) -> dict[str, object]:
++    platform_properties = {
++        config.platform_id.value: {
++            "type": "object",
++            "additionalProperties": False,
++            "required": ["headline", "caption", "tags"],
++            "properties": {
++                "headline": {"type": "string"},
++                "caption": {"type": "string", "minLength": 1, "maxLength": config.max_caption_chars},
++                "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
++            },
++        }
++        for config in platform_configs
++    }
++    return {
++        "type": "json_schema",
++        "name": "grand_wizard_text_outputs",
++        "strict": True,
++        "schema": {
++            "type": "object",
++            "additionalProperties": False,
++            "required": ["full_transcript_summary", "highlights"],
++            "properties": {
++                "full_transcript_summary": {"type": "string", "minLength": 1},
++                "highlights": {
++                    "type": "array",
++                    "items": {
++                        "type": "object",
++                        "additionalProperties": False,
++                        "required": ["id", "platforms"],
++                        "properties": {
++                            "id": {"type": "string", "minLength": 1},
++                            "platforms": {
++                                "type": "object",
++                                "additionalProperties": False,
++                                "required": [config.platform_id.value for config in platform_configs],
++                                "properties": platform_properties,
++                            },
++                        },
++                    },
++                },
++            },
++        },
++    }
++
++
++def _json_response_payload(response: Any) -> Mapping[str, Any]:
++    text = _response_text(response)
++    try:
++        payload = json.loads(text)
++    except json.JSONDecodeError as exc:
++        raise ValueError("OpenAI structured output was not valid JSON") from exc
++    return _require_mapping(payload, "OpenAI structured output")
++
++
++def _response_text(response: Any) -> str:
++    if isinstance(response, Mapping):
++        output_text = response.get("output_text")
++    else:
++        output_text = getattr(response, "output_text", None)
++    if isinstance(output_text, str) and output_text.strip():
++        return output_text
++
++    output = response.get("output") if isinstance(response, Mapping) else getattr(response, "output", None)
++    if isinstance(output, list):
++        chunks: list[str] = []
++        for item in output:
++            content = item.get("content") if isinstance(item, Mapping) else getattr(item, "content", None)
++            if not isinstance(content, list):
++                continue
++            for part in content:
++                text = part.get("text") if isinstance(part, Mapping) else getattr(part, "text", None)
++                if isinstance(text, str):
++                    chunks.append(text)
++        if chunks:
++            return "".join(chunks)
++    raise ValueError("OpenAI structured output did not include response text")
++
++
++def _segment_payload(segment: TranscriptSegment) -> dict[str, object]:
++    return {
++        "id": segment.segment_id.value,
++        "start_ms": segment.source_range.start_ms,
++        "end_ms": segment.source_range.end_ms,
++        "text": segment.text,
++        "confidence": segment.confidence,
++    }
++
++
++def _validated_segment_ids(value: object, known_segments: Mapping[str, TranscriptSegment]) -> tuple[TranscriptSegmentId, ...]:
++    if not isinstance(value, list) or not value:
++        raise ValueError("OpenAI highlight output must reference transcript segments")
++    segment_ids: list[TranscriptSegmentId] = []
++    for item in value:
++        if not isinstance(item, str) or not item.strip() or item.strip() not in known_segments:
++            raise ValueError("OpenAI highlight output referenced an unknown transcript segment")
++        segment_ids.append(TranscriptSegmentId(item.strip()))
++    return tuple(segment_ids)
++
++
++def _validated_tags(value: object) -> tuple[str, ...]:
++    if not isinstance(value, list):
++        raise ValueError("OpenAI platform tags must be a list")
++    tags: list[str] = []
++    for item in value:
++        if not isinstance(item, str):
++            raise ValueError("OpenAI platform tags must be strings")
++        tag = item.strip()
++        if tag:
++            tags.append(tag)
++    return tuple(tags)
++
++
++def _require_mapping(value: object, label: str) -> Mapping[str, Any]:
++    if not isinstance(value, Mapping):
++        raise ValueError(f"{label} must be an object")
++    return value
++
++
++def _required_payload_text(payload: Mapping[str, Any], key: str) -> str:
++    value = payload.get(key)
++    if not isinstance(value, str) or not value.strip():
++        raise ValueError(f"OpenAI output field {key} must be a non-empty string")
++    return value.strip()
++
++
++def _required_payload_int(payload: Mapping[str, Any], key: str) -> int:
++    value = payload.get(key)
++    if not isinstance(value, int) or isinstance(value, bool):
++        raise ValueError(f"OpenAI output field {key} must be an integer")
++    return value
++
++
++def _parse_gs_uri(uri: str) -> tuple[str, str] | None:
++    if not uri.startswith("gs://"):
++        return None
++    without_scheme = uri[5:]
++    bucket, separator, blob = without_scheme.partition("/")
++    if not separator or not bucket.strip() or not blob.strip():
++        return None
++    return bucket.strip(), blob.strip()
++
++
++def _file_uri_path(uri: str | None) -> str | None:
++    if uri is None or not uri.startswith("file://"):
++        return None
++    return uri[7:]
++
++
++def _seconds(milliseconds: int) -> str:
++    return f"{milliseconds / 1000:.3f}"
++
++
++def _require_non_empty_file(path: Path, label: str) -> None:
++    if not path.is_file() or path.stat().st_size <= 0:
++        raise ValueError(f"{label} was not written")
++
+ class DeterministicMediaProcessor:
+     def __init__(self, asset_store: AssetStore) -> None:
+         self._asset_store = asset_store
+diff --git a/grand_wizard_backend/pipeline.py b/grand_wizard_backend/pipeline.py
+index 50d877d..525484a 100644
+--- a/grand_wizard_backend/pipeline.py
++++ b/grand_wizard_backend/pipeline.py
+@@ -12,10 +12,17 @@ from .adapters import (
+     FirebaseAssetStore,
+     FirebaseJobStateStore,
+     FirebaseRawVideoUploadSessionCreator,
++    FirebaseStorageMediaSourceLoader,
++    FfmpegMediaProcessor,
+     LocalAssetStore,
+     LocalDeliveryService,
+-    LocalRawVideoUploadSessionCreator,
+     LocalJobStateStore,
++    LocalRawVideoUploadSessionCreator,
++    OpenAIResponsesHighlightSelector,
++    OpenAIResponsesTextGenerationService,
++    OpenAITtsNarrationService,
++    OpenAIWhisperTranscriptionService,
++    audio_batch_file_loader,
+ )
+ from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
+ from .platforms import PlatformRegistry, default_platform_registry
+@@ -62,6 +69,10 @@ _FIREBASE_CLIENT_CONSTRUCTION_ERROR = (
+     "Firebase clients could not be constructed from production configuration; "
+     "verify Firebase credentials, project, billing, and storage bucket configuration"
+ )
++_OPENAI_CLIENT_CONSTRUCTION_ERROR = (
++    "OpenAI client could not be constructed from production configuration; "
++    "verify OPENAI_API_KEY and OpenAI SDK installation"
++)
+ 
+ 
+ class ClipPipeline:
+@@ -80,7 +91,7 @@ class ClipPipeline:
+             self._components.job_store.save(job)
+ 
+             audio_result = self._components.media_processor.extract_audio(
+-                AudioExtractionRequest(job_id=job.job_id, source=job.source)
++                AudioExtractionRequest(job_id=job.job_id, owner_id=job.owner_id, source=job.source)
+             )
+             job = job.transition(ClipJobState.AUDIO_EXTRACTED, audio_batches=audio_result.batches)
+             self._components.job_store.save(job)
+@@ -108,6 +119,7 @@ class ClipPipeline:
+                 self._components.media_processor.render_clip(
+                     ClipRenderRequest(
+                         job_id=job.job_id,
++                        owner_id=job.owner_id,
+                         source=job.source,
+                         highlight=highlight,
+                     )
+@@ -201,21 +213,58 @@ def build_runtime_pipeline(
+     *,
+     firestore_client: object | None = None,
+     storage_bucket: object | None = None,
++    openai_client: object | None = None,
++    ffmpeg_runner: Callable[[tuple[str, ...]], None] | None = None,
++    ffmpeg_executable: str | None = None,
+     platform_registry: PlatformRegistry | None = None,
+ ) -> ClipPipeline:
+     runtime_settings = settings or RuntimeSettings.from_env()
+     if runtime_settings.grand_wizard_env == "local":
+         return build_local_pipeline(platform_registry=platform_registry)
+ 
+-    _validate_production_settings(runtime_settings)
++    _validate_production_job_settings(runtime_settings)
+     if firestore_client is None or storage_bucket is None:
+         raise RuntimeConfigurationError("Firebase Firestore and Storage clients are required in production")
+ 
+     asset_store = FirebaseAssetStore(storage_bucket)
+-    return _build_deterministic_pipeline(
+-        job_store=FirebaseJobStateStore(firestore_client, decode_clip_job),
+-        asset_store=asset_store,
+-        platform_registry=platform_registry,
++    actual_openai_client = openai_client or _build_openai_client(runtime_settings.openai_api_key)
++    temp_dir = runtime_settings.runtime_temp_dir or None
++    source_loader = FirebaseStorageMediaSourceLoader(storage_bucket, runtime_settings.firebase_storage_bucket, temp_dir)
++    return build_pipeline(
++        PipelineComponents(
++            job_store=FirebaseJobStateStore(firestore_client, decode_clip_job),
++            asset_store=asset_store,
++            media_processor=FfmpegMediaProcessor(
++                asset_store,
++                source_loader,
++                temp_dir=temp_dir,
++                ffmpeg_executable=ffmpeg_executable or _ffmpeg_executable(),
++                runner=ffmpeg_runner,
++            ),
++            transcriber=OpenAIWhisperTranscriptionService(
++                actual_openai_client,
++                audio_batch_file_loader,
++                model=runtime_settings.openai_transcription_model,
++            ),
++            highlight_selector=OpenAIResponsesHighlightSelector(
++                actual_openai_client,
++                model=runtime_settings.openai_text_model,
++            ),
++            narrator=OpenAITtsNarrationService(
++                actual_openai_client,
++                asset_store,
++                model=runtime_settings.openai_tts_model,
++                voice=runtime_settings.openai_tts_voice,
++                temp_dir=temp_dir,
++            ),
++            text_generator=OpenAIResponsesTextGenerationService(
++                actual_openai_client,
++                asset_store,
++                model=runtime_settings.openai_text_model,
++            ),
++            delivery=LocalDeliveryService(),
++            platform_registry=platform_registry or default_platform_registry(),
++        )
+     )
+ 
+ 
+@@ -232,7 +281,7 @@ def runtime_pipeline_factory(
+         return lambda: pipeline
+ 
+     def make_pipeline() -> ClipPipeline:
+-        _validate_production_settings(runtime_settings)
++        _validate_production_job_settings(runtime_settings)
+         try:
+             firestore_client = firestore_client_factory() if firestore_client_factory is not None else None
+             storage_bucket = (
+@@ -260,7 +309,7 @@ def build_upload_session_creator(
+     if runtime_settings.grand_wizard_env == "local":
+         return LocalRawVideoUploadSessionCreator()
+ 
+-    _validate_production_settings(runtime_settings)
++    _validate_production_base_settings(runtime_settings)
+     if storage_bucket is None:
+         raise RuntimeConfigurationError("Firebase Storage bucket is required for upload sessions in production")
+     return FirebaseRawVideoUploadSessionCreator(storage_bucket)
+@@ -277,7 +326,7 @@ def upload_session_creator_factory(
+         return lambda: creator
+ 
+     def make_creator() -> RawVideoUploadSessionCreator:
+-        _validate_production_settings(runtime_settings)
++        _validate_production_base_settings(runtime_settings)
+         try:
+             storage_bucket = (
+                 storage_bucket_factory(runtime_settings.firebase_storage_bucket)
+@@ -291,13 +340,44 @@ def upload_session_creator_factory(
+     return make_creator
+ 
+ 
+-def _validate_production_settings(runtime_settings: RuntimeSettings) -> None:
++def _validate_production_base_settings(runtime_settings: RuntimeSettings) -> None:
+     if not runtime_settings.owner_auth_configured:
+         raise RuntimeConfigurationError("owner authentication must be configured in production")
+     if not runtime_settings.firebase_configured:
+         raise RuntimeConfigurationError("Firebase project and storage bucket must be configured in production")
+ 
+ 
++def _validate_production_job_settings(runtime_settings: RuntimeSettings) -> None:
++    _validate_production_base_settings(runtime_settings)
++    if not runtime_settings.openai_api_key:
++        raise RuntimeConfigurationError("OPENAI_API_KEY must be configured in production for media jobs")
++    if not runtime_settings.openai_transcription_model:
++        raise RuntimeConfigurationError("OPENAI_TRANSCRIPTION_MODEL must be configured in production")
++    if not runtime_settings.openai_text_model:
++        raise RuntimeConfigurationError("OPENAI_TEXT_MODEL must be configured in production")
++    if not runtime_settings.openai_tts_model or not runtime_settings.openai_tts_voice:
++        raise RuntimeConfigurationError("OpenAI speech model and voice must be configured in production")
++
++
++def _build_openai_client(api_key: str) -> object:
++    try:
++        from openai import OpenAI
++    except Exception as exc:
++        raise RuntimeConfigurationError(_OPENAI_CLIENT_CONSTRUCTION_ERROR) from exc
++    try:
++        return OpenAI(api_key=api_key)
++    except Exception as exc:
++        raise RuntimeConfigurationError(_OPENAI_CLIENT_CONSTRUCTION_ERROR) from exc
++
++
++def _ffmpeg_executable() -> str:
++    try:
++        import imageio_ffmpeg
++    except Exception:
++        return "ffmpeg"
++    return str(imageio_ffmpeg.get_ffmpeg_exe())
++
++
+ def sample_video_request() -> ClipJobCreateRequest:
+     return ClipJobCreateRequest(
+         owner_id="owner-local",
+diff --git a/grand_wizard_backend/ports.py b/grand_wizard_backend/ports.py
+index a239456..c03c304 100644
+--- a/grand_wizard_backend/ports.py
++++ b/grand_wizard_backend/ports.py
+@@ -116,6 +116,7 @@ class RawVideoUploadSessionCreator(Protocol):
+ @dataclass(frozen=True, slots=True)
+ class AudioExtractionRequest:
+     job_id: ClipJobId
++    owner_id: str
+     source: MediaSource
+     batch_duration_ms: int = 30_000
+ 
+@@ -151,6 +152,7 @@ class HighlightSelectionResult:
+ @dataclass(frozen=True, slots=True)
+ class ClipRenderRequest:
+     job_id: ClipJobId
++    owner_id: str
+     source: MediaSource
+     highlight: HighlightRange
+ 
+@@ -168,6 +170,7 @@ class NarrationResult:
+     uri: str
+     source_range: TimestampRange
+     script: str
++    local_uri: str | None = None
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -205,6 +208,27 @@ class AssetStore(Protocol):
+         """Persist asset bytes and return a delivery URI."""
+ 
+ 
++    def put_file(self, asset_id: MediaAssetId, content_type: str, path: str) -> str:
++        """Persist an asset from a local file path and return a delivery URI."""
++
++
++@dataclass(frozen=True, slots=True)
++class MediaSourceLoadRequest:
++    job_id: ClipJobId
++    owner_id: str
++    source: MediaSource
++
++
++@dataclass(frozen=True, slots=True)
++class LoadedMediaSource:
++    source: MediaSource
++    local_path: str
++
++
++class MediaSourceLoader(Protocol):
++    def load_source(self, request: MediaSourceLoadRequest) -> LoadedMediaSource:
++        """Validate and materialize an uploaded media source for processing."""
++
+ class MediaProcessor(Protocol):
+     def extract_audio(self, request: AudioExtractionRequest) -> AudioExtractionResult:
+         """Extract source audio into timestamp-preserving batches."""
+diff --git a/grand_wizard_backend/settings.py b/grand_wizard_backend/settings.py
+index 2459854..e1edc2d 100644
+--- a/grand_wizard_backend/settings.py
++++ b/grand_wizard_backend/settings.py
+@@ -11,6 +11,8 @@ DEFAULT_PORT = 8080
+ DEFAULT_TRANSCRIPTION_MODEL = "whisper-1"
+ DEFAULT_TTS_MODEL = "tts-1"
+ DEFAULT_TTS_VOICE = "alloy"
++DEFAULT_TEXT_MODEL = "gpt-4.1-mini"
++DEFAULT_RUNTIME_TEMP_DIR = ""
+ 
+ 
+ 
+@@ -24,8 +26,10 @@ class RuntimeSettings:
+     firebase_storage_bucket: str = ""
+     openai_api_key: str = field(default="", repr=False)
+     openai_transcription_model: str = DEFAULT_TRANSCRIPTION_MODEL
++    openai_text_model: str = DEFAULT_TEXT_MODEL
+     openai_tts_model: str = DEFAULT_TTS_MODEL
+     openai_tts_voice: str = DEFAULT_TTS_VOICE
++    runtime_temp_dir: str = DEFAULT_RUNTIME_TEMP_DIR
+ 
+     @classmethod
+     def from_env(cls, env: Mapping[str, str] | None = None) -> "RuntimeSettings":
+@@ -43,8 +47,10 @@ class RuntimeSettings:
+             firebase_storage_bucket=_read_text_any(source, ("GRAND_WIZARD_FIREBASE_STORAGE_BUCKET", "FIREBASE_STORAGE_BUCKET"), ""),
+             openai_api_key=_read_text(source, "OPENAI_API_KEY", ""),
+             openai_transcription_model=_read_text(source, "OPENAI_TRANSCRIPTION_MODEL", DEFAULT_TRANSCRIPTION_MODEL),
++            openai_text_model=_read_text(source, "OPENAI_TEXT_MODEL", DEFAULT_TEXT_MODEL),
+             openai_tts_model=_read_text(source, "OPENAI_TTS_MODEL", DEFAULT_TTS_MODEL),
+             openai_tts_voice=_read_text(source, "OPENAI_TTS_VOICE", DEFAULT_TTS_VOICE),
++            runtime_temp_dir=_read_text(source, "GRAND_WIZARD_TEMP_DIR", DEFAULT_RUNTIME_TEMP_DIR),
+         )
+ 
+     def with_server_overrides(self, host: str | None = None, port: int | None = None) -> "RuntimeSettings":
+@@ -100,6 +106,7 @@ class RuntimeSettings:
+             "api_key_configured": self.openai_configured,
+             "transcription_model_configured": bool(self.openai_transcription_model),
+             "tts_model_configured": bool(self.openai_tts_model),
++            "text_model_configured": bool(self.openai_text_model),
+             "tts_voice_configured": bool(self.openai_tts_voice),
+             "ready": self.openai_configured,
+         }
+@@ -111,15 +118,6 @@ def _read_text(env: Mapping[str, str], name: str, default: str) -> str:
+         return default
+     return value.strip()
+ 
+-def _read_text_any(env: Mapping[str, str], names: tuple[str, ...], default: str) -> str:
+-    for name in names:
+-        value = env.get(name)
+-        if value is not None and value.strip() != "":
+-            return value.strip()
+-    return default
+-
+-
+-
+ def _read_text_any(env: Mapping[str, str], names: tuple[str, ...], default: str) -> str:
+     for name in names:
+         value = env.get(name)
+diff --git a/requirements.txt b/requirements.txt
+index 1ed0f58..e706df1 100644
+--- a/requirements.txt
++++ b/requirements.txt
+@@ -1,2 +1,4 @@
+ firebase-functions>=0.4,<1
+ firebase-admin>=6,<8
++openai>=1.40,<2
++imageio-ffmpeg>=0.5,<1
+diff --git a/tests/test_foundation.py b/tests/test_foundation.py
+index b411387..547970b 100644
+--- a/tests/test_foundation.py
++++ b/tests/test_foundation.py
+@@ -49,6 +49,7 @@ class RuntimeSettingsTests(unittest.TestCase):
+         self.assertFalse(settings.firebase_configured)
+         self.assertFalse(settings.openai_configured)
+         self.assertEqual(settings.openai_transcription_model, "whisper-1")
++        self.assertEqual(settings.openai_text_model, "gpt-4.1-mini")
+         self.assertEqual(settings.openai_tts_model, "tts-1")
+         self.assertEqual(settings.openai_tts_voice, "alloy")
+ 
+@@ -74,6 +75,8 @@ class RuntimeSettingsTests(unittest.TestCase):
+                 "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+                 "OPENAI_API_KEY": "configured-openai-key",
+                 "OPENAI_TRANSCRIPTION_MODEL": "gpt-4o-mini-transcribe",
++                "OPENAI_TEXT_MODEL": "gpt-4.1",
++                "GRAND_WIZARD_TEMP_DIR": "/tmp/grand-wizard-tests",
+                 "OPENAI_TTS_MODEL": "gpt-4o-mini-tts",
+                 "OPENAI_TTS_VOICE": "ash",
+             }
+@@ -88,8 +91,10 @@ class RuntimeSettingsTests(unittest.TestCase):
+         self.assertEqual(settings.firebase_project_id, "grand-wizard-test")
+         self.assertEqual(settings.firebase_storage_bucket, "grand-wizard-test.appspot.com")
+         self.assertEqual(settings.openai_transcription_model, "gpt-4o-mini-transcribe")
++        self.assertEqual(settings.openai_text_model, "gpt-4.1")
+         self.assertEqual(settings.openai_tts_model, "gpt-4o-mini-tts")
+         self.assertEqual(settings.openai_tts_voice, "ash")
++        self.assertEqual(settings.runtime_temp_dir, "/tmp/grand-wizard-tests")
+ 
+     def test_grand_wizard_firebase_env_aliases_work_on_firebase_functions(self) -> None:
+         settings = RuntimeSettings.from_env(
+diff --git a/tests/test_http_api.py b/tests/test_http_api.py
+index 75c88cb..d54c0bd 100644
+--- a/tests/test_http_api.py
++++ b/tests/test_http_api.py
+@@ -6,7 +6,7 @@ from http.client import HTTPConnection
+ from http.server import ThreadingHTTPServer
+ from threading import Thread
+ 
+-from grand_wizard_backend.domain import ClipJobId, ClipJobState
++from grand_wizard_backend.domain import ClipJobId, ClipJobState, PlatformId
+ from grand_wizard_backend.http_api import route
+ from grand_wizard_backend.pipeline import (
+     RuntimeConfigurationError,
+@@ -318,6 +318,7 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+                 "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                 "FIREBASE_PROJECT_ID": "grand-wizard-test",
+                 "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
++                "OPENAI_API_KEY": "test-openai-key",
+             }
+         )
+ 
+@@ -383,6 +384,7 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+                 "GRAND_WIZARD_ENV": "production",
+                 "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                 "FIREBASE_PROJECT_ID": "grand-wizard-test",
++                "OPENAI_API_KEY": "test-openai-key",
+                 "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+             }
+         )
+@@ -433,31 +435,49 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+                     self.assertNotIn(unsafe_secret, body_text)
+                     self.assertNotIn("billing disabled", body_text)
+ 
+-    def test_production_runtime_can_select_firestore_and_storage_adapters_with_injected_clients(self) -> None:
++    def test_production_runtime_can_run_real_component_graph_with_injected_fakes(self) -> None:
+         settings = RuntimeSettings.from_env(
+             {
+                 "GRAND_WIZARD_ENV": "production",
+                 "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                 "FIREBASE_PROJECT_ID": "grand-wizard-test",
+                 "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
++                "OPENAI_API_KEY": "test-openai-key",
++                "OPENAI_TEXT_MODEL": "gpt-test-text",
+             }
+         )
+         firestore_client = RecordingFirestoreClient()
+         bucket = RecordingBucket("grand-wizard-test.appspot.com")
+-        pipeline = build_runtime_pipeline(settings, firestore_client=firestore_client, storage_bucket=bucket)
++        source_path = "uploads/owner-browser/session/raw-gameplay.mp4"
++        bucket.blobs[source_path] = RecordingBlob(source_path, data=b"source-video")
++        openai_client = RecordingProductionOpenAIClient()
++        pipeline = build_runtime_pipeline(
++            settings,
++            firestore_client=firestore_client,
++            storage_bucket=bucket,
++            openai_client=openai_client,
++            ffmpeg_executable="ffmpeg-test",
++            ffmpeg_runner=recording_ffmpeg_runner,
++        )
+ 
+         job = pipeline.run(
+             build_local_create_request(
+-                filename="firebase-backed.mp4",
+-                source_uri="gs://grand-wizard-test.appspot.com/uploads/firebase-backed.mp4",
++                filename="raw-gameplay.mp4",
++                source_uri=f"gs://grand-wizard-test.appspot.com/{source_path}",
++                duration_ms=35_000,
++                platform_ids=["tiktok"],
+             )
+         )
+         loaded = pipeline.job_store.get(ClipJobId(job.job_id.value))
+ 
+         self.assertEqual(loaded, job)
++        self.assertEqual(job.state, ClipJobState.DELIVERED)
++        self.assertEqual(job.highlights[0].source_range, job.rendered_clips[0].source_range)
++        self.assertEqual(openai_client.transcription_requests[0]["timestamp_granularities"], ["segment"])
++        self.assertEqual(openai_client.response_requests[0]["model"], "gpt-test-text")
+         self.assertIn(job.job_id.value, firestore_client.documents)
+-        self.assertGreaterEqual(len(bucket.blobs), 4)
+-        self.assertTrue(all(name.startswith("grand-wizard/") for name in bucket.blobs))
++        self.assertGreaterEqual(len(bucket.blobs), 5)
++        self.assertTrue(all(name.startswith(("grand-wizard/", "uploads/")) for name in bucket.blobs))
+ 
+     def test_production_upload_session_uses_firebase_storage_resumable_boundary(self) -> None:
+         settings = RuntimeSettings.from_env(
+@@ -625,6 +645,7 @@ def build_local_create_request(**overrides: object):
+         filename=str(payload["filename"]),
+         duration_ms=int(payload["duration_ms"]),
+         content_type=str(payload["content_type"]),
++        platform_ids=tuple(PlatformId(str(item)) for item in payload.get("platform_ids", ())),
+     )
+ 
+ 
+@@ -672,16 +693,18 @@ class RecordingBucket:
+         self.blobs: dict[str, RecordingBlob] = {}
+ 
+     def blob(self, name: str):
+-        blob = RecordingBlob(name)
+-        self.blobs[name] = blob
++        blob = self.blobs.get(name)
++        if blob is None:
++            blob = RecordingBlob(name)
++            self.blobs[name] = blob
+         return blob
+ 
+ 
+ class RecordingBlob:
+-    def __init__(self, name: str) -> None:
++    def __init__(self, name: str, data: bytes = b"") -> None:
+         self.name = name
+         self.content_type = ""
+-        self.data = b""
++        self.data = data
+         self.resumable_sessions: list[dict[str, object]] = []
+ 
+     def create_resumable_upload_session(
+@@ -699,6 +722,97 @@ class RecordingBlob:
+         self.content_type = content_type
+         self.data = file_obj.read()
+ 
++    def download_to_filename(self, filename: str) -> None:
++        with open(filename, "wb") as file_obj:
++            file_obj.write(self.data)
++
++
++class RecordingProductionOpenAIClient:
++    def __init__(self) -> None:
++        self.transcription_requests: list[dict] = []
++        self.response_requests: list[dict] = []
++        self.speech_requests: list[dict] = []
++        self.audio = RecordingProductionAudio(self)
++        self.responses = RecordingProductionResponses(self)
++
++
++class RecordingProductionAudio:
++    def __init__(self, client: RecordingProductionOpenAIClient) -> None:
++        self.transcriptions = RecordingProductionTranscriptions(client)
++        self.speech = RecordingProductionSpeech(client)
++
++
++class RecordingProductionTranscriptions:
++    def __init__(self, client: RecordingProductionOpenAIClient) -> None:
++        self._client = client
++
++    def create(self, **kwargs):
++        self._client.transcription_requests.append(kwargs)
++        return {"segments": [{"start": 2.0, "end": 4.0, "text": " Great moment ", "avg_logprob": -0.1}]}
++
++
++class RecordingProductionSpeech:
++    def __init__(self, client: RecordingProductionOpenAIClient) -> None:
++        self._client = client
++
++    def create(self, **kwargs):
++        self._client.speech_requests.append(kwargs)
++        return RecordingProductionSpeechResponse()
++
++
++class RecordingProductionSpeechResponse:
++    def read(self) -> bytes:
++        return b"speech-bytes"
++
++
++class RecordingProductionResponses:
++    def __init__(self, client: RecordingProductionOpenAIClient) -> None:
++        self._client = client
++
++    def create(self, **kwargs):
++        self._client.response_requests.append(kwargs)
++        if len(self._client.response_requests) == 1:
++            return {
++                "output_text": json.dumps(
++                    {
++                        "highlights": [
++                            {
++                                "id": "highlight-01",
++                                "start_ms": 2_000,
++                                "end_ms": 4_000,
++                                "title": "Great moment",
++                                "reason": "The transcript contains the hook.",
++                                "segment_ids": ["seg-00-00"],
++                            }
++                        ]
++                    }
++                )
++            }
++        return {
++            "output_text": json.dumps(
++                {
++                    "full_transcript_summary": "One strong hook from the uploaded source.",
++                    "highlights": [
++                        {
++                            "id": "highlight-01",
++                            "platforms": {
++                                "tiktok": {
++                                    "headline": "Great moment",
++                                    "caption": "Great moment lands fast.",
++                                    "tags": ["#GrandWizard"],
++                                }
++                            },
++                        }
++                    ],
++                }
++            )
++        }
++
++
++def recording_ffmpeg_runner(args: tuple[str, ...]) -> None:
++    with open(args[-1], "wb") as file_obj:
++        file_obj.write(f"ffmpeg:{' '.join(args)}".encode())
++
+ 
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_production_media_pipeline.py b/tests/test_production_media_pipeline.py
+new file mode 100644
+index 0000000..2d85fda
+--- /dev/null
++++ b/tests/test_production_media_pipeline.py
+@@ -0,0 +1,414 @@
++from __future__ import annotations
++
++import json
++import tempfile
++import unittest
++from pathlib import Path
++
++from grand_wizard_backend.adapters import (
++    FirebaseStorageMediaSourceLoader,
++    FfmpegMediaProcessor,
++    LocalAssetStore,
++    OpenAIResponsesHighlightSelector,
++    OpenAIResponsesTextGenerationService,
++    OpenAIWhisperTranscriptionService,
++    audio_batch_file_loader,
++)
++from grand_wizard_backend.domain import (
++    AudioBatch,
++    HighlightId,
++    HighlightRange,
++    MediaAssetId,
++    MediaSource,
++    MediaSourceId,
++    PlatformId,
++    PlatformTextConfig,
++    TimestampRange,
++    TranscriptSegment,
++    TranscriptSegmentId,
++)
++from grand_wizard_backend.http_api import route
++from grand_wizard_backend.pipeline import RuntimeConfigurationError, build_runtime_pipeline
++from grand_wizard_backend.ports import (
++    AttachNarrationRequest,
++    AudioExtractionRequest,
++    ClipRenderRequest,
++    HighlightSelectionRequest,
++    MediaSourceLoadRequest,
++    NarrationResult,
++    TextGenerationRequest,
++    TranscriptionRequest,
++)
++from grand_wizard_backend.settings import RuntimeSettings
++
++
++OWNER_TOKEN = "configured-test-token"
++AUTH_HEADERS = {"Authorization": f"Bearer {OWNER_TOKEN}"}
++JOB_ID = MediaSourceId("raw-gameplay")
++
++
++class FirebaseStorageMediaSourceLoaderTests(unittest.TestCase):
++    def test_loader_downloads_owner_scoped_configured_bucket_source_to_temp(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            bucket = RecordingBucket("grand-wizard-test.appspot.com")
++            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = RecordingBlob(data=b"video-source")
++            loader = FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir)
++
++            loaded = loader.load_source(
++                MediaSourceLoadRequest(
++                    job_id=clip_job_id(),
++                    owner_id="owner-browser",
++                    source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4"),
++                )
++            )
++
++            self.assertEqual(Path(loaded.local_path).read_bytes(), b"video-source")
++            self.assertTrue(str(loaded.local_path).startswith(temp_dir))
++            self.assertEqual(bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"].downloads, 1)
++
++    def test_loader_rejects_unsupported_wrong_bucket_and_non_owner_sources(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            bucket = RecordingBucket("grand-wizard-test.appspot.com")
++            loader = FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir)
++            bad_uris = (
++                "https://storage.googleapis.com/grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4",
++                "gs://other-bucket/uploads/owner-browser/session/raw.mp4",
++                "gs://grand-wizard-test.appspot.com/uploads/other-owner/session/raw.mp4",
++                "gs://grand-wizard-test.appspot.com/uploads/owner-browser/../raw.mp4",
++            )
++
++            for uri in bad_uris:
++                with self.subTest(uri=uri):
++                    with self.assertRaises(ValueError):
++                        loader.load_source(
++                            MediaSourceLoadRequest(job_id=clip_job_id(), owner_id="owner-browser", source=media_source(uri))
++                        )
++
++
++class FfmpegMediaProcessorTests(unittest.TestCase):
++    def test_extract_audio_batches_cut_render_and_mux_with_timestamp_metadata(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            source_path = Path(temp_dir) / "source.mp4"
++            source_path.write_bytes(b"source")
++            runner = RecordingFfmpegRunner()
++            asset_store = LocalAssetStore()
++            processor = FfmpegMediaProcessor(
++                asset_store,
++                StaticMediaSourceLoader(str(source_path)),
++                temp_dir=temp_dir,
++                ffmpeg_executable="ffmpeg-test",
++                runner=runner,
++            )
++            source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4", duration_ms=65_000)
++
++            audio = processor.extract_audio(
++                AudioExtractionRequest(job_id=clip_job_id(), owner_id="owner-browser", source=source, batch_duration_ms=30_000)
++            )
++
++            self.assertEqual([batch.source_range for batch in audio.batches], [TimestampRange(0, 30_000), TimestampRange(30_000, 60_000), TimestampRange(60_000, 65_000)])
++            self.assertTrue(all(Path(batch.uri.removeprefix("file://")).is_file() for batch in audio.batches))
++            highlight = HighlightRange(
++                highlight_id=HighlightId("highlight-01"),
++                source_range=TimestampRange(10_000, 15_000),
++                title="Hook",
++                reason="Strong standalone moment",
++                source_segment_ids=(TranscriptSegmentId("seg-01"),),
++            )
++            clip = processor.render_clip(
++                ClipRenderRequest(job_id=clip_job_id(), owner_id="owner-browser", source=source, highlight=highlight)
++            )
++            narration_path = Path(temp_dir) / "narration.mp3"
++            narration_path.write_bytes(b"speech")
++            narrated = processor.attach_narration(
++                AttachNarrationRequest(
++                    job_id=clip_job_id(),
++                    clip=clip,
++                    narration=NarrationResult(
++                        asset_id=MediaAssetId("narration-01"),
++                        uri=f"file://{narration_path}",
++                        source_range=highlight.source_range,
++                        script="Narrate the hook",
++                        local_uri=f"file://{narration_path}",
++                    ),
++                )
++            )
++            self.assertEqual(clip.source_range, highlight.source_range)
++            self.assertEqual(narrated.source_range, highlight.source_range)
++            self.assertEqual(narrated.narration_asset_id, MediaAssetId("narration-01"))
++            self.assertIn("-ss", runner.commands[0])
++            self.assertIn("10.000", runner.commands[3])
++
++    def test_render_rejects_highlight_outside_source(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            source_path = Path(temp_dir) / "source.mp4"
++            source_path.write_bytes(b"source")
++            processor = FfmpegMediaProcessor(
++                LocalAssetStore(),
++                StaticMediaSourceLoader(str(source_path)),
++                temp_dir=temp_dir,
++                ffmpeg_executable="ffmpeg-test",
++                runner=RecordingFfmpegRunner(),
++            )
++            highlight = HighlightRange(
++                highlight_id=HighlightId("highlight-01"),
++                source_range=TimestampRange(70_000, 75_000),
++                title="Bad",
++                reason="Outside source",
++                source_segment_ids=(TranscriptSegmentId("seg-01"),),
++            )
++
++            with self.assertRaises(ValueError):
++                processor.render_clip(
++                    ClipRenderRequest(job_id=clip_job_id(), owner_id="owner-browser", source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=65_000), highlight=highlight)
++                )
++
++
++class OpenAITranscriptionBoundaryTests(unittest.TestCase):
++    def test_whisper_payload_and_batch_offset_math_are_deterministic(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            audio_one = Path(temp_dir) / "one.wav"
++            audio_two = Path(temp_dir) / "two.wav"
++            audio_one.write_bytes(b"one")
++            audio_two.write_bytes(b"two")
++            batches = (
++                AudioBatch(MediaAssetId("batch-00"), TimestampRange(0, 30_000), f"file://{audio_one}", 16_000),
++                AudioBatch(MediaAssetId("batch-01"), TimestampRange(30_000, 60_000), f"file://{audio_two}", 16_000),
++            )
++            client = RecordingTranscriptionOpenAIClient()
++            transcriber = OpenAIWhisperTranscriptionService(client, audio_batch_file_loader, model="whisper-test")
++
++            result = transcriber.transcribe(TranscriptionRequest(job_id=clip_job_id(), audio_batches=batches))
++
++            self.assertEqual(client.requests[0]["model"], "whisper-test")
++            self.assertEqual(client.requests[0]["timestamp_granularities"], ["segment"])
++            self.assertEqual(result.segments[0].source_range, TimestampRange(1_000, 2_500))
++            self.assertEqual(result.segments[1].source_range, TimestampRange(31_000, 32_500))
++
++
++class OpenAIResponsesValidationTests(unittest.TestCase):
++    def test_highlight_selector_validates_ranges_and_segment_ids(self) -> None:
++        source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=20_000)
++        segment = transcript_segment("seg-01", 1_000, 4_000)
++        selector = OpenAIResponsesHighlightSelector(
++            RecordingResponsesClient({"highlights": [{"id": "highlight-01", "start_ms": 1_000, "end_ms": 4_000, "title": "Hook", "reason": "Good", "segment_ids": ["seg-01"]}]}),
++            model="gpt-test",
++        )
++
++        result = selector.select(HighlightSelectionRequest(job_id=clip_job_id(), source=source, transcript_segments=(segment,)))
++
++        self.assertEqual(result.highlights[0].source_range, TimestampRange(1_000, 4_000))
++        self.assertEqual(result.highlights[0].source_segment_ids, (TranscriptSegmentId("seg-01"),))
++
++        invalid_payloads = (
++            {"highlights": [{"id": "highlight-01", "start_ms": 1_000, "end_ms": 25_000, "title": "Hook", "reason": "Bad", "segment_ids": ["seg-01"]}]},
++            {"highlights": [{"id": "highlight-01", "start_ms": 1_000, "end_ms": 4_000, "title": "Hook", "reason": "Bad", "segment_ids": ["missing"]}]},
++        )
++        for payload in invalid_payloads:
++            with self.subTest(payload=payload):
++                with self.assertRaises(ValueError):
++                    OpenAIResponsesHighlightSelector(RecordingResponsesClient(payload), model="gpt-test").select(
++                        HighlightSelectionRequest(job_id=clip_job_id(), source=source, transcript_segments=(segment,))
++                    )
++
++    def test_text_generator_validates_platform_copy_before_storing_artifact(self) -> None:
++        source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4")
++        segment = transcript_segment("seg-01", 1_000, 4_000)
++        highlight = HighlightRange(
++            highlight_id=HighlightId("highlight-01"),
++            source_range=TimestampRange(1_000, 4_000),
++            title="Hook",
++            reason="Good",
++            source_segment_ids=(TranscriptSegmentId("seg-01"),),
++        )
++        config = PlatformTextConfig(
++            platform_id=PlatformId("tiktok"),
++            display_name="TikTok",
++            prompt_description="Short hook",
++            max_caption_chars=20,
++            headline_required=True,
++            hashtag_style="2 tags",
++        )
++        asset_store = LocalAssetStore()
++        generator = OpenAIResponsesTextGenerationService(
++            RecordingResponsesClient(
++                {
++                    "full_transcript_summary": "A concise summary.",
++                    "highlights": [
++                        {
++                            "id": "highlight-01",
++                            "platforms": {"tiktok": {"headline": "Hook", "caption": "Short caption", "tags": ["#gw"]}},
++                        }
++                    ],
++                }
++            ),
++            asset_store,
++            model="gpt-test",
++        )
++
++        result = generator.generate(
++            TextGenerationRequest(
++                job_id=clip_job_id(),
++                source=source,
++                transcript_segments=(segment,),
++                highlights=(highlight,),
++                platform_configs=(config,),
++            )
++        )
++
++        self.assertEqual(result.full_text_output.summary, "A concise summary.")
++        self.assertIn(b"Short caption", asset_store.get_bytes(result.full_text_output.asset_id))
++
++        invalid_payloads = (
++            {"full_transcript_summary": "Bad", "highlights": [{"id": "highlight-01", "platforms": {"instagram": {"headline": "x", "caption": "x", "tags": []}}}]},
++            {"full_transcript_summary": "Bad", "highlights": [{"id": "highlight-01", "platforms": {"tiktok": {"headline": "Hook", "caption": "this caption is far too long", "tags": []}}}]},
++        )
++        for payload in invalid_payloads:
++            with self.subTest(payload=payload):
++                with self.assertRaises(ValueError):
++                    OpenAIResponsesTextGenerationService(RecordingResponsesClient(payload), LocalAssetStore(), model="gpt-test").generate(
++                        TextGenerationRequest(
++                            job_id=clip_job_id(),
++                            source=source,
++                            transcript_segments=(segment,),
++                            highlights=(highlight,),
++                            platform_configs=(config,),
++                        )
++                    )
++
++
++class ProductionConfigurationFailureTests(unittest.TestCase):
++    def test_missing_openai_key_fails_closed_without_token_leakage(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_ENV": "production",
++                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
++                "FIREBASE_PROJECT_ID": "grand-wizard-test",
++                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
++            }
++        )
++
++        with self.assertRaises(RuntimeConfigurationError):
++            build_runtime_pipeline(settings, firestore_client=object(), storage_bucket=RecordingBucket("grand-wizard-test.appspot.com"))
++
++        response = route(
++            "POST",
++            "/jobs",
++            headers=AUTH_HEADERS,
++            settings=settings,
++            body=json.dumps({"owner_id": "owner-browser", "source_uri": "gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", "filename": "raw.mp4", "duration_ms": 1_000, "content_type": "video/mp4"}),
++        )
++        body = response.body.decode()
++        self.assertEqual(response.status.value, 503)
++        self.assertIn("OPENAI_API_KEY must be configured", body)
++        self.assertNotIn(OWNER_TOKEN, body)
++        self.assertNotIn("test-openai-key", body)
++
++
++def clip_job_id():
++    from grand_wizard_backend.domain import ClipJobId
++
++    return ClipJobId("job-raw-gameplay")
++
++
++def media_source(uri: str, duration_ms: int = 30_000) -> MediaSource:
++    return MediaSource(
++        source_id=JOB_ID,
++        original_uri=uri,
++        filename="raw-gameplay.mp4",
++        duration_ms=duration_ms,
++        content_type="video/mp4",
++    )
++
++
++def transcript_segment(segment_id: str, start_ms: int, end_ms: int) -> TranscriptSegment:
++    return TranscriptSegment(
++        segment_id=TranscriptSegmentId(segment_id),
++        source_range=TimestampRange(start_ms, end_ms),
++        text="The hook lands clearly.",
++        confidence=0.9,
++    )
++
++
++class RecordingBucket:
++    def __init__(self, name: str) -> None:
++        self.name = name
++        self.blobs: dict[str, RecordingBlob] = {}
++
++    def blob(self, name: str):
++        blob = self.blobs.get(name)
++        if blob is None:
++            blob = RecordingBlob()
++            self.blobs[name] = blob
++        return blob
++
++
++class RecordingBlob:
++    def __init__(self, data: bytes = b"") -> None:
++        self.data = data
++        self.downloads = 0
++        self.content_type = ""
++
++    def download_to_filename(self, filename: str) -> None:
++        self.downloads += 1
++        with open(filename, "wb") as file_obj:
++            file_obj.write(self.data)
++
++    def upload_from_file(self, file_obj, content_type: str, rewind: bool) -> None:
++        if rewind:
++            file_obj.seek(0)
++        self.content_type = content_type
++        self.data = file_obj.read()
++
++
++class StaticMediaSourceLoader:
++    def __init__(self, local_path: str) -> None:
++        self.local_path = local_path
++
++    def load_source(self, request: MediaSourceLoadRequest):
++        from grand_wizard_backend.ports import LoadedMediaSource
++
++        return LoadedMediaSource(source=request.source, local_path=self.local_path)
++
++
++class RecordingFfmpegRunner:
++    def __init__(self) -> None:
++        self.commands: list[tuple[str, ...]] = []
++
++    def __call__(self, args: tuple[str, ...]) -> None:
++        self.commands.append(args)
++        Path(args[-1]).write_bytes(f"ffmpeg:{' '.join(args)}".encode())
++
++
++class RecordingTranscriptionOpenAIClient:
++    def __init__(self) -> None:
++        self.requests: list[dict] = []
++        self.audio = RecordingAudio(self)
++
++
++class RecordingAudio:
++    def __init__(self, client: RecordingTranscriptionOpenAIClient) -> None:
++        self.transcriptions = RecordingTranscriptions(client)
++
++
++class RecordingTranscriptions:
++    def __init__(self, client: RecordingTranscriptionOpenAIClient) -> None:
++        self.client = client
++
++    def create(self, **kwargs):
++        self.client.requests.append(kwargs)
++        return {"segments": [{"start": 1.0, "end": 2.5, "text": " Segment ", "avg_logprob": -0.05}]}
++
++
++class RecordingResponsesClient:
++    def __init__(self, payload: dict) -> None:
++        self.payload = payload
++        self.requests: list[dict] = []
++        self.responses = self
++
++    def create(self, **kwargs):
++        self.requests.append(kwargs)
++        return {"output_text": json.dumps(self.payload)}
++
++
++if __name__ == "__main__":
++    unittest.main()
