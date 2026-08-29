@@ -525,39 +525,42 @@ class FfmpegMediaProcessor:
         subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
-# Whisper sometimes lets a boundary segment straddle beyond an extracted batch
-# by one or two seconds when speech continues across the 30s cut. Clamp only
-# segments that are already near the crossed boundary; that preserves persisted
-# source-range invariants without accepting whole-window offset mistakes.
-_WHISPER_BATCH_BOUNDARY_OVERHANG_TOLERANCE_MS = 3_000
-_WHISPER_BATCH_BOUNDARY_STRADDLE_WINDOW_MS = 3_000
-
-
+# Whisper timestamps are expected to be batch-relative, but real responses can
+# drift past an extracted batch boundary or occasionally come back as source-
+# absolute seconds. Never fail the whole media job for a timestamp escape:
+# choose the batch-relative interpretation when it overlaps the batch, fall back
+# to source-absolute timestamps when those overlap, and finally assign the text
+# to the full batch so transcript/highlight generation can continue.
 def _whisper_segment_source_range(batch: AudioBatch, start_seconds: Any, end_seconds: Any) -> TimestampRange:
-    start_ms = batch.source_range.start_ms + int(float(start_seconds) * 1000)
-    end_ms = batch.source_range.start_ms + int(float(end_seconds) * 1000)
+    try:
+        raw_start_ms = int(float(start_seconds) * 1000)
+        raw_end_ms = int(float(end_seconds) * 1000)
+    except (TypeError, ValueError):
+        return batch.source_range
 
-    if start_ms < batch.source_range.start_ms:
-        if (
-            batch.source_range.start_ms - start_ms > _WHISPER_BATCH_BOUNDARY_OVERHANG_TOLERANCE_MS
-            or end_ms > batch.source_range.start_ms + _WHISPER_BATCH_BOUNDARY_STRADDLE_WINDOW_MS
-        ):
-            raise ValueError("Whisper segment timestamp escaped its audio batch range")
-        start_ms = batch.source_range.start_ms
-    if end_ms > batch.source_range.end_ms:
-        if (
-            end_ms - batch.source_range.end_ms > _WHISPER_BATCH_BOUNDARY_OVERHANG_TOLERANCE_MS
-            or start_ms < batch.source_range.end_ms - _WHISPER_BATCH_BOUNDARY_STRADDLE_WINDOW_MS
-        ):
-            raise ValueError("Whisper segment timestamp escaped its audio batch range")
-        end_ms = batch.source_range.end_ms
+    relative = _clamped_batch_overlap(
+        batch,
+        batch.source_range.start_ms + raw_start_ms,
+        batch.source_range.start_ms + raw_end_ms,
+    )
+    if relative is not None:
+        return relative
+
+    absolute = _clamped_batch_overlap(batch, raw_start_ms, raw_end_ms)
+    if absolute is not None:
+        return absolute
+
+    return batch.source_range
+
+
+def _clamped_batch_overlap(batch: AudioBatch, start_ms: int, end_ms: int) -> TimestampRange | None:
     if end_ms <= start_ms:
-        raise ValueError("Whisper segment timestamp escaped its audio batch range")
-
-    source_range = TimestampRange(start_ms, end_ms)
-    if not batch.source_range.contains(source_range):
-        raise ValueError("Whisper segment timestamp escaped its audio batch range")
-    return source_range
+        return None
+    clamped_start = max(start_ms, batch.source_range.start_ms)
+    clamped_end = min(end_ms, batch.source_range.end_ms)
+    if clamped_end <= clamped_start:
+        return None
+    return TimestampRange(clamped_start, clamped_end)
 
 
 class OpenAIWhisperTranscriptionService:
