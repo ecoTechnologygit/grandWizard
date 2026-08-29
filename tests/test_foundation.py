@@ -326,7 +326,7 @@ class FirebaseEntrypointTests(unittest.TestCase):
 
         firebase_functions = types.ModuleType("firebase_functions")
         firebase_functions.options = types.SimpleNamespace(
-            MemoryOption=types.SimpleNamespace(MB_512="512MiB", GB_1="1GiB")
+            MemoryOption=types.SimpleNamespace(MB_512="512MiB", GB_1="1GiB", GB_2="2GiB")
         )
         firebase_functions.https_fn = types.SimpleNamespace(
             Request=object,
@@ -344,7 +344,7 @@ class FirebaseEntrypointTests(unittest.TestCase):
                 main_module = importlib.import_module("main")
 
                 self.assertEqual(function_options["timeout_sec"], 1800)
-                self.assertEqual(function_options["memory"], "1GiB")
+                self.assertEqual(function_options["memory"], "2GiB")
                 rejected = main_module.api(types.SimpleNamespace(method="POST", path="/jobs/sample", headers={}))
                 accepted = main_module.api(
                     types.SimpleNamespace(

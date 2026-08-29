@@ -12,7 +12,7 @@ initialize_app()
 @https_fn.on_request(
     region="us-central1",
     timeout_sec=1800,
-    memory=options.MemoryOption.GB_1,
+    memory=options.MemoryOption.GB_2,
     invoker="public",
 )
 def api(req: https_fn.Request) -> https_fn.Response:
