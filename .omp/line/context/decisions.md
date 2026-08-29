@@ -6,3 +6,4 @@ T1 — Use a Python standard-library backend foundation — keeps the first priv
 T2 — Use one typed RuntimeSettings shared by local and Firebase routes — prevents auth/config drift while keeping secrets out of health and serialization paths.
 T3 — Keep job HTTP routing shared and fail closed for production Firebase runtime construction — local tests need deterministic in-process state, while deployed owner-only endpoints must not silently fall back to empty local stores when Firestore/Storage clients or required production config are absent.
 T4 — Keep upload sessions outside the job pipeline — clients upload large videos directly to Storage, while the Function only mints owner-scoped instructions and returns a job-ready source URI.
+T5 — Serve the browser console as dependency-free Firebase Hosting static assets — avoids a secret-bearing build step while exercising the live upload/job/delivery API directly from the owner’s browser.
