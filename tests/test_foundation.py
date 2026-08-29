@@ -175,8 +175,9 @@ class FoundationSmokeTests(unittest.TestCase):
         clip = job.rendered_clips[0]
         self.assertEqual(clip.highlight_id, highlight.highlight_id)
         self.assertEqual(clip.source_range, highlight.source_range)
-        self.assertIsNotNone(clip.narration_asset_id)
-        self.assertIn("-narrated", clip.filename)
+        self.assertIsNone(clip.narration_asset_id)
+        self.assertNotIn("-narrated", clip.filename)
+        self.assertEqual(clip.audio_codec, "source")
 
         self.assertIsNotNone(job.full_text_output)
         self.assertIn("Milestone moment", job.full_text_output.transcript_text)
@@ -216,8 +217,6 @@ class FoundationSmokeTests(unittest.TestCase):
 
     def test_clip_asset_stage_renders_highlights_concurrently(self) -> None:
         from threading import Barrier
-        narration_barrier = Barrier(3, timeout=1)
-        mux_barrier = Barrier(3, timeout=1)
         from grand_wizard_backend.domain import (
             ClipJob,
             ClipJobId,
@@ -228,13 +227,11 @@ class FoundationSmokeTests(unittest.TestCase):
         )
         from grand_wizard_backend.pipeline import ClipPipeline, PipelineComponents
         from grand_wizard_backend.ports import (
-            AttachNarrationRequest,
             ClipRenderRequest,
             DeliveryManifest,
             FullTextOutputArtifact,
             HighlightSelectionRequest,
             HighlightSelectionResult,
-            NarrationResult,
             TextGenerationRequest,
             TextGenerationResult,
             TranscriptionResult,
@@ -243,6 +240,7 @@ class FoundationSmokeTests(unittest.TestCase):
         class BarrierMediaProcessor:
             def __init__(self) -> None:
                 self.render_barrier = Barrier(3, timeout=1)
+                self.attach_calls = 0
 
             def extract_audio(self, request):
                 raise AssertionError("extract_audio is not used by this test")
@@ -257,35 +255,13 @@ class FoundationSmokeTests(unittest.TestCase):
                     filename=f"{request.highlight.highlight_id.value}.mp4",
                     content_type="video/mp4",
                     byte_size=1,
-                    video_codec="h264",
-                    audio_codec="aac",
+                    video_codec="source",
+                    audio_codec="source",
                 )
 
-            def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
-                mux_barrier.wait()
-                return RenderedClipAsset(
-                    asset_id=MediaAssetId(f"{request.clip.asset_id.value}-narrated"),
-                    highlight_id=request.clip.highlight_id,
-                    source_range=request.clip.source_range,
-                    uri="local://clip-narrated",
-                    filename=request.clip.filename.replace(".mp4", "-narrated.mp4"),
-                    content_type="video/mp4",
-                    byte_size=2,
-                    video_codec="h264",
-                    audio_codec="aac+narration",
-                    narration_asset_id=request.narration.asset_id,
-                )
-
-        class BarrierNarrator:
-            def synthesize(self, request: NarrationRequest) -> NarrationResult:
-                narration_barrier.wait()
-                return NarrationResult(
-                    asset_id=MediaAssetId(f"{request.highlight.highlight_id.value}-tts"),
-                    uri="local://tts",
-                    source_range=request.highlight.source_range,
-                    script=request.script,
-                )
-
+            def attach_narration(self, request):
+                self.attach_calls += 1
+                raise AssertionError("narration mux is not part of default clip rendering")
         media_processor = BarrierMediaProcessor()
         pipeline = ClipPipeline(
             PipelineComponents(
@@ -294,7 +270,6 @@ class FoundationSmokeTests(unittest.TestCase):
                 media_processor=media_processor,
                 transcriber=object(),
                 highlight_selector=object(),
-                narrator=BarrierNarrator(),
                 text_generator=object(),
                 delivery=object(),
                 platform_registry=PlatformRegistry.from_configs((PlatformTextConfig(PlatformId("tiktok"), "TikTok", "Write short copy.", 120, True, "1 tag"),)),
@@ -322,7 +297,7 @@ class FoundationSmokeTests(unittest.TestCase):
         )
         job = job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlights)
 
-        result = pipeline._render_and_attach_narration(job)
+        result = pipeline._render_original_clips(job)
 
         self.assertEqual(result.state, ClipJobState.NARRATION_ATTACHED)
         self.assertEqual(len(result.rendered_clips), 3)
@@ -330,9 +305,12 @@ class FoundationSmokeTests(unittest.TestCase):
             tuple(clip.highlight_id.value for clip in result.rendered_clips),
             ("highlight-0", "highlight-1", "highlight-2"),
         )
+        self.assertTrue(all(clip.narration_asset_id is None for clip in result.rendered_clips))
+        self.assertTrue(all(clip.audio_codec == "source" for clip in result.rendered_clips))
+        self.assertEqual(media_processor.attach_calls, 0)
 
         clips_rendered = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=())
-        resumed = pipeline._render_and_attach_narration(clips_rendered, record_clips_rendered=False)
+        resumed = pipeline._render_original_clips(clips_rendered, record_clips_rendered=False)
         self.assertEqual(resumed.state, ClipJobState.NARRATION_ATTACHED)
         self.assertEqual(len(resumed.rendered_clips), 3)
 
@@ -356,7 +334,6 @@ class FoundationSmokeTests(unittest.TestCase):
                 media_processor=media_processor,
                 transcriber=object(),
                 highlight_selector=object(),
-                narrator=BarrierNarrator(),
                 text_generator=object(),
                 delivery=object(),
                 platform_registry=PlatformRegistry.from_configs((PlatformTextConfig(PlatformId("tiktok"), "TikTok", "Write short copy.", 120, True, "1 tag"),)),
@@ -498,7 +475,7 @@ class FirebaseEntrypointTests(unittest.TestCase):
                 self.assertEqual(function_options["timeout_sec"], 1800)
                 self.assertEqual(function_options["memory"], "2GiB")
                 self.assertEqual(function_options["max_instances"], 1)
-                self.assertEqual(function_options["concurrency"], 1)
+                self.assertEqual(function_options["concurrency"], 4)
                 rejected = main_module.api(types.SimpleNamespace(method="POST", path="/jobs/sample", headers={}))
                 accepted = main_module.api(
                     types.SimpleNamespace(

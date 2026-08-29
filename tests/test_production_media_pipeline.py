@@ -147,11 +147,13 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
                 )
             )
             self.assertEqual(clip.source_range, highlight.source_range)
+            self.assertEqual(clip.video_codec, "source")
+            self.assertEqual(clip.audio_codec, "source")
             self.assertEqual(narrated.source_range, highlight.source_range)
             self.assertEqual(narrated.narration_asset_id, MediaAssetId("narration-01"))
             self.assertIn("-ss", runner.commands[0])
             self.assertIn("10.000", runner.commands[3])
-            self.assertIn("ultrafast", runner.commands[3])
+            self.assertIn("copy", runner.commands[3])
 
     def test_temp_media_filenames_stay_safe_for_long_job_ids(self) -> None:
         from grand_wizard_backend.domain import ClipJobId

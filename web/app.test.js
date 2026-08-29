@@ -168,7 +168,7 @@ async function testRenderDownloadLinks() {
   app.renderResults(target, {
     job: {
       job_id: "job-123",
-      state: "delivered",
+      state: "narration_attached",
       source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
       highlights: []
     },
@@ -182,6 +182,7 @@ async function testRenderDownloadLinks() {
   assert.match(target.innerHTML, /href="https:\/\/storage\.example\/opening-hook\.mp4\?token=abc"/);
   assert.match(target.innerHTML, /download="opening-hook\.mp4"/);
   assert.match(target.innerHTML, />Download clip<\/a>/);
+  assert.match(target.innerHTML, />clips_ready</);
 }
 
 async function testSafeErrorStages() {

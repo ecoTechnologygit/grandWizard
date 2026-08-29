@@ -507,10 +507,13 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
         self.assertEqual(loaded, job)
         self.assertEqual(job.state, ClipJobState.DELIVERED)
         self.assertEqual(job.highlights[0].source_range, job.rendered_clips[0].source_range)
+        self.assertIsNone(job.rendered_clips[0].narration_asset_id)
+        self.assertEqual(job.rendered_clips[0].audio_codec, "source")
         self.assertEqual(openai_client.transcription_requests[0]["timestamp_granularities"], ["segment"])
         self.assertEqual(openai_client.response_requests[0]["model"], "gpt-test-text")
         self.assertIn(job.job_id.value, firestore_client.documents)
-        self.assertGreaterEqual(len(bucket.blobs), 5)
+        self.assertEqual(openai_client.speech_requests, [])
+        self.assertGreaterEqual(len(bucket.blobs), 3)
         self.assertTrue(all(name.startswith(("grand-wizard/", "uploads/")) for name in bucket.blobs))
 
     def test_production_upload_session_uses_firebase_storage_resumable_boundary(self) -> None:

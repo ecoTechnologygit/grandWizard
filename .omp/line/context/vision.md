@@ -11,9 +11,9 @@ findings for the largest product gaps.
 Ingest a long video from the owner’s browser, iPhone TestFlight app, or private
 home-network path into a Firebase-hosted backend that does not depend on the
 owner’s computer staying online. The service should extract and transcribe audio,
-identify the moments worth posting, cut the source video to those timestamped
-highlights, add narration when configured, and return clips plus text that are
-ready to download and publish. The system should feel like a dependable private
+identify the moments worth posting, cut the source video and original audio to
+those timestamped highlights, and return clips plus caption text that are ready to
+download and publish. The system should feel like a dependable private
 production tool: clear job state, recoverable failures, repeatable output, and no
 manual timestamp hunting.
 
@@ -27,24 +27,24 @@ manual timestamp hunting.
    preserve accurate timestamps for the source media.
 4. **Select highlights** — identify important, interesting, milestone moments
    from the transcript/audio context and produce timestamped clip plans.
-5. **Cut video clips** — render highlight videos from the original source using
-   the selected timestamp ranges.
-6. **Attach narration** — add configured narration to generated clips without
-   destroying the original media reference.
-7. **Generate text outputs** — produce both a full transcript/summary artifact
-   and platform-specific highlight copy suitable for posting.
-8. **Deliver assets** — expose rendered clips, transcript artifacts, platform
-   metadata, and download actions in the app.
+5. **Cut original-media clips** — render short-form highlight videos from the
+   original source video and audio using the selected timestamp ranges.
+6. **Generate text outputs** — produce both a full transcript/summary artifact
+   and platform-specific captions such as “Cramer says Nvidia is a buy here and
+   can double.”
+7. **Deliver assets** — expose rendered clips, transcript artifacts, platform
+   captions/metadata, and download actions in the app.
 
 ## Pillars (ranked)
 
 1. **Timestamp correctness** — transcript segments, selected highlights, clip
-   cuts, narration timing, and metadata must stay aligned with the source video.
+   cuts, original audio/video, captions, and metadata must stay aligned with the
+   source video.
 2. **Production job reliability** — ingestion, batching, transcription, clipping,
-   narration, and uploads are resumable, observable, and safe to retry.
-3. **Platform-extensible copy** — each posting platform has its own prompt/config
-   for highlight text; adding a new platform must not require rewriting the core
-   pipeline.
+   text generation, uploads, and delivery are resumable, observable, and safe to retry.
+3. **Platform-extensible captions** — each posting platform has its own
+   prompt/config for caption text; adding a new platform must not require
+   rewriting the core pipeline.
 4. **Private cloud-first access** — Firebase-backed Functions, state, and storage
    serve the owner’s browser workflow and single-phone TestFlight app before any
    public multi-user SaaS assumptions.

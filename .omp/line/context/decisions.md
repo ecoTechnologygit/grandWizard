@@ -10,3 +10,4 @@ T5 — Serve the browser console as dependency-free Firebase Hosting static asse
 T6 — Bind Firebase Storage resumable sessions to the HTTP Origin header — Google Cloud Storage needs origin context at session creation for browser-readable direct-upload responses while the `/uploads` JSON contract stays metadata-only.
 T7 — Production media jobs use Firebase Storage downloads, OpenAI transcription/responses/speech, and ffmpeg temp-file rendering behind explicit production config — deployed non-sample jobs must fail closed without credentials while local dev/tests stay deterministic.
 T8 — Clamp only narrow Whisper batch-boundary drift at the transcription adapter — preserves persisted source-range invariants while tolerating encoder/model timestamp rounding.
+T9 — Default clips keep original video and audio without generated narration — owner wants short-form source clips plus platform captions, so TTS/mux narration is no longer on the production path.

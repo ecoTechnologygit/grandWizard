@@ -7,7 +7,6 @@ from typing import Callable
 from .adapters import (
     DeterministicHighlightSelector,
     DeterministicMediaProcessor,
-    DeterministicNarrationService,
     DeterministicTextGenerationService,
     DeterministicTranscriptionService,
     FirebaseAssetStore,
@@ -21,7 +20,6 @@ from .adapters import (
     LocalRawVideoUploadSessionCreator,
     OpenAIResponsesHighlightSelector,
     OpenAIResponsesTextGenerationService,
-    OpenAITtsNarrationService,
     OpenAIWhisperTranscriptionService,
     audio_batch_file_loader,
 )
@@ -29,7 +27,6 @@ from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId
 from .platforms import PlatformRegistry, default_platform_registry
 from .ports import (
     AssetStore,
-    AttachNarrationRequest,
     AudioExtractionRequest,
     ClipJobCreateRequest,
     ClipRenderRequest,
@@ -38,9 +35,6 @@ from .ports import (
     HighlightSelector,
     JobStateStore,
     MediaProcessor,
-    NarrationRequest,
-    RawVideoUploadSessionCreator,
-    NarrationService,
     TextGenerationRequest,
     TextGenerationService,
     TranscriptionRequest,
@@ -57,7 +51,6 @@ class PipelineComponents:
     media_processor: MediaProcessor
     transcriber: TranscriptionService
     highlight_selector: HighlightSelector
-    narrator: NarrationService
     text_generator: TextGenerationService
     delivery: DeliveryService
     platform_registry: PlatformRegistry
@@ -118,9 +111,9 @@ class ClipPipeline:
                 )
                 job = job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlight_result.highlights)
             elif job.state is ClipJobState.HIGHLIGHTS_SELECTED:
-                job = self._render_and_attach_narration(job)
+                job = self._render_original_clips(job)
             elif job.state is ClipJobState.CLIPS_RENDERED:
-                job = self._render_and_attach_narration(job, record_clips_rendered=False)
+                job = self._render_original_clips(job, record_clips_rendered=False)
             elif job.state is ClipJobState.NARRATION_ATTACHED:
                 text_result = self._components.text_generator.generate(
                     TextGenerationRequest(
@@ -170,13 +163,13 @@ class ClipPipeline:
             transcript_segments=transcription_result.segments,
         )
 
-    def _render_and_attach_narration(self, job: ClipJob, *, record_clips_rendered: bool = True) -> ClipJob:
+    def _render_original_clips(self, job: ClipJob, *, record_clips_rendered: bool = True) -> ClipJob:
         rendered_job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=()) if record_clips_rendered else job
         if not job.highlights:
             return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=())
 
-        def render_attach(highlight: HighlightRange) -> RenderedClipAsset:
-            clip = self._components.media_processor.render_clip(
+        def render_original_clip(highlight: HighlightRange) -> RenderedClipAsset:
+            return self._components.media_processor.render_clip(
                 ClipRenderRequest(
                     job_id=job.job_id,
                     owner_id=job.owner_id,
@@ -184,25 +177,11 @@ class ClipPipeline:
                     highlight=highlight,
                 )
             )
-            return self._attach_narration(rendered_job, clip)
 
         worker_count = min(_CLIP_ASSET_WORKER_LIMIT, len(job.highlights))
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            narrated_clips = tuple(executor.map(render_attach, job.highlights))
-        return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=narrated_clips)
-
-    def _attach_narration(self, job: ClipJob, clip: RenderedClipAsset) -> RenderedClipAsset:
-        highlight = next(item for item in job.highlights if item.highlight_id == clip.highlight_id)
-        narration = self._components.narrator.synthesize(
-            NarrationRequest(
-                job_id=job.job_id,
-                highlight=highlight,
-                script=f"Narration for {highlight.title}: {highlight.reason}",
-            )
-        )
-        return self._components.media_processor.attach_narration(
-            AttachNarrationRequest(job_id=job.job_id, clip=clip, narration=narration)
-        )
+            clips = tuple(executor.map(render_original_clip, job.highlights))
+        return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=clips)
 
     @staticmethod
     def _new_job(request: ClipJobCreateRequest) -> ClipJob:
@@ -271,13 +250,6 @@ def build_runtime_pipeline(
             highlight_selector=OpenAIResponsesHighlightSelector(
                 actual_openai_client,
                 model=runtime_settings.openai_text_model,
-            ),
-            narrator=OpenAITtsNarrationService(
-                actual_openai_client,
-                asset_store,
-                model=runtime_settings.openai_tts_model,
-                voice=runtime_settings.openai_tts_voice,
-                temp_dir=temp_dir,
             ),
             text_generator=OpenAIResponsesTextGenerationService(
                 actual_openai_client,
@@ -377,8 +349,6 @@ def _validate_production_job_settings(runtime_settings: RuntimeSettings) -> None
         raise RuntimeConfigurationError("OPENAI_TRANSCRIPTION_MODEL must be configured in production")
     if not runtime_settings.openai_text_model:
         raise RuntimeConfigurationError("OPENAI_TEXT_MODEL must be configured in production")
-    if not runtime_settings.openai_tts_model or not runtime_settings.openai_tts_voice:
-        raise RuntimeConfigurationError("OpenAI speech model and voice must be configured in production")
 
 
 def _build_openai_client(api_key: str) -> object:
@@ -422,7 +392,6 @@ def _build_deterministic_pipeline(
             media_processor=DeterministicMediaProcessor(asset_store),
             transcriber=DeterministicTranscriptionService(),
             highlight_selector=DeterministicHighlightSelector(),
-            narrator=DeterministicNarrationService(asset_store),
             text_generator=DeterministicTextGenerationService(),
             delivery=LocalDeliveryService(),
             platform_registry=platform_registry or default_platform_registry(),

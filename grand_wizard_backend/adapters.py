@@ -440,12 +440,8 @@ class FfmpegMediaProcessor:
             "0:v:0?",
             "-map",
             "0:a:0?",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-c:a",
-            "aac",
+            "-c",
+            "copy",
             "-movflags",
             "+faststart",
             str(output_path),
@@ -464,9 +460,9 @@ class FfmpegMediaProcessor:
             filename=f"{request.job_id.value}-{request.highlight.highlight_id.value}.mp4",
             content_type="video/mp4",
             byte_size=output_path.stat().st_size,
-            video_codec="h264",
+            video_codec="source",
             download_url=download_url,
-            audio_codec="aac",
+            audio_codec="source",
         )
 
     def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
@@ -830,7 +826,7 @@ def _highlight_prompt(request: HighlightSelectionRequest) -> str:
 
 def _text_generation_prompt(request: TextGenerationRequest) -> str:
     payload = {
-        "task": "Generate a transcript summary and platform-specific copy for configured platforms.",
+        "task": "Generate a transcript summary and platform-specific captions for short clips that keep the original video and audio.",
         "source": {
             "uri": request.source.original_uri,
             "filename": request.source.filename,
@@ -1111,8 +1107,8 @@ class DeterministicMediaProcessor:
             filename=f"{request.job_id.value}-{highlight.highlight_id.value}.mp4",
             content_type="video/mp4",
             byte_size=max(1, highlight.source_range.duration_ms * 12),
-            video_codec="h264",
-            audio_codec="aac",
+            video_codec="source",
+            audio_codec="source",
             download_url=download_url,
         )
 

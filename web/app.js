@@ -309,6 +309,13 @@
     return "<div class=\"metric-row\"><span>" + escapeHtml(label) + "</span><span>" + escapeHtml(value) + "</span></div>";
   }
 
+  function formatState(value) {
+    if (value === "narration_attached") {
+      return "clips_ready";
+    }
+    return value || "unknown";
+  }
+
   function renderResults(target, payload) {
     var job = payload.job || {};
     var delivery = payload.delivery || {};
@@ -322,7 +329,7 @@
     target.innerHTML = [
       "<article class=\"result-card\"><h3>Job telemetry</h3>",
       renderMetric("Job id", job.job_id || "unknown"),
-      renderMetric("State", job.state || "unknown"),
+      renderMetric("State", formatState(job.state)),
       renderMetric("Filename", source.filename || "unknown"),
       renderMetric("Duration", formatMs(source.duration_ms)),
       renderMetric("Content type", source.content_type || "unknown"),
