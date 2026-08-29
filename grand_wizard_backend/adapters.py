@@ -467,6 +467,33 @@ class FfmpegMediaProcessor:
         subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
+# Whisper can report segment boundaries a few milliseconds beyond an extracted
+# batch due to model/encoder rounding. Keep the tolerance deliberately small so
+# only boundary drift is normalized; real offset or batching bugs still fail.
+_WHISPER_BATCH_BOUNDARY_DRIFT_TOLERANCE_MS = 250
+
+
+def _whisper_segment_source_range(batch: AudioBatch, start_seconds: Any, end_seconds: Any) -> TimestampRange:
+    start_ms = batch.source_range.start_ms + int(float(start_seconds) * 1000)
+    end_ms = batch.source_range.start_ms + int(float(end_seconds) * 1000)
+
+    if start_ms < batch.source_range.start_ms:
+        if batch.source_range.start_ms - start_ms > _WHISPER_BATCH_BOUNDARY_DRIFT_TOLERANCE_MS:
+            raise ValueError("Whisper segment timestamp escaped its audio batch range")
+        start_ms = batch.source_range.start_ms
+    if end_ms > batch.source_range.end_ms:
+        if end_ms - batch.source_range.end_ms > _WHISPER_BATCH_BOUNDARY_DRIFT_TOLERANCE_MS:
+            raise ValueError("Whisper segment timestamp escaped its audio batch range")
+        end_ms = batch.source_range.end_ms
+    if end_ms <= start_ms:
+        raise ValueError("Whisper segment timestamp escaped its audio batch range")
+
+    source_range = TimestampRange(start_ms, end_ms)
+    if not batch.source_range.contains(source_range):
+        raise ValueError("Whisper segment timestamp escaped its audio batch range")
+    return source_range
+
+
 class OpenAIWhisperTranscriptionService:
     """Whisper-compatible boundary; local runtime never constructs this adapter."""
 
@@ -488,11 +515,7 @@ class OpenAIWhisperTranscriptionService:
                 timestamp_granularities=["segment"],
             )
             for segment_index, item in enumerate(_field(response, "segments") or ()):
-                start_ms = batch.source_range.start_ms + int(float(_field(item, "start")) * 1000)
-                end_ms = batch.source_range.start_ms + int(float(_field(item, "end")) * 1000)
-                source_range = TimestampRange(start_ms, end_ms)
-                if not batch.source_range.contains(source_range):
-                    raise ValueError("Whisper segment timestamp escaped its audio batch range")
+                source_range = _whisper_segment_source_range(batch, _field(item, "start"), _field(item, "end"))
                 segments.append(
                     TranscriptSegment(
                         segment_id=TranscriptSegmentId(f"seg-{batch_index:02d}-{segment_index:02d}"),

@@ -185,6 +185,42 @@ class OpenAITranscriptionBoundaryTests(unittest.TestCase):
             self.assertEqual(result.segments[1].source_range, TimestampRange(31_000, 32_500))
 
 
+    def test_whisper_clamps_small_end_boundary_drift(self) -> None:
+        batch = AudioBatch(MediaAssetId("batch-01"), TimestampRange(30_000, 60_000), "file://unused.wav", 16_000)
+        client = RecordingTranscriptionOpenAIClient([{"start": 29.0, "end": 30.05, "text": " End drift ", "avg_logprob": -0.05}])
+        transcriber = OpenAIWhisperTranscriptionService(client, audio_loader=lambda _: b"wav")
+
+        result = transcriber.transcribe(TranscriptionRequest(job_id=clip_job_id(), audio_batches=(batch,)))
+
+        self.assertEqual(result.segments[0].source_range, TimestampRange(59_000, 60_000))
+        self.assertEqual(result.segments[0].text, "End drift")
+
+    def test_whisper_clamps_small_start_boundary_drift(self) -> None:
+        batch = AudioBatch(MediaAssetId("batch-01"), TimestampRange(30_000, 60_000), "file://unused.wav", 16_000)
+        client = RecordingTranscriptionOpenAIClient([{"start": -0.05, "end": 1.0, "text": " Start drift ", "avg_logprob": -0.05}])
+        transcriber = OpenAIWhisperTranscriptionService(client, audio_loader=lambda _: b"wav")
+
+        result = transcriber.transcribe(TranscriptionRequest(job_id=clip_job_id(), audio_batches=(batch,)))
+
+        self.assertEqual(result.segments[0].source_range, TimestampRange(30_000, 31_000))
+        self.assertEqual(result.segments[0].text, "Start drift")
+
+    def test_whisper_rejects_material_timestamp_escape(self) -> None:
+        batch = AudioBatch(MediaAssetId("batch-01"), TimestampRange(30_000, 60_000), "file://unused.wav", 16_000)
+        escaped_segments = (
+            [{"start": -0.5, "end": 1.0, "text": " Escaped start ", "avg_logprob": -0.05}],
+            [{"start": 29.0, "end": 30.5, "text": " Escaped end ", "avg_logprob": -0.05}],
+            [{"start": -0.05, "end": -0.01, "text": " Zero after clamp ", "avg_logprob": -0.05}],
+        )
+
+        for segments in escaped_segments:
+            with self.subTest(segments=segments):
+                client = RecordingTranscriptionOpenAIClient(segments)
+                transcriber = OpenAIWhisperTranscriptionService(client, audio_loader=lambda _: b"wav")
+
+                with self.assertRaises(ValueError):
+                    transcriber.transcribe(TranscriptionRequest(job_id=clip_job_id(), audio_batches=(batch,)))
+
 class OpenAIResponsesValidationTests(unittest.TestCase):
     def test_highlight_selector_validates_ranges_and_segment_ids(self) -> None:
         source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=20_000)
@@ -380,8 +416,9 @@ class RecordingFfmpegRunner:
 
 
 class RecordingTranscriptionOpenAIClient:
-    def __init__(self) -> None:
+    def __init__(self, segments: list[dict] | None = None) -> None:
         self.requests: list[dict] = []
+        self.segments = segments if segments is not None else [{"start": 1.0, "end": 2.5, "text": " Segment ", "avg_logprob": -0.05}]
         self.audio = RecordingAudio(self)
 
 
@@ -396,7 +433,7 @@ class RecordingTranscriptions:
 
     def create(self, **kwargs):
         self.client.requests.append(kwargs)
-        return {"segments": [{"start": 1.0, "end": 2.5, "text": " Segment ", "avg_logprob": -0.05}]}
+        return {"segments": self.client.segments}
 
 
 class RecordingResponsesClient:
