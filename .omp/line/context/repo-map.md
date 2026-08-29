@@ -5,7 +5,7 @@ refresh when structure shifts. Keep under ~150 lines.
 
 - `Makefile` — root commands: `make dev` starts the local backend, `make test` runs focused deterministic tests, `make smoke` runs the local end-to-end pipeline once, `make emulate` starts Firebase Functions emulator, `make deploy` deploys Functions.
 - `pyproject.toml` — project metadata and discoverable command strings for dev/test/smoke/emulate/deploy.
-- `firebase.json` and root `main.py` — Firebase Cloud Functions Python 2nd gen configuration and HTTP function entry point (`api`) that routes to the shared backend HTTP API.
+- `firebase.json`, `.firebaserc`, and root `main.py` — Firebase Cloud Functions Python 2nd gen configuration, project alias (`grand-wizard-ai-clipper`), and HTTP function entry point (`api`) that routes to the shared backend HTTP API.
 - `requirements.txt` — deploy-time Firebase Functions/Admin dependencies for Cloud Functions.
 - `.env.example` — non-secret setup template for future OpenAI/Firebase/runtime keys; real `.env*` files and service-account JSON are ignored.
 - `grand_wizard_backend/domain.py` — typed media/job/transcript/highlight/rendered-asset/platform-text/delivery contracts and workflow states.
