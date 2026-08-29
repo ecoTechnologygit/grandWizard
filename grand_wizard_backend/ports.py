@@ -20,6 +20,10 @@ from .domain import (
     TranscriptSegment,
 )
 
+# 16 kHz mono WAV is about 32 KB/s; 8 minute batches stay well below OpenAI's
+# audio upload size cap while avoiding dozens of requests for ordinary videos.
+DEFAULT_AUDIO_BATCH_DURATION_MS = 480_000
+
 
 @dataclass(frozen=True, slots=True)
 class ClipJobCreateRequest:
@@ -118,7 +122,7 @@ class AudioExtractionRequest:
     job_id: ClipJobId
     owner_id: str
     source: MediaSource
-    batch_duration_ms: int = 30_000
+    batch_duration_ms: int = DEFAULT_AUDIO_BATCH_DURATION_MS
 
 
 @dataclass(frozen=True, slots=True)

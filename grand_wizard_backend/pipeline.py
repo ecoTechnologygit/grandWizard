@@ -383,7 +383,7 @@ def sample_video_request() -> ClipJobCreateRequest:
         owner_id="owner-local",
         source_uri="file://local-dev/sample-footage.mp4",
         filename="sample-footage.mp4",
-        duration_ms=75_000,
+        duration_ms=600_000,
     )
 
 
