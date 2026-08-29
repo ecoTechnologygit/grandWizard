@@ -187,17 +187,17 @@ class OpenAITranscriptionBoundaryTests(unittest.TestCase):
 
     def test_whisper_clamps_small_end_boundary_drift(self) -> None:
         batch = AudioBatch(MediaAssetId("batch-01"), TimestampRange(30_000, 60_000), "file://unused.wav", 16_000)
-        client = RecordingTranscriptionOpenAIClient([{"start": 29.0, "end": 30.05, "text": " End drift ", "avg_logprob": -0.05}])
+        client = RecordingTranscriptionOpenAIClient([{"start": 29.8, "end": 31.8, "text": " End drift ", "avg_logprob": -0.05}])
         transcriber = OpenAIWhisperTranscriptionService(client, audio_loader=lambda _: b"wav")
 
         result = transcriber.transcribe(TranscriptionRequest(job_id=clip_job_id(), audio_batches=(batch,)))
 
-        self.assertEqual(result.segments[0].source_range, TimestampRange(59_000, 60_000))
+        self.assertEqual(result.segments[0].source_range, TimestampRange(59_800, 60_000))
         self.assertEqual(result.segments[0].text, "End drift")
 
     def test_whisper_clamps_small_start_boundary_drift(self) -> None:
         batch = AudioBatch(MediaAssetId("batch-01"), TimestampRange(30_000, 60_000), "file://unused.wav", 16_000)
-        client = RecordingTranscriptionOpenAIClient([{"start": -0.05, "end": 1.0, "text": " Start drift ", "avg_logprob": -0.05}])
+        client = RecordingTranscriptionOpenAIClient([{"start": -1.8, "end": 1.0, "text": " Start drift ", "avg_logprob": -0.05}])
         transcriber = OpenAIWhisperTranscriptionService(client, audio_loader=lambda _: b"wav")
 
         result = transcriber.transcribe(TranscriptionRequest(job_id=clip_job_id(), audio_batches=(batch,)))
@@ -208,8 +208,8 @@ class OpenAITranscriptionBoundaryTests(unittest.TestCase):
     def test_whisper_rejects_material_timestamp_escape(self) -> None:
         batch = AudioBatch(MediaAssetId("batch-01"), TimestampRange(30_000, 60_000), "file://unused.wav", 16_000)
         escaped_segments = (
-            [{"start": -0.5, "end": 1.0, "text": " Escaped start ", "avg_logprob": -0.05}],
-            [{"start": 29.0, "end": 30.5, "text": " Escaped end ", "avg_logprob": -0.05}],
+            [{"start": -3.5, "end": 1.0, "text": " Escaped start ", "avg_logprob": -0.05}],
+            [{"start": 25.0, "end": 31.0, "text": " Escaped end ", "avg_logprob": -0.05}],
             [{"start": -0.05, "end": -0.01, "text": " Zero after clamp ", "avg_logprob": -0.05}],
         )
 

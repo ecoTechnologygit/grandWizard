@@ -467,10 +467,12 @@ class FfmpegMediaProcessor:
         subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 
-# Whisper can report segment boundaries a few milliseconds beyond an extracted
-# batch due to model/encoder rounding. Keep the tolerance deliberately small so
-# only boundary drift is normalized; real offset or batching bugs still fail.
-_WHISPER_BATCH_BOUNDARY_DRIFT_TOLERANCE_MS = 250
+# Whisper sometimes lets a boundary segment straddle beyond an extracted batch
+# by one or two seconds when speech continues across the 30s cut. Clamp only
+# segments that are already near the crossed boundary; that preserves persisted
+# source-range invariants without accepting whole-window offset mistakes.
+_WHISPER_BATCH_BOUNDARY_OVERHANG_TOLERANCE_MS = 3_000
+_WHISPER_BATCH_BOUNDARY_STRADDLE_WINDOW_MS = 3_000
 
 
 def _whisper_segment_source_range(batch: AudioBatch, start_seconds: Any, end_seconds: Any) -> TimestampRange:
@@ -478,11 +480,17 @@ def _whisper_segment_source_range(batch: AudioBatch, start_seconds: Any, end_sec
     end_ms = batch.source_range.start_ms + int(float(end_seconds) * 1000)
 
     if start_ms < batch.source_range.start_ms:
-        if batch.source_range.start_ms - start_ms > _WHISPER_BATCH_BOUNDARY_DRIFT_TOLERANCE_MS:
+        if (
+            batch.source_range.start_ms - start_ms > _WHISPER_BATCH_BOUNDARY_OVERHANG_TOLERANCE_MS
+            or end_ms > batch.source_range.start_ms + _WHISPER_BATCH_BOUNDARY_STRADDLE_WINDOW_MS
+        ):
             raise ValueError("Whisper segment timestamp escaped its audio batch range")
         start_ms = batch.source_range.start_ms
     if end_ms > batch.source_range.end_ms:
-        if end_ms - batch.source_range.end_ms > _WHISPER_BATCH_BOUNDARY_DRIFT_TOLERANCE_MS:
+        if (
+            end_ms - batch.source_range.end_ms > _WHISPER_BATCH_BOUNDARY_OVERHANG_TOLERANCE_MS
+            or start_ms < batch.source_range.end_ms - _WHISPER_BATCH_BOUNDARY_STRADDLE_WINDOW_MS
+        ):
             raise ValueError("Whisper segment timestamp escaped its audio batch range")
         end_ms = batch.source_range.end_ms
     if end_ms <= start_ms:
