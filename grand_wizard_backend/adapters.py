@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -334,7 +335,7 @@ class FfmpegMediaProcessor:
         for batch_index, start_ms in enumerate(range(0, request.source.duration_ms, request.batch_duration_ms)):
             end_ms = min(start_ms + request.batch_duration_ms, request.source.duration_ms)
             asset_id = MediaAssetId(f"{request.job_id.value}-audio-{batch_index:02d}")
-            output_path = audio_dir / f"{asset_id.value}.wav"
+            output_path = audio_dir / _temp_asset_filename(asset_id, ".wav")
             args = (
                 self._ffmpeg_executable,
                 "-y",
@@ -373,7 +374,7 @@ class FfmpegMediaProcessor:
         )
         clip_dir = self._job_temp_dir(request.job_id, "clips")
         asset_id = MediaAssetId(f"{request.job_id.value}-{request.highlight.highlight_id.value}-clip")
-        output_path = clip_dir / f"{asset_id.value}.mp4"
+        output_path = clip_dir / _temp_asset_filename(asset_id, ".mp4")
         source_range = request.highlight.source_range
         args = (
             self._ffmpeg_executable,
@@ -419,7 +420,7 @@ class FfmpegMediaProcessor:
         _require_non_empty_file(Path(narration_path), "narration audio")
         output_dir = self._job_temp_dir(request.job_id, "narrated")
         asset_id = MediaAssetId(f"{request.clip.asset_id.value}-narrated")
-        output_path = output_dir / f"{asset_id.value}.mp4"
+        output_path = output_dir / _temp_asset_filename(asset_id, ".mp4")
         clip_path = self._rendered_paths.get(request.clip.asset_id) or _file_uri_path(request.clip.uri)
         if clip_path is None:
             raise ValueError("rendered clip must be materialized locally before narration muxing")
@@ -568,7 +569,7 @@ class OpenAITtsNarrationService:
         if self._temp_dir is not None:
             narration_dir = self._temp_dir / "grand-wizard" / request.job_id.value / "narration"
             narration_dir.mkdir(parents=True, exist_ok=True)
-            local_path = narration_dir / f"{asset_id.value}.mp3"
+            local_path = narration_dir / _temp_asset_filename(asset_id, ".mp3")
             local_path.write_bytes(audio_bytes)
             local_uri = f"file://{local_path}"
             uri = self._asset_store.put_file(asset_id, "audio/mpeg", str(local_path))
@@ -984,6 +985,11 @@ def _file_uri_path(uri: str | None) -> str | None:
     if uri is None or not uri.startswith("file://"):
         return None
     return uri[7:]
+
+def _temp_asset_filename(asset_id: MediaAssetId, suffix: str) -> str:
+    digest = hashlib.sha256(asset_id.value.encode("utf-8")).hexdigest()[:12]
+    stem = _safe_filename(asset_id.value)[:80].strip("-") or "asset"
+    return f"{stem}-{digest}{suffix}"
 
 
 def _seconds(milliseconds: int) -> str:

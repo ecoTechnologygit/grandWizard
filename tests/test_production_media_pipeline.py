@@ -138,6 +138,56 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
             self.assertIn("-ss", runner.commands[0])
             self.assertIn("10.000", runner.commands[3])
 
+    def test_temp_media_filenames_stay_safe_for_long_job_ids(self) -> None:
+        from grand_wizard_backend.domain import ClipJobId
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "source.mp4"
+            source_path.write_bytes(b"source")
+            runner = RecordingFfmpegRunner()
+            processor = FfmpegMediaProcessor(
+                LocalAssetStore(),
+                StaticMediaSourceLoader(str(source_path)),
+                temp_dir=temp_dir,
+                ffmpeg_executable="ffmpeg-test",
+                runner=runner,
+            )
+            long_job_id = ClipJobId("job-" + "long-" * 35)
+            source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4", duration_ms=1_000)
+            audio = processor.extract_audio(
+                AudioExtractionRequest(job_id=long_job_id, owner_id="owner-browser", source=source, batch_duration_ms=1_000)
+            )
+            highlight = HighlightRange(
+                highlight_id=HighlightId("highlight-very-long-name"),
+                source_range=TimestampRange(0, 1_000),
+                title="Hook",
+                reason="Strong standalone moment",
+                source_segment_ids=(TranscriptSegmentId("seg-01"),),
+            )
+            clip = processor.render_clip(
+                ClipRenderRequest(job_id=long_job_id, owner_id="owner-browser", source=source, highlight=highlight)
+            )
+            narration_path = Path(temp_dir) / "narration.mp3"
+            narration_path.write_bytes(b"speech")
+            processor.attach_narration(
+                AttachNarrationRequest(
+                    job_id=long_job_id,
+                    clip=clip,
+                    narration=NarrationResult(
+                        asset_id=MediaAssetId("narration-01"),
+                        uri=f"file://{narration_path}",
+                        source_range=highlight.source_range,
+                        script="Narrate the hook",
+                        local_uri=f"file://{narration_path}",
+                    ),
+                )
+            )
+
+            output_names = [Path(command[-1]).name for command in runner.commands]
+            self.assertTrue(output_names)
+            self.assertTrue(all(len(name) < 120 for name in output_names))
+            self.assertTrue(all(Path(batch.uri.removeprefix("file://")).name in output_names for batch in audio.batches))
+
     def test_render_rejects_highlight_outside_source(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             source_path = Path(temp_dir) / "source.mp4"
