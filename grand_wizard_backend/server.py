@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import json
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
 from .domain import ClipJob
+from .http_api import route
 from .pipeline import ClipPipeline, build_local_pipeline, sample_video_request
-from .serialization import to_primitive
 
 
 def run_local_smoke(pipeline: ClipPipeline | None = None) -> ClipJob:
@@ -20,28 +18,23 @@ def make_handler(pipeline_factory: Callable[[], ClipPipeline] = build_local_pipe
         server_version = "GrandWizardBackend/0.1"
 
         def do_GET(self) -> None:
-            if self.path == "/health":
-                self._write_json(HTTPStatus.OK, {"ok": True, "service": "grand-wizard-backend"})
-                return
-            self._write_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            self._write_response(route("GET", self.path, pipeline_factory))
 
         def do_POST(self) -> None:
-            if self.path == "/jobs/sample":
-                job = pipeline_factory().run(sample_video_request())
-                self._write_json(HTTPStatus.CREATED, to_primitive(job))
-                return
-            self._write_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+            self._write_response(route("POST", self.path, pipeline_factory))
+
+        def do_OPTIONS(self) -> None:
+            self._write_response(route("OPTIONS", self.path, pipeline_factory))
 
         def log_message(self, format: str, *args: object) -> None:
             return
 
-        def _write_json(self, status: HTTPStatus, payload: object) -> None:
-            body = json.dumps(payload, sort_keys=True).encode()
-            self.send_response(status.value)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
+        def _write_response(self, response) -> None:
+            self.send_response(response.status.value)
+            for header, value in response.headers.items():
+                self.send_header(header, value)
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(response.body)
 
     return GrandWizardHandler
 

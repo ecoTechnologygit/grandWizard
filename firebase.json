@@ -1,0 +1,30 @@
+{
+  "functions": {
+    "source": ".",
+    "codebase": "grand-wizard-backend",
+    "runtime": "python313",
+    "ignore": [
+      ".git",
+      ".gitignore",
+      ".omp",
+      ".env",
+      ".env.*",
+      ".venv",
+      "venv",
+      "__pycache__",
+      "*.pyc",
+      "tests",
+      "clients/ios",
+      "secrets",
+      "firebase-service-account*.json",
+      "firebase-debug.log",
+      "firestore-debug.log",
+      "ui-debug.log"
+    ]
+  },
+  "emulators": {
+    "functions": {
+      "port": 5001
+    }
+  }
+}

@@ -28,6 +28,7 @@ from grand_wizard_backend.domain import (
 from grand_wizard_backend.pipeline import build_local_pipeline, sample_video_request
 from grand_wizard_backend.platforms import PlatformRegistry
 from grand_wizard_backend.ports import NarrationRequest, TranscriptionRequest
+from grand_wizard_backend.http_api import route
 from grand_wizard_backend.server import make_handler
 
 
@@ -131,6 +132,16 @@ class FoundationSmokeTests(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_shared_http_router_supports_firebase_function_paths_and_cors(self) -> None:
+        health = route("GET", "/api/health")
+        self.assertEqual(health.status.value, 200)
+        self.assertEqual(json.loads(health.body), {"ok": True, "service": "grand-wizard-backend"})
+        self.assertEqual(health.headers["Access-Control-Allow-Origin"], "*")
+
+        preflight = route("OPTIONS", "/api/jobs/sample")
+        self.assertEqual(preflight.status.value, 204)
+        self.assertEqual(preflight.headers["Access-Control-Allow-Methods"], "GET,POST,OPTIONS")
 
 class FirebaseBoundaryTests(unittest.TestCase):
     def test_firestore_boundary_saves_serialized_job_and_decodes_loaded_snapshot(self) -> None:
