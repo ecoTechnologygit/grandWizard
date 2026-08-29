@@ -124,21 +124,9 @@ class ClipPipeline:
                 )
                 job = job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlight_result.highlights)
             elif job.state is ClipJobState.HIGHLIGHTS_SELECTED:
-                clips = tuple(
-                    self._components.media_processor.render_clip(
-                        ClipRenderRequest(
-                            job_id=job.job_id,
-                            owner_id=job.owner_id,
-                            source=job.source,
-                            highlight=highlight,
-                        )
-                    )
-                    for highlight in job.highlights
-                )
-                job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=clips)
+                job = self._render_and_attach_narration(job)
             elif job.state is ClipJobState.CLIPS_RENDERED:
-                narrated_clips = tuple(self._attach_narration(job, clip) for clip in job.rendered_clips)
-                job = job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=narrated_clips)
+                job = self._render_and_attach_narration(job)
             elif job.state is ClipJobState.NARRATION_ATTACHED:
                 text_result = self._components.text_generator.generate(
                     TextGenerationRequest(
@@ -174,6 +162,22 @@ class ClipPipeline:
             if isinstance(missing, PlatformId):
                 raise ValueError(f"unknown platform_id {missing.value}") from exc
             raise ValueError("unknown platform_id") from exc
+
+    def _render_and_attach_narration(self, job: ClipJob) -> ClipJob:
+        clips = tuple(
+            self._components.media_processor.render_clip(
+                ClipRenderRequest(
+                    job_id=job.job_id,
+                    owner_id=job.owner_id,
+                    source=job.source,
+                    highlight=highlight,
+                )
+            )
+            for highlight in job.highlights
+        )
+        rendered_job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=clips)
+        narrated_clips = tuple(self._attach_narration(rendered_job, clip) for clip in rendered_job.rendered_clips)
+        return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=narrated_clips)
 
     def _attach_narration(self, job: ClipJob, clip: RenderedClipAsset) -> RenderedClipAsset:
         highlight = next(item for item in job.highlights if item.highlight_id == clip.highlight_id)
