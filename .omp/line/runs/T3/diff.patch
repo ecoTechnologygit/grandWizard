@@ -1,0 +1,1385 @@
+30ff3ee T3: document landing conflict resolution
+7877aaa T3: preserve Firebase deploy env aliases
+302a0f0 T3: fail closed Firebase runtime construction
+87872d1 T3: add owner-authenticated job API
+
+diff --git a/.env.example b/.env.example
+index 6dea084..b4b5aeb 100644
+--- a/.env.example
++++ b/.env.example
+@@ -5,15 +5,21 @@ GRAND_WIZARD_ENV=local
+ GRAND_WIZARD_HOST=127.0.0.1
+ GRAND_WIZARD_PORT=8080
+ 
+-# Optional in local development. Set a long random value before exposing any non-health endpoints.
++# Optional in local development. Required before exposing any non-health endpoint and required in production.
+ # Requests may send Authorization: Bearer <token> or X-Grand-Wizard-Owner-Token: <token>.
+ GRAND_WIZARD_OWNER_TOKEN=
+ 
+-# Firebase project/storage identifiers for future cloud storage/state adapters.
++# JSON job creation endpoint accepts uploaded video references shaped for Firebase Storage:
++# POST /jobs with owner_id, source_uri, filename, duration_ms, content_type, and optional platform_ids.
++
++# Firebase project/storage identifiers for cloud state/storage adapters in production.
+ # Firebase Functions reserves FIREBASE_* keys in deploy env files, so use the GRAND_WIZARD_* aliases there.
++# Production mode fails closed when these are missing or Firebase clients cannot be constructed.
+ GRAND_WIZARD_FIREBASE_PROJECT_ID=grand-wizard-ai-clipper
+ GRAND_WIZARD_FIREBASE_STORAGE_BUCKET=grand-wizard-ai-clipper.appspot.com
+ # Non-Firebase local runtimes may also use FIREBASE_PROJECT_ID / FIREBASE_STORAGE_BUCKET.
++FIREBASE_PROJECT_ID=
++FIREBASE_STORAGE_BUCKET=
+ 
+ # OpenAI settings for future transcription and narration adapters. Do not commit real API keys.
+ OPENAI_API_KEY=
+diff --git a/.omp/line/context/decisions.md b/.omp/line/context/decisions.md
+index e99dc3e..0721866 100644
+--- a/.omp/line/context/decisions.md
++++ b/.omp/line/context/decisions.md
+@@ -4,3 +4,4 @@ Append-only, one line each: `T<id> — <decision> — <why>`.
+ 
+ T1 — Use a Python standard-library backend foundation — keeps the first private clipper scaffold runnable and testable without dependency installation or external credentials.
+ T2 — Use one typed RuntimeSettings shared by local and Firebase routes — prevents auth/config drift while keeping secrets out of health and serialization paths.
++T3 — Keep job HTTP routing shared and fail closed for production Firebase runtime construction — local tests need deterministic in-process state, while deployed owner-only endpoints must not silently fall back to empty local stores when Firestore/Storage clients or required production config are absent.
+diff --git a/.omp/line/context/repo-map.md b/.omp/line/context/repo-map.md
+index 2afd75d..789f898 100644
+--- a/.omp/line/context/repo-map.md
++++ b/.omp/line/context/repo-map.md
+@@ -9,10 +9,11 @@ refresh when structure shifts. Keep under ~150 lines.
+ - `requirements.txt` — deploy-time Firebase Functions/Admin dependencies for Cloud Functions.
+ - `.env.example` — non-secret setup template for future OpenAI/Firebase/runtime keys; real `.env*` files and service-account JSON are ignored.
+ - `grand_wizard_backend/domain.py` — typed media/job/transcript/highlight/rendered-asset/platform-text/delivery contracts and workflow states.
+-- `grand_wizard_backend/ports.py` — concrete request/response types plus ports for Firebase state/storage, media processing, transcription, narration, text generation, and delivery.
++- `grand_wizard_backend/ports.py` — concrete request/response types for HTTP job creation/delivery plus ports for Firebase state/storage, media processing, transcription, narration, text generation, and delivery.
+ - `grand_wizard_backend/adapters.py` — deterministic local adapters for development/tests plus injected-client Firebase Firestore/Storage and OpenAI Whisper/TTS boundary adapters.
+ - `grand_wizard_backend/platforms.py` — config registry for platform-specific prompt/caption constraints; adding a platform is a config addition.
+-- `grand_wizard_backend/pipeline.py` — orchestrates ingest → audio batches → transcription → highlights → clipping → narration → text outputs → delivery.
+-- `grand_wizard_backend/server.py` and `grand_wizard_backend/__main__.py` — HTTP service entry point (`/health`, `/jobs/sample`) and CLI smoke path.
+-- `tests/test_foundation.py` — focused deterministic foundation tests covering workflow transitions, platform config extension, Firebase/OpenAI boundaries, and local HTTP startup.
++- `grand_wizard_backend/pipeline.py` — orchestrates ingest → audio batches → transcription → highlights → clipping → narration → text outputs → delivery and builds local/Firebase-shaped runtimes without local production fallback.
++- `grand_wizard_backend/server.py` and `grand_wizard_backend/__main__.py` — HTTP service entry point (`/health`, owner-authenticated `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/delivery`, `/jobs/sample`) and CLI smoke path.
++- `tests/test_foundation.py` — focused deterministic foundation tests covering workflow transitions, platform config extension, Firebase/OpenAI boundaries, Firebase entrypoint loading, and local HTTP startup.
++- `tests/test_http_api.py` — focused deterministic owner-authenticated create/get/delivery route tests, safe error tests, auth enforcement, persistent local store coverage, and Firebase-shaped runtime selection.
+ - `clients/ios/` — reserved integration root for the future private iPhone/TestFlight client.
+diff --git a/.omp/line/runs/T3/decision.md b/.omp/line/runs/T3/decision.md
+new file mode 100644
+index 0000000..8b43078
+--- /dev/null
++++ b/.omp/line/runs/T3/decision.md
+@@ -0,0 +1,19 @@
++# T3 landing conflict decision
++
++Resolve the landing conflict by rebasing `line/T3` onto current `main` and preserving both sides of the deployment/runtime contract: the approved T3 shared job API and production fail-closed behavior, plus main's Firebase deployment fixes.
++
++## Why
++- The conflict was in `.env.example`, where T3 documented uploaded-video job routing and production Firebase fail-closed requirements while main switched deploy-safe Firebase identifiers to `GRAND_WIZARD_FIREBASE_PROJECT_ID` / `GRAND_WIZARD_FIREBASE_STORAGE_BUCKET` with `grand-wizard-ai-clipper` defaults.
++- Keeping the alias defaults in `.env.example` matches Firebase Functions deploy constraints because `FIREBASE_*` keys are reserved in deploy env files.
++- Keeping the empty `FIREBASE_PROJECT_ID` / `FIREBASE_STORAGE_BUCKET` lines as optional non-Firebase aliases preserves local/non-managed runtime ergonomics without changing the preferred deployed configuration.
++- Keeping `main.api` with `invoker="public"` preserves public function invocation while owner-token auth remains enforced by the shared router for non-health routes.
++- Keeping `runtime_pipeline_factory(...)` and the T3 route tests intact preserves the approved fail-closed production job API behavior: production requires owner auth and Firebase config/clients and returns safe 503 payloads on runtime configuration failure.
++
++## Tradeoffs
++- The resolved env template contains both deploy-safe and reserved Firebase variable names. This is intentionally explicit rather than minimal so future local/non-Firebase users see the fallback names without accidentally relying on them for Firebase Functions deploy env files.
++- A focused settings regression test was kept for alias precedence in addition to main's alias-readiness test; this is a small guard against regressing the deployed alias behavior during future route/runtime changes.
++
++## Alternatives rejected
++- Taking only T3's `.env.example` side would remove the deployed Firebase-safe aliases/defaults and recreate the landing conflict.
++- Taking only main's `.env.example` side would drop the approved T3 job API guidance and production fail-closed note.
++- Removing `invoker="public"` from `main.api` would undo the current deployed-cloud fix even though owner-only access remains enforced at the HTTP route layer.
+diff --git a/.omp/line/runs/T3/handoff.md b/.omp/line/runs/T3/handoff.md
+new file mode 100644
+index 0000000..eac2d21
+--- /dev/null
++++ b/.omp/line/runs/T3/handoff.md
+@@ -0,0 +1,9 @@
++# T3 landing conflict handoff
++
++- `line/T3` is rebased on `main` at `74e6ce2`; future landing should not replay the old `.env.example` conflict.
++- `.env.example` intentionally lists deploy-safe `GRAND_WIZARD_FIREBASE_*` defaults first and optional `FIREBASE_*` fallback names second.
++- `RuntimeSettings.from_env(...)` prefers `GRAND_WIZARD_FIREBASE_*` values and falls back to non-empty `FIREBASE_*` values.
++- `main.api` must keep `invoker="public"`; owner-only protection remains in shared route auth for non-health endpoints.
++- T3 job API behavior still lives in `route(...)`, `make_handler(...)`, and `runtime_pipeline_factory(...)`; do not fork Firebase-only job routes.
++- Production runtime creation still fails closed when owner auth, Firebase config, or Firebase clients are missing/unconstructible.
++- Focused verification after rebase: `python3 -m unittest tests.test_http_api` and the two Firebase alias settings tests passed.
+diff --git a/.omp/line/runs/T3/plan.md b/.omp/line/runs/T3/plan.md
+new file mode 100644
+index 0000000..3fb31da
+--- /dev/null
++++ b/.omp/line/runs/T3/plan.md
+@@ -0,0 +1,20 @@
++# T3 landing conflict rework plan
++
++## Goal
++Resolve the T3 landing conflict caused by newer main changes to deployment environment defaults while preserving the approved T3 job API behavior and the deployed Firebase-safe env alias/public invoker work.
++
++## Approach
++1. Inspect the T3 worktree git state and compare `.env.example` against the current main version to identify the conflicting env template changes.
++2. Inspect the approved T3 route/API implementation and focused tests to confirm no job API behavior is lost while resolving the env template.
++3. Apply the minimal conflict-resolution change in the worktree: keep the T3 job API implementation intact and update `.env.example` so it contains both Firebase-safe aliases (`GRAND_WIZARD_FIREBASE_PROJECT_ID`, `GRAND_WIZARD_FIREBASE_STORAGE_BUCKET`) and the `grand-wizard-ai-clipper` defaults from main.
++4. If any additional conflicts or stale callsites are discovered during comparison, resolve only those required to preserve both behaviors.
++
++## Files expected to touch
++- `.env.example`
++- `.omp/line/runs/T3/plan.md`
++- `.omp/line/runs/T3/decision.md`
++- `.omp/line/runs/T3/handoff.md`
++
++## Focused test plan
++- Run the T3-focused HTTP API route tests after the resolution (`python -m unittest tests.test_http_api`).
++- Run any narrower route selector first if inspection identifies a specific conflict-sensitive test.
+diff --git a/grand_wizard_backend/http_api.py b/grand_wizard_backend/http_api.py
+index ceb9249..2608cbd 100644
+--- a/grand_wizard_backend/http_api.py
++++ b/grand_wizard_backend/http_api.py
+@@ -5,7 +5,9 @@ from dataclasses import dataclass
+ from http import HTTPStatus
+ from typing import Callable, Mapping
+ 
+-from .pipeline import ClipPipeline, build_local_pipeline, sample_video_request
++from .domain import ClipJobId, ClipJobState, PlatformId
++from .pipeline import ClipPipeline, RuntimeConfigurationError, runtime_pipeline_factory, sample_video_request
++from .ports import ClipJobCreateRequest, ClipJobCreateResponse, ClipJobDeliveryResponse, ClipJobStateResponse
+ from .settings import RuntimeSettings
+ from .serialization import to_primitive
+ 
+@@ -15,6 +17,8 @@ CORS_HEADERS = {
+     "Access-Control-Allow-Headers": "Content-Type,Authorization,X-Grand-Wizard-Owner-Token",
+ }
+ 
++_LOCAL_PIPELINE: ClipPipeline | None = None
++
+ 
+ @dataclass(frozen=True, slots=True)
+ class HttpJsonResponse:
+@@ -38,9 +42,10 @@ class HttpJsonResponse:
+ def route(
+     method: str,
+     path: str,
+-    pipeline_factory: Callable[[], ClipPipeline] = build_local_pipeline,
++    pipeline_factory: Callable[[], ClipPipeline] | None = None,
+     headers: Mapping[str, str] | None = None,
+     settings: RuntimeSettings | None = None,
++    body: bytes | str | None = None,
+ ) -> HttpJsonResponse:
+     runtime_settings = settings or RuntimeSettings.from_env()
+     normalized_method = method.upper()
+@@ -50,17 +55,27 @@ def route(
+         return HttpJsonResponse(HTTPStatus.NO_CONTENT, {})
+     if normalized_method == "GET" and normalized_path == "/health":
+         return HttpJsonResponse(HTTPStatus.OK, runtime_settings.health_payload())
++    if not is_owner_request(headers, runtime_settings):
++        return HttpJsonResponse(HTTPStatus.UNAUTHORIZED, {"error": "owner authentication required"})
++
++    make_pipeline = pipeline_factory or _default_pipeline_factory(runtime_settings)
++    if normalized_method == "POST" and normalized_path == "/jobs":
++        return _create_job(make_pipeline, body)
+     if normalized_method == "POST" and normalized_path == "/jobs/sample":
+-        if not is_owner_request(headers, runtime_settings):
+-            return HttpJsonResponse(HTTPStatus.UNAUTHORIZED, {"error": "owner authentication required"})
+-        job = pipeline_factory().run(sample_video_request())
+-        return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(job))
++        return _run_sample_job(make_pipeline)
++
++    job_id, delivery_requested = _match_job_route(normalized_path)
++    if normalized_method == "GET" and job_id and delivery_requested:
++        return _get_job_delivery(make_pipeline, job_id)
++    if normalized_method == "GET" and job_id:
++        return _get_job(make_pipeline, job_id)
++
+     return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+ 
+ 
+ def is_owner_request(headers: Mapping[str, str] | None, settings: RuntimeSettings) -> bool:
+     if not settings.owner_auth_configured:
+-        return True
++        return settings.grand_wizard_env == "local"
+ 
+     authorization = _header_value(headers, "authorization")
+     if authorization:
+@@ -71,6 +86,137 @@ def is_owner_request(headers: Mapping[str, str] | None, settings: RuntimeSetting
+     return _header_value(headers, "x-grand-wizard-owner-token") == settings.owner_token
+ 
+ 
++def _create_job(pipeline_factory: Callable[[], ClipPipeline], body: bytes | str | None) -> HttpJsonResponse:
++    request_payload = _json_payload(body)
++    if isinstance(request_payload, HttpJsonResponse):
++        return request_payload
++    try:
++        request = _create_request_from_payload(request_payload)
++        job = pipeline_factory().run(request)
++    except RuntimeConfigurationError as exc:
++        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
++    except (KeyError, TypeError, ValueError) as exc:
++        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": _safe_message(exc)})
++    except Exception:
++        return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job processing failed"})
++    return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(ClipJobCreateResponse(job).job))
++
++
++def _run_sample_job(pipeline_factory: Callable[[], ClipPipeline]) -> HttpJsonResponse:
++    try:
++        job = pipeline_factory().run(sample_video_request())
++    except RuntimeConfigurationError as exc:
++        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
++    except Exception:
++        return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job processing failed"})
++    return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(ClipJobCreateResponse(job).job))
++
++
++def _get_job(pipeline_factory: Callable[[], ClipPipeline], job_id: str) -> HttpJsonResponse:
++    try:
++        job = pipeline_factory().job_store.get(ClipJobId(job_id))
++    except RuntimeConfigurationError as exc:
++        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
++    except KeyError:
++        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
++    return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobStateResponse(job).job))
++
++
++def _get_job_delivery(pipeline_factory: Callable[[], ClipPipeline], job_id: str) -> HttpJsonResponse:
++    try:
++        job = pipeline_factory().job_store.get(ClipJobId(job_id))
++    except RuntimeConfigurationError as exc:
++        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
++    except KeyError:
++        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
++    if job.state is not ClipJobState.DELIVERED or job.delivery is None:
++        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
++    return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobDeliveryResponse(job.delivery).delivery))
++
++
++def _json_payload(body: bytes | str | None) -> Mapping[str, object] | HttpJsonResponse:
++    if body in (None, b"", ""):
++        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid json", "message": "request body is required"})
++    try:
++        raw = body.decode("utf-8") if isinstance(body, bytes) else body
++        payload = json.loads(raw)
++    except (UnicodeDecodeError, json.JSONDecodeError):
++        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid json"})
++    if not isinstance(payload, Mapping):
++        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "JSON body must be an object"})
++    return payload
++
++
++def _create_request_from_payload(payload: Mapping[str, object]) -> ClipJobCreateRequest:
++    return ClipJobCreateRequest(
++        owner_id=_required_text(payload, "owner_id"),
++        source_uri=_required_text(payload, "source_uri"),
++        filename=_required_text(payload, "filename"),
++        duration_ms=_required_int(payload, "duration_ms"),
++        content_type=_required_text(payload, "content_type"),
++        platform_ids=_platform_ids(payload.get("platform_ids", ())),
++        platform_config_selection=_optional_text(payload, "platform_config_selection"),
++    )
++
++
++def _required_text(payload: Mapping[str, object], key: str) -> str:
++    value = payload.get(key)
++    if not isinstance(value, str) or not value.strip():
++        raise ValueError(f"{key} is required")
++    return value.strip()
++
++
++def _optional_text(payload: Mapping[str, object], key: str) -> str | None:
++    value = payload.get(key)
++    if value is None:
++        return None
++    if not isinstance(value, str) or not value.strip():
++        raise ValueError(f"{key} must be a non-empty string")
++    return value.strip()
++
++
++def _required_int(payload: Mapping[str, object], key: str) -> int:
++    value = payload.get(key)
++    if not isinstance(value, int) or isinstance(value, bool):
++        raise ValueError(f"{key} is required")
++    return value
++
++
++def _platform_ids(value: object) -> tuple[PlatformId, ...]:
++    if value in (None, ()):
++        return ()
++    if not isinstance(value, list):
++        raise ValueError("platform_ids must be a list")
++    platform_ids: list[PlatformId] = []
++    for item in value:
++        if not isinstance(item, str) or not item.strip():
++            raise ValueError("platform_ids must contain non-empty strings")
++        platform_ids.append(PlatformId(item.strip()))
++    return tuple(platform_ids)
++
++
++def _default_pipeline_factory(settings: RuntimeSettings) -> Callable[[], ClipPipeline]:
++    global _LOCAL_PIPELINE
++    if settings.grand_wizard_env == "local":
++        if _LOCAL_PIPELINE is None:
++            _LOCAL_PIPELINE = runtime_pipeline_factory(settings)()
++        return lambda: _LOCAL_PIPELINE  # type: ignore[return-value]
++    return runtime_pipeline_factory(settings)
++
++
++def _match_job_route(path: str) -> tuple[str | None, bool]:
++    parts = tuple(part for part in path.split("/") if part)
++    if len(parts) == 2 and parts[0] == "jobs":
++        return parts[1], False
++    if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "delivery":
++        return parts[1], True
++    return None, False
++
++
++def _safe_message(exc: Exception) -> str:
++    return str(exc) or "invalid request"
++
++
+ def _header_value(headers: Mapping[str, str] | None, name: str) -> str:
+     if headers is None:
+         return ""
+diff --git a/grand_wizard_backend/pipeline.py b/grand_wizard_backend/pipeline.py
+index d01cc7b..086fa8c 100644
+--- a/grand_wizard_backend/pipeline.py
++++ b/grand_wizard_backend/pipeline.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
++from typing import Callable
+ 
+ from .adapters import (
+     DeterministicHighlightSelector,
+@@ -8,16 +9,19 @@ from .adapters import (
+     DeterministicNarrationService,
+     DeterministicTextGenerationService,
+     DeterministicTranscriptionService,
++    FirebaseAssetStore,
++    FirebaseJobStateStore,
+     LocalAssetStore,
+     LocalDeliveryService,
+     LocalJobStateStore,
+ )
+-from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, RenderedClipAsset
++from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
+ from .platforms import PlatformRegistry, default_platform_registry
+ from .ports import (
+     AssetStore,
+     AttachNarrationRequest,
+     AudioExtractionRequest,
++    ClipJobCreateRequest,
+     ClipRenderRequest,
+     DeliveryService,
+     HighlightSelectionRequest,
+@@ -30,8 +34,9 @@ from .ports import (
+     TextGenerationService,
+     TranscriptionRequest,
+     TranscriptionService,
+-    VideoIngestRequest,
+ )
++from .serialization import decode_clip_job
++from .settings import RuntimeSettings
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -47,6 +52,15 @@ class PipelineComponents:
+     platform_registry: PlatformRegistry
+ 
+ 
++class RuntimeConfigurationError(RuntimeError):
++    """Raised when a runtime would otherwise fall back to unsafe local state."""
++
++_FIREBASE_CLIENT_CONSTRUCTION_ERROR = (
++    "Firebase clients could not be constructed from production configuration; "
++    "verify Firebase credentials, project, billing, and storage bucket configuration"
++)
++
++
+ class ClipPipeline:
+     def __init__(self, components: PipelineComponents) -> None:
+         self._components = components
+@@ -55,7 +69,7 @@ class ClipPipeline:
+     def job_store(self) -> JobStateStore:
+         return self._components.job_store
+ 
+-    def run(self, request: VideoIngestRequest) -> ClipJob:
++    def run(self, request: ClipJobCreateRequest) -> ClipJob:
+         job = self._new_job(request)
+         self._components.job_store.save(job)
+         try:
+@@ -110,7 +124,7 @@ class ClipPipeline:
+                     source=job.source,
+                     transcript_segments=job.transcript_segments,
+                     highlights=job.highlights,
+-                    platform_configs=self._components.platform_registry.configs(),
++                    platform_configs=self._platform_configs_for(request),
+                 )
+             )
+             job = job.transition(
+@@ -129,6 +143,17 @@ class ClipPipeline:
+             self._components.job_store.save(failed_job)
+             raise
+ 
++    def _platform_configs_for(self, request: ClipJobCreateRequest):
++        if not request.platform_ids:
++            return self._components.platform_registry.configs()
++        try:
++            return tuple(self._components.platform_registry.get(platform_id) for platform_id in request.platform_ids)
++        except KeyError as exc:
++            missing = exc.args[0]
++            if isinstance(missing, PlatformId):
++                raise ValueError(f"unknown platform_id {missing.value}") from exc
++            raise ValueError("unknown platform_id") from exc
++
+     def _attach_narration(self, job: ClipJob, clip: RenderedClipAsset) -> RenderedClipAsset:
+         highlight = next(item for item in job.highlights if item.highlight_id == clip.highlight_id)
+         narration = self._components.narrator.synthesize(
+@@ -143,7 +168,7 @@ class ClipPipeline:
+         )
+ 
+     @staticmethod
+-    def _new_job(request: VideoIngestRequest) -> ClipJob:
++    def _new_job(request: ClipJobCreateRequest) -> ClipJob:
+         source_id = MediaSourceId(_slug(f"{request.owner_id}-{request.filename}"))
+         source = MediaSource(
+             source_id=source_id,
+@@ -161,9 +186,94 @@ def build_pipeline(components: PipelineComponents) -> ClipPipeline:
+ 
+ def build_local_pipeline(platform_registry: PlatformRegistry | None = None) -> ClipPipeline:
+     asset_store = LocalAssetStore()
++    return _build_deterministic_pipeline(
++        job_store=LocalJobStateStore(),
++        asset_store=asset_store,
++        platform_registry=platform_registry,
++    )
++
++
++def build_runtime_pipeline(
++    settings: RuntimeSettings | None = None,
++    *,
++    firestore_client: object | None = None,
++    storage_bucket: object | None = None,
++    platform_registry: PlatformRegistry | None = None,
++) -> ClipPipeline:
++    runtime_settings = settings or RuntimeSettings.from_env()
++    if runtime_settings.grand_wizard_env == "local":
++        return build_local_pipeline(platform_registry=platform_registry)
++
++    _validate_production_settings(runtime_settings)
++    if firestore_client is None or storage_bucket is None:
++        raise RuntimeConfigurationError("Firebase Firestore and Storage clients are required in production")
++
++    asset_store = FirebaseAssetStore(storage_bucket)
++    return _build_deterministic_pipeline(
++        job_store=FirebaseJobStateStore(firestore_client, decode_clip_job),
++        asset_store=asset_store,
++        platform_registry=platform_registry,
++    )
++
++
++def runtime_pipeline_factory(
++    settings: RuntimeSettings | None = None,
++    *,
++    firestore_client_factory: Callable[[], object] | None = None,
++    storage_bucket_factory: Callable[[str], object] | None = None,
++    platform_registry: PlatformRegistry | None = None,
++) -> Callable[[], ClipPipeline]:
++    runtime_settings = settings or RuntimeSettings.from_env()
++    if runtime_settings.grand_wizard_env == "local":
++        pipeline = build_local_pipeline(platform_registry=platform_registry)
++        return lambda: pipeline
++
++    def make_pipeline() -> ClipPipeline:
++        _validate_production_settings(runtime_settings)
++        try:
++            firestore_client = firestore_client_factory() if firestore_client_factory is not None else None
++            storage_bucket = (
++                storage_bucket_factory(runtime_settings.firebase_storage_bucket)
++                if storage_bucket_factory is not None
++                else None
++            )
++        except Exception as exc:
++            raise RuntimeConfigurationError(_FIREBASE_CLIENT_CONSTRUCTION_ERROR) from exc
++        return build_runtime_pipeline(
++            runtime_settings,
++            firestore_client=firestore_client,
++            storage_bucket=storage_bucket,
++            platform_registry=platform_registry,
++        )
++
++    return make_pipeline
++
++
++def _validate_production_settings(runtime_settings: RuntimeSettings) -> None:
++    if not runtime_settings.owner_auth_configured:
++        raise RuntimeConfigurationError("owner authentication must be configured in production")
++    if not runtime_settings.firebase_configured:
++        raise RuntimeConfigurationError("Firebase project and storage bucket must be configured in production")
++
++
++def sample_video_request() -> ClipJobCreateRequest:
++    return ClipJobCreateRequest(
++        owner_id="owner-local",
++        source_uri="file://local-dev/sample-footage.mp4",
++        filename="sample-footage.mp4",
++        duration_ms=75_000,
++    )
++
++
++def _build_deterministic_pipeline(
++    *,
++    job_store: JobStateStore,
++    asset_store: AssetStore,
++    platform_registry: PlatformRegistry | None,
++) -> ClipPipeline:
+     return build_pipeline(
+         PipelineComponents(
+-            job_store=LocalJobStateStore(),
++            job_store=job_store,
+             asset_store=asset_store,
+             media_processor=DeterministicMediaProcessor(asset_store),
+             transcriber=DeterministicTranscriptionService(),
+@@ -176,15 +286,6 @@ def build_local_pipeline(platform_registry: PlatformRegistry | None = None) -> C
+     )
+ 
+ 
+-def sample_video_request() -> VideoIngestRequest:
+-    return VideoIngestRequest(
+-        owner_id="owner-local",
+-        source_uri="file://local-dev/sample-footage.mp4",
+-        filename="sample-footage.mp4",
+-        duration_ms=75_000,
+-    )
+-
+-
+ def _slug(value: str) -> str:
+     cleaned = []
+     previous_dash = False
+diff --git a/grand_wizard_backend/ports.py b/grand_wizard_backend/ports.py
+index 9d93cc6..81d32f0 100644
+--- a/grand_wizard_backend/ports.py
++++ b/grand_wizard_backend/ports.py
+@@ -13,6 +13,7 @@ from .domain import (
+     HighlightTextOutputArtifact,
+     MediaAssetId,
+     MediaSource,
++    PlatformId,
+     PlatformTextConfig,
+     RenderedClipAsset,
+     TimestampRange,
+@@ -21,12 +22,43 @@ from .domain import (
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+-class VideoIngestRequest:
++class ClipJobCreateRequest:
+     owner_id: str
+     source_uri: str
+     filename: str
+     duration_ms: int
+     content_type: str = "video/mp4"
++    platform_ids: tuple[PlatformId, ...] = ()
++    platform_config_selection: str | None = None
++
++    def __post_init__(self) -> None:
++        if not self.owner_id.strip():
++            raise ValueError("owner_id is required")
++        if not self.source_uri.strip():
++            raise ValueError("source_uri is required")
++        if not self.filename.strip():
++            raise ValueError("filename is required")
++        if self.duration_ms <= 0:
++            raise ValueError("duration_ms must be positive")
++        if not self.content_type.strip():
++            raise ValueError("content_type is required")
++        if self.platform_config_selection not in (None, "default"):
++            raise ValueError("platform_config_selection must be default when provided")
++
++
++@dataclass(frozen=True, slots=True)
++class ClipJobCreateResponse:
++    job: ClipJob
++
++
++@dataclass(frozen=True, slots=True)
++class ClipJobStateResponse:
++    job: ClipJob
++
++
++@dataclass(frozen=True, slots=True)
++class ClipJobDeliveryResponse:
++    delivery: DeliveryManifest
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+diff --git a/grand_wizard_backend/serialization.py b/grand_wizard_backend/serialization.py
+index d14f9b5..e597d68 100644
+--- a/grand_wizard_backend/serialization.py
++++ b/grand_wizard_backend/serialization.py
+@@ -3,11 +3,31 @@ from __future__ import annotations
+ from enum import Enum
+ from typing import Any, Mapping
+ 
+-from .domain import _Identifier
++from .domain import (
++    AudioBatch,
++    ClipJob,
++    ClipJobId,
++    ClipJobState,
++    DeliveryManifest,
++    FullTextOutputArtifact,
++    HighlightId,
++    HighlightRange,
++    HighlightTextOutputArtifact,
++    JobStateEvent,
++    MediaAssetId,
++    MediaSource,
++    MediaSourceId,
++    PlatformHighlightText,
++    PlatformId,
++    RenderedClipAsset,
++    TimestampRange,
++    TranscriptSegment,
++    TranscriptSegmentId,
++    _Identifier,
++)
+ from .settings import RuntimeSettings
+ 
+ 
+-
+ def to_primitive(value: Any) -> Any:
+     if isinstance(value, Enum):
+         return value.value
+@@ -24,3 +44,168 @@ def to_primitive(value: Any) -> Any:
+     if isinstance(value, list):
+         return [to_primitive(item) for item in value]
+     return value
++
++
++def decode_clip_job(payload: Mapping[str, Any]) -> ClipJob:
++    full_text_output = _decode_full_text_output(payload.get("full_text_output"))
++    highlight_text_outputs = tuple(
++        _decode_highlight_text_output(item) for item in _list(payload, "highlight_text_outputs")
++    )
++    return ClipJob(
++        job_id=ClipJobId(_str(payload, "job_id")),
++        owner_id=_str(payload, "owner_id"),
++        source=_decode_media_source(_mapping(payload, "source")),
++        state=ClipJobState(_str(payload, "state")),
++        state_history=tuple(_decode_state_event(item) for item in _list(payload, "state_history")),
++        audio_batches=tuple(_decode_audio_batch(item) for item in _list(payload, "audio_batches")),
++        transcript_segments=tuple(_decode_transcript_segment(item) for item in _list(payload, "transcript_segments")),
++        highlights=tuple(_decode_highlight(item) for item in _list(payload, "highlights")),
++        rendered_clips=tuple(_decode_rendered_clip(item) for item in _list(payload, "rendered_clips")),
++        full_text_output=full_text_output,
++        highlight_text_outputs=highlight_text_outputs,
++        delivery=_decode_delivery(payload.get("delivery")),
++        failure_reason=payload.get("failure_reason"),
++    )
++
++
++def _decode_media_source(payload: Mapping[str, Any]) -> MediaSource:
++    return MediaSource(
++        source_id=MediaSourceId(_str(payload, "source_id")),
++        original_uri=_str(payload, "original_uri"),
++        filename=_str(payload, "filename"),
++        duration_ms=_int(payload, "duration_ms"),
++        content_type=_str(payload, "content_type"),
++    )
++
++
++def _decode_timestamp_range(payload: Mapping[str, Any]) -> TimestampRange:
++    return TimestampRange(start_ms=_int(payload, "start_ms"), end_ms=_int(payload, "end_ms"))
++
++
++def _decode_audio_batch(payload: Mapping[str, Any]) -> AudioBatch:
++    return AudioBatch(
++        asset_id=MediaAssetId(_str(payload, "asset_id")),
++        source_range=_decode_timestamp_range(_mapping(payload, "source_range")),
++        uri=_str(payload, "uri"),
++        sample_rate_hz=_int(payload, "sample_rate_hz"),
++    )
++
++
++def _decode_transcript_segment(payload: Mapping[str, Any]) -> TranscriptSegment:
++    return TranscriptSegment(
++        segment_id=TranscriptSegmentId(_str(payload, "segment_id")),
++        source_range=_decode_timestamp_range(_mapping(payload, "source_range")),
++        text=_str(payload, "text"),
++        confidence=float(payload["confidence"]),
++    )
++
++
++def _decode_highlight(payload: Mapping[str, Any]) -> HighlightRange:
++    return HighlightRange(
++        highlight_id=HighlightId(_str(payload, "highlight_id")),
++        source_range=_decode_timestamp_range(_mapping(payload, "source_range")),
++        title=_str(payload, "title"),
++        reason=_str(payload, "reason"),
++        source_segment_ids=tuple(TranscriptSegmentId(str(item)) for item in _list(payload, "source_segment_ids")),
++    )
++
++
++def _decode_rendered_clip(payload: Mapping[str, Any]) -> RenderedClipAsset:
++    narration_asset_id = payload.get("narration_asset_id")
++    return RenderedClipAsset(
++        asset_id=MediaAssetId(_str(payload, "asset_id")),
++        highlight_id=HighlightId(_str(payload, "highlight_id")),
++        source_range=_decode_timestamp_range(_mapping(payload, "source_range")),
++        uri=_str(payload, "uri"),
++        filename=_str(payload, "filename"),
++        content_type=_str(payload, "content_type"),
++        byte_size=_int(payload, "byte_size"),
++        video_codec=_str(payload, "video_codec"),
++        audio_codec=_str(payload, "audio_codec"),
++        narration_asset_id=MediaAssetId(str(narration_asset_id)) if narration_asset_id else None,
++    )
++
++
++def _decode_full_text_output(payload: object) -> FullTextOutputArtifact | None:
++    if payload is None:
++        return None
++    mapping = _ensure_mapping(payload)
++    return FullTextOutputArtifact(
++        asset_id=MediaAssetId(_str(mapping, "asset_id")),
++        uri=_str(mapping, "uri"),
++        transcript_text=_str(mapping, "transcript_text"),
++        summary=_str(mapping, "summary"),
++        segment_count=_int(mapping, "segment_count"),
++    )
++
++
++def _decode_highlight_text_output(payload: Mapping[str, Any]) -> HighlightTextOutputArtifact:
++    by_platform = {}
++    for key, value in _mapping(payload, "by_platform").items():
++        text = _decode_platform_highlight_text(_ensure_mapping(value), PlatformId(str(key)))
++        by_platform[text.platform_id] = text
++    return HighlightTextOutputArtifact(
++        highlight_id=HighlightId(_str(payload, "highlight_id")),
++        by_platform=by_platform,
++    )
++
++
++def _decode_platform_highlight_text(payload: Mapping[str, Any], fallback_platform_id: PlatformId) -> PlatformHighlightText:
++    platform_id = PlatformId(str(payload.get("platform_id") or fallback_platform_id.value))
++    return PlatformHighlightText(
++        platform_id=platform_id,
++        headline=_str(payload, "headline"),
++        caption=_str(payload, "caption"),
++        tags=tuple(str(item) for item in _list(payload, "tags")),
++    )
++
++
++def _decode_delivery(payload: object) -> DeliveryManifest | None:
++    if payload is None:
++        return None
++    mapping = _ensure_mapping(payload)
++    full_text_output = _decode_full_text_output(mapping.get("full_text_output"))
++    if full_text_output is None:
++        raise ValueError("delivery full_text_output is required")
++    return DeliveryManifest(
++        clip_assets=tuple(_decode_rendered_clip(item) for item in _list(mapping, "clip_assets")),
++        full_text_output=full_text_output,
++        highlight_text_outputs=tuple(
++            _decode_highlight_text_output(item) for item in _list(mapping, "highlight_text_outputs")
++        ),
++    )
++
++
++def _decode_state_event(payload: Mapping[str, Any]) -> JobStateEvent:
++    return JobStateEvent(state=ClipJobState(_str(payload, "state")), step=_int(payload, "step"))
++
++
++def _mapping(payload: Mapping[str, Any], key: str) -> Mapping[str, Any]:
++    return _ensure_mapping(payload[key])
++
++
++def _list(payload: Mapping[str, Any], key: str) -> list[Any]:
++    value = payload[key]
++    if not isinstance(value, list):
++        raise ValueError(f"{key} must be a list")
++    return value
++
++
++def _str(payload: Mapping[str, Any], key: str) -> str:
++    value = payload[key]
++    if not isinstance(value, str):
++        raise ValueError(f"{key} must be a string")
++    return value
++
++
++def _int(payload: Mapping[str, Any], key: str) -> int:
++    value = payload[key]
++    if not isinstance(value, int):
++        raise ValueError(f"{key} must be an integer")
++    return value
++
++
++def _ensure_mapping(value: object) -> Mapping[str, Any]:
++    if not isinstance(value, Mapping):
++        raise ValueError("expected object payload")
++    return value
+diff --git a/grand_wizard_backend/server.py b/grand_wizard_backend/server.py
+index 2532648..db87b00 100644
+--- a/grand_wizard_backend/server.py
++++ b/grand_wizard_backend/server.py
+@@ -5,7 +5,7 @@ from typing import Callable
+ 
+ from .domain import ClipJob
+ from .http_api import route
+-from .pipeline import ClipPipeline, build_local_pipeline, sample_video_request
++from .pipeline import ClipPipeline, build_local_pipeline, runtime_pipeline_factory, sample_video_request
+ from .settings import RuntimeSettings
+ 
+ 
+@@ -15,22 +15,24 @@ def run_local_smoke(pipeline: ClipPipeline | None = None) -> ClipJob:
+ 
+ 
+ def make_handler(
+-    pipeline_factory: Callable[[], ClipPipeline] = build_local_pipeline,
++    pipeline_factory: Callable[[], ClipPipeline] | None = None,
+     settings: RuntimeSettings | None = None,
+ ) -> type[BaseHTTPRequestHandler]:
+     runtime_settings = settings or RuntimeSettings.from_env()
++    make_pipeline = pipeline_factory or runtime_pipeline_factory(runtime_settings)
+ 
+     class GrandWizardHandler(BaseHTTPRequestHandler):
+         server_version = "GrandWizardBackend/0.1"
+ 
+         def do_GET(self) -> None:
+-            self._write_response(route("GET", self.path, pipeline_factory, self.headers, runtime_settings))
++            self._write_response(route("GET", self.path, make_pipeline, self.headers, runtime_settings))
+ 
+         def do_POST(self) -> None:
+-            self._write_response(route("POST", self.path, pipeline_factory, self.headers, runtime_settings))
++            body = self.rfile.read(_content_length(self.headers))
++            self._write_response(route("POST", self.path, make_pipeline, self.headers, runtime_settings, body=body))
+ 
+         def do_OPTIONS(self) -> None:
+-            self._write_response(route("OPTIONS", self.path, pipeline_factory, self.headers, runtime_settings))
++            self._write_response(route("OPTIONS", self.path, make_pipeline, self.headers, runtime_settings))
+ 
+         def log_message(self, format: str, *args: object) -> None:
+             return
+@@ -53,3 +55,10 @@ def serve(settings: RuntimeSettings | None = None) -> None:
+         flush=True,
+     )
+     server.serve_forever()
++
++def _content_length(headers) -> int:
++    value = headers.get("Content-Length", "0")
++    try:
++        return max(0, int(value))
++    except ValueError:
++        return 0
+diff --git a/grand_wizard_backend/settings.py b/grand_wizard_backend/settings.py
+index ab11916..2459854 100644
+--- a/grand_wizard_backend/settings.py
++++ b/grand_wizard_backend/settings.py
+@@ -111,6 +111,13 @@ def _read_text(env: Mapping[str, str], name: str, default: str) -> str:
+         return default
+     return value.strip()
+ 
++def _read_text_any(env: Mapping[str, str], names: tuple[str, ...], default: str) -> str:
++    for name in names:
++        value = env.get(name)
++        if value is not None and value.strip() != "":
++            return value.strip()
++    return default
++
+ 
+ 
+ def _read_text_any(env: Mapping[str, str], names: tuple[str, ...], default: str) -> str:
+diff --git a/main.py b/main.py
+index 895a9d2..53a1b91 100644
+--- a/main.py
++++ b/main.py
+@@ -1,10 +1,11 @@
+ from __future__ import annotations
+ 
+-from firebase_admin import initialize_app
++from firebase_admin import firestore, initialize_app, storage
+ from firebase_functions import https_fn, options
+ 
+ from grand_wizard_backend.http_api import route
+-
++from grand_wizard_backend.pipeline import runtime_pipeline_factory
++from grand_wizard_backend.settings import RuntimeSettings
+ initialize_app()
+ 
+ 
+@@ -15,9 +16,28 @@ initialize_app()
+     invoker="public",
+ )
+ def api(req: https_fn.Request) -> https_fn.Response:
+-    response = route(req.method, req.path, headers=req.headers)
++    settings = RuntimeSettings.from_env()
++    response = route(
++        req.method,
++        req.path,
++        pipeline_factory=runtime_pipeline_factory(
++            settings,
++            firestore_client_factory=firestore.client,
++            storage_bucket_factory=lambda bucket_name: storage.bucket(bucket_name),
++        ),
++        headers=req.headers,
++        settings=settings,
++        body=_request_body(req),
++    )
+     return https_fn.Response(
+         response.body,
+         status=response.status.value,
+         headers=response.headers,
+     )
++
++def _request_body(req: https_fn.Request) -> bytes:
++    get_data = getattr(req, "get_data", None)
++    if callable(get_data):
++        return get_data()
++    data = getattr(req, "data", b"")
++    return data if isinstance(data, bytes) else str(data).encode("utf-8")
+diff --git a/tests/test_foundation.py b/tests/test_foundation.py
+index dd95e61..a23ef6d 100644
+--- a/tests/test_foundation.py
++++ b/tests/test_foundation.py
+@@ -103,6 +103,19 @@ class RuntimeSettingsTests(unittest.TestCase):
+         self.assertEqual(settings.firebase_project_id, "grand-wizard-ai-clipper")
+         self.assertEqual(settings.firebase_storage_bucket, "grand-wizard-ai-clipper.appspot.com")
+ 
++    def test_firebase_safe_aliases_take_precedence_over_reserved_names(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_FIREBASE_PROJECT_ID": "grand-wizard-alias",
++                "GRAND_WIZARD_FIREBASE_STORAGE_BUCKET": "grand-wizard-alias.appspot.com",
++                "FIREBASE_PROJECT_ID": "reserved-project",
++                "FIREBASE_STORAGE_BUCKET": "reserved-bucket.appspot.com",
++            }
++        )
++
++        self.assertEqual(settings.firebase_project_id, "grand-wizard-alias")
++        self.assertEqual(settings.firebase_storage_bucket, "grand-wizard-alias.appspot.com")
++
+     def test_health_and_safe_config_payloads_do_not_include_secrets(self) -> None:
+         settings = RuntimeSettings.from_env(
+             {
+@@ -302,6 +315,8 @@ class FirebaseEntrypointTests(unittest.TestCase):
+ 
+         firebase_admin = types.ModuleType("firebase_admin")
+         firebase_admin.initialize_app = lambda: initialized.append(True)
++        firebase_admin.firestore = types.SimpleNamespace(client=lambda: object())
++        firebase_admin.storage = types.SimpleNamespace(bucket=lambda bucket_name: object())
+ 
+         firebase_functions = types.ModuleType("firebase_functions")
+         firebase_functions.options = types.SimpleNamespace(
+diff --git a/tests/test_http_api.py b/tests/test_http_api.py
+new file mode 100644
+index 0000000..d78f51f
+--- /dev/null
++++ b/tests/test_http_api.py
+@@ -0,0 +1,411 @@
++from __future__ import annotations
++
++import json
++import unittest
++from http.client import HTTPConnection
++from http.server import ThreadingHTTPServer
++from threading import Thread
++
++from grand_wizard_backend.domain import ClipJobId, ClipJobState
++from grand_wizard_backend.http_api import route
++from grand_wizard_backend.pipeline import (
++    RuntimeConfigurationError,
++    build_local_pipeline,
++    build_runtime_pipeline,
++    runtime_pipeline_factory,
++)
++from grand_wizard_backend.settings import RuntimeSettings
++from grand_wizard_backend.server import make_handler
++
++
++OWNER_TOKEN = "configured-test-token"
++AUTH_HEADERS = {"Authorization": f"Bearer {OWNER_TOKEN}"}
++SAFE_FIREBASE_CONSTRUCTION_MESSAGE = (
++    "Firebase clients could not be constructed from production configuration; "
++    "verify Firebase credentials, project, billing, and storage bucket configuration"
++)
++
++
++def create_payload(**overrides: object) -> dict[str, object]:
++    payload: dict[str, object] = {
++        "owner_id": "owner-browser",
++        "source_uri": "gs://grand-wizard-uploads/owner-browser/raw-gameplay.mp4",
++        "filename": "raw-gameplay.mp4",
++        "duration_ms": 90_000,
++        "content_type": "video/mp4",
++    }
++    payload.update(overrides)
++    return payload
++
++
++class JobHttpApiTests(unittest.TestCase):
++    def setUp(self) -> None:
++        self.settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN})
++        self.pipeline = build_local_pipeline()
++        self.pipeline_factory = lambda: self.pipeline
++
++    def test_create_get_and_delivery_routes_share_local_job_state(self) -> None:
++        create = route(
++            "POST",
++            "/jobs",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(create_payload(platform_ids=["tiktok"], platform_config_selection="default")),
++        )
++
++        self.assertEqual(create.status.value, 201)
++        created = json.loads(create.body)
++        self.assertEqual(created["owner_id"], "owner-browser")
++        self.assertEqual(created["source"]["original_uri"], "gs://grand-wizard-uploads/owner-browser/raw-gameplay.mp4")
++        self.assertEqual(created["source"]["filename"], "raw-gameplay.mp4")
++        self.assertEqual(created["source"]["duration_ms"], 90_000)
++        self.assertEqual(created["source"]["content_type"], "video/mp4")
++        self.assertEqual(created["state"], ClipJobState.DELIVERED.value)
++        platform_text = created["highlight_text_outputs"][0]["by_platform"]
++        self.assertEqual(tuple(platform_text.keys()), ("tiktok",))
++
++        job_id = created["job_id"]
++        state = route("GET", f"/jobs/{job_id}", self.pipeline_factory, AUTH_HEADERS, self.settings)
++        delivery = route("GET", f"/jobs/{job_id}/delivery", self.pipeline_factory, AUTH_HEADERS, self.settings)
++
++        self.assertEqual(state.status.value, 200)
++        self.assertEqual(json.loads(state.body), created)
++        self.assertEqual(delivery.status.value, 200)
++        manifest = json.loads(delivery.body)
++        self.assertEqual(manifest, created["delivery"])
++        self.assertEqual(manifest["clip_assets"][0]["source_range"], created["highlights"][0]["source_range"])
++
++    def test_bad_json_and_validation_failures_return_safe_400_payloads(self) -> None:
++        bad_json = route("POST", "/jobs", self.pipeline_factory, AUTH_HEADERS, self.settings, body="{")
++        invalid = route(
++            "POST",
++            "/jobs",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(create_payload(duration_ms=0)),
++        )
++
++        self.assertEqual(bad_json.status.value, 400)
++        self.assertEqual(json.loads(bad_json.body), {"error": "invalid json"})
++        self.assertEqual(invalid.status.value, 400)
++        invalid_payload = json.loads(invalid.body)
++        self.assertEqual(invalid_payload["error"], "invalid request")
++        self.assertIn("duration_ms", invalid_payload["message"])
++        self.assertNotIn("Traceback", invalid.body.decode())
++        self.assertNotIn(OWNER_TOKEN, invalid.body.decode())
++
++    def test_missing_job_routes_return_404_without_identifier_or_internal_detail(self) -> None:
++        missing_state = route("GET", "/jobs/job-does-not-exist", self.pipeline_factory, AUTH_HEADERS, self.settings)
++        missing_delivery = route(
++            "GET",
++            "/jobs/job-does-not-exist/delivery",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++        )
++
++        self.assertEqual(missing_state.status.value, 404)
++        self.assertEqual(missing_delivery.status.value, 404)
++        self.assertEqual(json.loads(missing_state.body), {"error": "not found"})
++        self.assertNotIn("job-does-not-exist", missing_state.body.decode())
++        self.assertNotIn("unknown clip job", missing_delivery.body.decode())
++
++    def test_owner_auth_is_required_for_every_non_health_job_endpoint_when_configured(self) -> None:
++        health = route("GET", "/health", self.pipeline_factory, settings=self.settings)
++        create = route("POST", "/jobs", self.pipeline_factory, settings=self.settings, body=json.dumps(create_payload()))
++        state = route("GET", "/jobs/job-any", self.pipeline_factory, settings=self.settings)
++        delivery = route("GET", "/jobs/job-any/delivery", self.pipeline_factory, settings=self.settings)
++        sample = route("POST", "/jobs/sample", self.pipeline_factory, settings=self.settings)
++
++        self.assertEqual(health.status.value, 200)
++        for response in (create, state, delivery, sample):
++            self.assertEqual(response.status.value, 401)
++            self.assertEqual(json.loads(response.body), {"error": "owner authentication required"})
++            self.assertNotIn(OWNER_TOKEN, response.body.decode())
++
++    def test_firebase_style_api_prefix_uses_same_create_get_delivery_routes(self) -> None:
++        create = route(
++            "POST",
++            "/api/jobs",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(create_payload(filename="firebase-path.mp4")),
++        )
++        job_id = json.loads(create.body)["job_id"]
++
++        state = route("GET", f"/api/jobs/{job_id}", self.pipeline_factory, AUTH_HEADERS, self.settings)
++        delivery = route("GET", f"/api/jobs/{job_id}/delivery", self.pipeline_factory, AUTH_HEADERS, self.settings)
++
++        self.assertEqual(create.status.value, 201)
++        self.assertEqual(state.status.value, 200)
++        self.assertEqual(delivery.status.value, 200)
++        self.assertEqual(json.loads(state.body)["source"]["filename"], "firebase-path.mp4")
++
++    def test_local_http_server_keeps_job_store_across_create_get_delivery_requests(self) -> None:
++        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(settings=self.settings))
++        thread = Thread(target=server.serve_forever, daemon=True)
++        thread.start()
++        try:
++            create_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
++            create_connection.request(
++                "POST",
++                "/jobs",
++                body=json.dumps(create_payload(filename="server-persisted.mp4")),
++                headers={**AUTH_HEADERS, "Content-Type": "application/json"},
++            )
++            create_response = create_connection.getresponse()
++            created = json.loads(create_response.read())
++            create_connection.close()
++
++            state_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
++            state_connection.request("GET", f"/jobs/{created['job_id']}", headers=AUTH_HEADERS)
++            state_response = state_connection.getresponse()
++            state_payload = json.loads(state_response.read())
++            state_connection.close()
++
++            delivery_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
++            delivery_connection.request("GET", f"/jobs/{created['job_id']}/delivery", headers=AUTH_HEADERS)
++            delivery_response = delivery_connection.getresponse()
++            delivery_payload = json.loads(delivery_response.read())
++            delivery_connection.close()
++
++            self.assertEqual(create_response.status, 201)
++            self.assertEqual(state_response.status, 200)
++            self.assertEqual(delivery_response.status, 200)
++            self.assertEqual(state_payload["source"]["filename"], "server-persisted.mp4")
++            self.assertEqual(delivery_payload, state_payload["delivery"])
++        finally:
++            server.shutdown()
++            server.server_close()
++
++
++class RuntimePipelineSelectionTests(unittest.TestCase):
++    def test_production_runtime_requires_firebase_clients_instead_of_local_fallback(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_ENV": "production",
++                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
++                "FIREBASE_PROJECT_ID": "grand-wizard-test",
++                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
++            }
++        )
++
++        with self.assertRaises(RuntimeConfigurationError):
++            build_runtime_pipeline(settings)
++
++        response = route(
++            "POST",
++            "/jobs",
++            headers=AUTH_HEADERS,
++            settings=settings,
++            body=json.dumps(create_payload()),
++        )
++        self.assertEqual(response.status.value, 503)
++        self.assertEqual(json.loads(response.body)["error"], "runtime configuration error")
++        self.assertNotIn("Traceback", response.body.decode())
++
++    def test_production_runtime_validates_settings_before_invoking_firebase_factories(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_ENV": "production",
++                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
++                "FIREBASE_PROJECT_ID": "grand-wizard-test",
++            }
++        )
++        factory_calls: list[str] = []
++
++        def firestore_client_factory() -> object:
++            factory_calls.append("firestore")
++            raise AssertionError("Firestore factory should not run with invalid production settings")
++
++        def storage_bucket_factory(bucket_name: str) -> object:
++            factory_calls.append(f"storage:{bucket_name}")
++            raise AssertionError("Storage factory should not run with invalid production settings")
++
++        pipeline_factory = runtime_pipeline_factory(
++            settings,
++            firestore_client_factory=firestore_client_factory,
++            storage_bucket_factory=storage_bucket_factory,
++        )
++        response = route(
++            "POST",
++            "/jobs",
++            pipeline_factory,
++            AUTH_HEADERS,
++            settings,
++            body=json.dumps(create_payload()),
++        )
++
++        self.assertEqual(response.status.value, 503)
++        self.assertEqual(
++            json.loads(response.body),
++            {
++                "error": "runtime configuration error",
++                "message": "Firebase project and storage bucket must be configured in production",
++            },
++        )
++        self.assertEqual(factory_calls, [])
++
++    def test_production_runtime_wraps_firebase_client_construction_failures_safely(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_ENV": "production",
++                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
++                "FIREBASE_PROJECT_ID": "grand-wizard-test",
++                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
++            }
++        )
++        unsafe_secret = "firebase-service-account-secret"
++
++        def firestore_client() -> object:
++            return object()
++
++        def storage_bucket(bucket_name: str) -> object:
++            return RecordingBucket(bucket_name)
++
++        def broken_firestore_client() -> object:
++            raise RuntimeError(f"Traceback: credential {unsafe_secret} is unavailable")
++
++        def broken_storage_bucket(bucket_name: str) -> object:
++            raise RuntimeError(f"billing disabled for {unsafe_secret} at {bucket_name}")
++
++        failure_modes = (
++            ("firestore", broken_firestore_client, storage_bucket),
++            ("storage", firestore_client, broken_storage_bucket),
++        )
++        routes = (
++            ("POST", "/jobs", json.dumps(create_payload())),
++            ("GET", "/jobs/job-firebase-unavailable", None),
++            ("GET", "/jobs/job-firebase-unavailable/delivery", None),
++        )
++
++        for client_name, firestore_factory, storage_factory in failure_modes:
++            for method, path, body in routes:
++                with self.subTest(client=client_name, method=method, path=path):
++                    pipeline_factory = runtime_pipeline_factory(
++                        settings,
++                        firestore_client_factory=firestore_factory,
++                        storage_bucket_factory=storage_factory,
++                    )
++                    response = route(method, path, pipeline_factory, AUTH_HEADERS, settings, body=body)
++
++                    self.assertEqual(response.status.value, 503)
++                    self.assertEqual(
++                        json.loads(response.body),
++                        {
++                            "error": "runtime configuration error",
++                            "message": SAFE_FIREBASE_CONSTRUCTION_MESSAGE,
++                        },
++                    )
++                    body_text = response.body.decode()
++                    self.assertNotIn("Traceback", body_text)
++                    self.assertNotIn(unsafe_secret, body_text)
++                    self.assertNotIn("billing disabled", body_text)
++
++    def test_production_runtime_can_select_firestore_and_storage_adapters_with_injected_clients(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_ENV": "production",
++                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
++                "FIREBASE_PROJECT_ID": "grand-wizard-test",
++                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
++            }
++        )
++        firestore_client = RecordingFirestoreClient()
++        bucket = RecordingBucket("grand-wizard-test.appspot.com")
++        pipeline = build_runtime_pipeline(settings, firestore_client=firestore_client, storage_bucket=bucket)
++
++        job = pipeline.run(
++            build_local_create_request(
++                filename="firebase-backed.mp4",
++                source_uri="gs://grand-wizard-test.appspot.com/uploads/firebase-backed.mp4",
++            )
++        )
++        loaded = pipeline.job_store.get(ClipJobId(job.job_id.value))
++
++        self.assertEqual(loaded, job)
++        self.assertIn(job.job_id.value, firestore_client.documents)
++        self.assertGreaterEqual(len(bucket.blobs), 4)
++        self.assertTrue(all(name.startswith("grand-wizard/") for name in bucket.blobs))
++
++
++def build_local_create_request(**overrides: object):
++    from grand_wizard_backend.ports import ClipJobCreateRequest
++
++    payload = create_payload(**overrides)
++    return ClipJobCreateRequest(
++        owner_id=str(payload["owner_id"]),
++        source_uri=str(payload["source_uri"]),
++        filename=str(payload["filename"]),
++        duration_ms=int(payload["duration_ms"]),
++        content_type=str(payload["content_type"]),
++    )
++
++
++class RecordingFirestoreClient:
++    def __init__(self) -> None:
++        self.documents: dict[str, dict] = {}
++
++    def collection(self, name: str):
++        if name != "clip_jobs":
++            raise AssertionError(name)
++        return RecordingCollection(self.documents)
++
++
++class RecordingCollection:
++    def __init__(self, documents: dict[str, dict]) -> None:
++        self.documents = documents
++
++    def document(self, document_id: str):
++        return RecordingDocument(self.documents, document_id)
++
++
++class RecordingDocument:
++    def __init__(self, documents: dict[str, dict], document_id: str) -> None:
++        self.documents = documents
++        self.document_id = document_id
++
++    def set(self, payload: dict) -> None:
++        self.documents[self.document_id] = payload
++
++    def get(self):
++        return RecordingSnapshot(self.documents.get(self.document_id))
++
++
++class RecordingSnapshot:
++    def __init__(self, payload: dict | None) -> None:
++        self._payload = payload
++
++    def to_dict(self):
++        return self._payload
++
++
++class RecordingBucket:
++    def __init__(self, name: str) -> None:
++        self.name = name
++        self.blobs: dict[str, RecordingBlob] = {}
++
++    def blob(self, name: str):
++        blob = RecordingBlob(name)
++        self.blobs[name] = blob
++        return blob
++
++
++class RecordingBlob:
++    def __init__(self, name: str) -> None:
++        self.name = name
++        self.content_type = ""
++        self.data = b""
++
++    def upload_from_file(self, file_obj, content_type: str, rewind: bool) -> None:
++        if rewind:
++            file_obj.seek(0)
++        self.content_type = content_type
++        self.data = file_obj.read()
++
++
++if __name__ == "__main__":
++    unittest.main()
