@@ -1,2 +1,9 @@
 __pycache__/
 *.py[cod]
+
+# Local secrets
+.env
+.env.*
+!.env.example
+firebase-service-account*.json
+secrets/
