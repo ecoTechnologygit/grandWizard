@@ -5,6 +5,7 @@ venv/
 firebase-debug.log
 firestore-debug.log
 ui-debug.log
+.firebase/
 
 # Local secrets
 .env
