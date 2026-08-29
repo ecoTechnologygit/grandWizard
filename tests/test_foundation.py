@@ -302,6 +302,8 @@ class FirebaseEntrypointTests(unittest.TestCase):
 
         firebase_admin = types.ModuleType("firebase_admin")
         firebase_admin.initialize_app = lambda: initialized.append(True)
+        firebase_admin.firestore = types.SimpleNamespace(client=lambda: object())
+        firebase_admin.storage = types.SimpleNamespace(bucket=lambda bucket_name: object())
 
         firebase_functions = types.ModuleType("firebase_functions")
         firebase_functions.options = types.SimpleNamespace(

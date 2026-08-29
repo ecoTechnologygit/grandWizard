@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Callable
 
 from .adapters import (
     DeterministicHighlightSelector,
@@ -8,16 +9,19 @@ from .adapters import (
     DeterministicNarrationService,
     DeterministicTextGenerationService,
     DeterministicTranscriptionService,
+    FirebaseAssetStore,
+    FirebaseJobStateStore,
     LocalAssetStore,
     LocalDeliveryService,
     LocalJobStateStore,
 )
-from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, RenderedClipAsset
+from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
 from .platforms import PlatformRegistry, default_platform_registry
 from .ports import (
     AssetStore,
     AttachNarrationRequest,
     AudioExtractionRequest,
+    ClipJobCreateRequest,
     ClipRenderRequest,
     DeliveryService,
     HighlightSelectionRequest,
@@ -30,8 +34,9 @@ from .ports import (
     TextGenerationService,
     TranscriptionRequest,
     TranscriptionService,
-    VideoIngestRequest,
 )
+from .serialization import decode_clip_job
+from .settings import RuntimeSettings
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +52,10 @@ class PipelineComponents:
     platform_registry: PlatformRegistry
 
 
+class RuntimeConfigurationError(RuntimeError):
+    """Raised when a runtime would otherwise fall back to unsafe local state."""
+
+
 class ClipPipeline:
     def __init__(self, components: PipelineComponents) -> None:
         self._components = components
@@ -55,7 +64,7 @@ class ClipPipeline:
     def job_store(self) -> JobStateStore:
         return self._components.job_store
 
-    def run(self, request: VideoIngestRequest) -> ClipJob:
+    def run(self, request: ClipJobCreateRequest) -> ClipJob:
         job = self._new_job(request)
         self._components.job_store.save(job)
         try:
@@ -110,7 +119,7 @@ class ClipPipeline:
                     source=job.source,
                     transcript_segments=job.transcript_segments,
                     highlights=job.highlights,
-                    platform_configs=self._components.platform_registry.configs(),
+                    platform_configs=self._platform_configs_for(request),
                 )
             )
             job = job.transition(
@@ -129,6 +138,17 @@ class ClipPipeline:
             self._components.job_store.save(failed_job)
             raise
 
+    def _platform_configs_for(self, request: ClipJobCreateRequest):
+        if not request.platform_ids:
+            return self._components.platform_registry.configs()
+        try:
+            return tuple(self._components.platform_registry.get(platform_id) for platform_id in request.platform_ids)
+        except KeyError as exc:
+            missing = exc.args[0]
+            if isinstance(missing, PlatformId):
+                raise ValueError(f"unknown platform_id {missing.value}") from exc
+            raise ValueError("unknown platform_id") from exc
+
     def _attach_narration(self, job: ClipJob, clip: RenderedClipAsset) -> RenderedClipAsset:
         highlight = next(item for item in job.highlights if item.highlight_id == clip.highlight_id)
         narration = self._components.narrator.synthesize(
@@ -143,7 +163,7 @@ class ClipPipeline:
         )
 
     @staticmethod
-    def _new_job(request: VideoIngestRequest) -> ClipJob:
+    def _new_job(request: ClipJobCreateRequest) -> ClipJob:
         source_id = MediaSourceId(_slug(f"{request.owner_id}-{request.filename}"))
         source = MediaSource(
             source_id=source_id,
@@ -161,9 +181,86 @@ def build_pipeline(components: PipelineComponents) -> ClipPipeline:
 
 def build_local_pipeline(platform_registry: PlatformRegistry | None = None) -> ClipPipeline:
     asset_store = LocalAssetStore()
+    return _build_deterministic_pipeline(
+        job_store=LocalJobStateStore(),
+        asset_store=asset_store,
+        platform_registry=platform_registry,
+    )
+
+
+def build_runtime_pipeline(
+    settings: RuntimeSettings | None = None,
+    *,
+    firestore_client: object | None = None,
+    storage_bucket: object | None = None,
+    platform_registry: PlatformRegistry | None = None,
+) -> ClipPipeline:
+    runtime_settings = settings or RuntimeSettings.from_env()
+    if runtime_settings.grand_wizard_env == "local":
+        return build_local_pipeline(platform_registry=platform_registry)
+
+    if not runtime_settings.owner_auth_configured:
+        raise RuntimeConfigurationError("owner authentication must be configured in production")
+    if not runtime_settings.firebase_configured:
+        raise RuntimeConfigurationError("Firebase project and storage bucket must be configured in production")
+    if firestore_client is None or storage_bucket is None:
+        raise RuntimeConfigurationError("Firebase Firestore and Storage clients are required in production")
+
+    asset_store = FirebaseAssetStore(storage_bucket)
+    return _build_deterministic_pipeline(
+        job_store=FirebaseJobStateStore(firestore_client, decode_clip_job),
+        asset_store=asset_store,
+        platform_registry=platform_registry,
+    )
+
+
+def runtime_pipeline_factory(
+    settings: RuntimeSettings | None = None,
+    *,
+    firestore_client_factory: Callable[[], object] | None = None,
+    storage_bucket_factory: Callable[[str], object] | None = None,
+    platform_registry: PlatformRegistry | None = None,
+) -> Callable[[], ClipPipeline]:
+    runtime_settings = settings or RuntimeSettings.from_env()
+    if runtime_settings.grand_wizard_env == "local":
+        pipeline = build_local_pipeline(platform_registry=platform_registry)
+        return lambda: pipeline
+
+    def make_pipeline() -> ClipPipeline:
+        firestore_client = firestore_client_factory() if firestore_client_factory is not None else None
+        storage_bucket = (
+            storage_bucket_factory(runtime_settings.firebase_storage_bucket)
+            if storage_bucket_factory is not None
+            else None
+        )
+        return build_runtime_pipeline(
+            runtime_settings,
+            firestore_client=firestore_client,
+            storage_bucket=storage_bucket,
+            platform_registry=platform_registry,
+        )
+
+    return make_pipeline
+
+
+def sample_video_request() -> ClipJobCreateRequest:
+    return ClipJobCreateRequest(
+        owner_id="owner-local",
+        source_uri="file://local-dev/sample-footage.mp4",
+        filename="sample-footage.mp4",
+        duration_ms=75_000,
+    )
+
+
+def _build_deterministic_pipeline(
+    *,
+    job_store: JobStateStore,
+    asset_store: AssetStore,
+    platform_registry: PlatformRegistry | None,
+) -> ClipPipeline:
     return build_pipeline(
         PipelineComponents(
-            job_store=LocalJobStateStore(),
+            job_store=job_store,
             asset_store=asset_store,
             media_processor=DeterministicMediaProcessor(asset_store),
             transcriber=DeterministicTranscriptionService(),
@@ -173,15 +270,6 @@ def build_local_pipeline(platform_registry: PlatformRegistry | None = None) -> C
             delivery=LocalDeliveryService(),
             platform_registry=platform_registry or default_platform_registry(),
         )
-    )
-
-
-def sample_video_request() -> VideoIngestRequest:
-    return VideoIngestRequest(
-        owner_id="owner-local",
-        source_uri="file://local-dev/sample-footage.mp4",
-        filename="sample-footage.mp4",
-        duration_ms=75_000,
     )
 
 

@@ -5,7 +5,7 @@ from typing import Callable
 
 from .domain import ClipJob
 from .http_api import route
-from .pipeline import ClipPipeline, build_local_pipeline, sample_video_request
+from .pipeline import ClipPipeline, build_local_pipeline, runtime_pipeline_factory, sample_video_request
 from .settings import RuntimeSettings
 
 
@@ -15,22 +15,24 @@ def run_local_smoke(pipeline: ClipPipeline | None = None) -> ClipJob:
 
 
 def make_handler(
-    pipeline_factory: Callable[[], ClipPipeline] = build_local_pipeline,
+    pipeline_factory: Callable[[], ClipPipeline] | None = None,
     settings: RuntimeSettings | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     runtime_settings = settings or RuntimeSettings.from_env()
+    make_pipeline = pipeline_factory or runtime_pipeline_factory(runtime_settings)
 
     class GrandWizardHandler(BaseHTTPRequestHandler):
         server_version = "GrandWizardBackend/0.1"
 
         def do_GET(self) -> None:
-            self._write_response(route("GET", self.path, pipeline_factory, self.headers, runtime_settings))
+            self._write_response(route("GET", self.path, make_pipeline, self.headers, runtime_settings))
 
         def do_POST(self) -> None:
-            self._write_response(route("POST", self.path, pipeline_factory, self.headers, runtime_settings))
+            body = self.rfile.read(_content_length(self.headers))
+            self._write_response(route("POST", self.path, make_pipeline, self.headers, runtime_settings, body=body))
 
         def do_OPTIONS(self) -> None:
-            self._write_response(route("OPTIONS", self.path, pipeline_factory, self.headers, runtime_settings))
+            self._write_response(route("OPTIONS", self.path, make_pipeline, self.headers, runtime_settings))
 
         def log_message(self, format: str, *args: object) -> None:
             return
@@ -53,3 +55,10 @@ def serve(settings: RuntimeSettings | None = None) -> None:
         flush=True,
     )
     server.serve_forever()
+
+def _content_length(headers) -> int:
+    value = headers.get("Content-Length", "0")
+    try:
+        return max(0, int(value))
+    except ValueError:
+        return 0

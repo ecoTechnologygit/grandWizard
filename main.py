@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from firebase_admin import initialize_app
+from firebase_admin import firestore, initialize_app, storage
 from firebase_functions import https_fn, options
 
 from grand_wizard_backend.http_api import route
-
+from grand_wizard_backend.pipeline import runtime_pipeline_factory
+from grand_wizard_backend.settings import RuntimeSettings
 initialize_app()
 
 
@@ -15,9 +16,28 @@ initialize_app()
     invoker="public",
 )
 def api(req: https_fn.Request) -> https_fn.Response:
-    response = route(req.method, req.path, headers=req.headers)
+    settings = RuntimeSettings.from_env()
+    response = route(
+        req.method,
+        req.path,
+        pipeline_factory=runtime_pipeline_factory(
+            settings,
+            firestore_client_factory=firestore.client,
+            storage_bucket_factory=lambda bucket_name: storage.bucket(bucket_name),
+        ),
+        headers=req.headers,
+        settings=settings,
+        body=_request_body(req),
+    )
     return https_fn.Response(
         response.body,
         status=response.status.value,
         headers=response.headers,
     )
+
+def _request_body(req: https_fn.Request) -> bytes:
+    get_data = getattr(req, "get_data", None)
+    if callable(get_data):
+        return get_data()
+    data = getattr(req, "data", b"")
+    return data if isinstance(data, bytes) else str(data).encode("utf-8")

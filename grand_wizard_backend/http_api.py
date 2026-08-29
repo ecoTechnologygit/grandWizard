@@ -5,7 +5,9 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from typing import Callable, Mapping
 
-from .pipeline import ClipPipeline, build_local_pipeline, sample_video_request
+from .domain import ClipJobId, ClipJobState, PlatformId
+from .pipeline import ClipPipeline, RuntimeConfigurationError, runtime_pipeline_factory, sample_video_request
+from .ports import ClipJobCreateRequest, ClipJobCreateResponse, ClipJobDeliveryResponse, ClipJobStateResponse
 from .settings import RuntimeSettings
 from .serialization import to_primitive
 
@@ -14,6 +16,8 @@ CORS_HEADERS = {
     "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type,Authorization,X-Grand-Wizard-Owner-Token",
 }
+
+_LOCAL_PIPELINE: ClipPipeline | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,9 +42,10 @@ class HttpJsonResponse:
 def route(
     method: str,
     path: str,
-    pipeline_factory: Callable[[], ClipPipeline] = build_local_pipeline,
+    pipeline_factory: Callable[[], ClipPipeline] | None = None,
     headers: Mapping[str, str] | None = None,
     settings: RuntimeSettings | None = None,
+    body: bytes | str | None = None,
 ) -> HttpJsonResponse:
     runtime_settings = settings or RuntimeSettings.from_env()
     normalized_method = method.upper()
@@ -50,17 +55,27 @@ def route(
         return HttpJsonResponse(HTTPStatus.NO_CONTENT, {})
     if normalized_method == "GET" and normalized_path == "/health":
         return HttpJsonResponse(HTTPStatus.OK, runtime_settings.health_payload())
+    if not is_owner_request(headers, runtime_settings):
+        return HttpJsonResponse(HTTPStatus.UNAUTHORIZED, {"error": "owner authentication required"})
+
+    make_pipeline = pipeline_factory or _default_pipeline_factory(runtime_settings)
+    if normalized_method == "POST" and normalized_path == "/jobs":
+        return _create_job(make_pipeline, body)
     if normalized_method == "POST" and normalized_path == "/jobs/sample":
-        if not is_owner_request(headers, runtime_settings):
-            return HttpJsonResponse(HTTPStatus.UNAUTHORIZED, {"error": "owner authentication required"})
-        job = pipeline_factory().run(sample_video_request())
-        return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(job))
+        return _run_sample_job(make_pipeline)
+
+    job_id, delivery_requested = _match_job_route(normalized_path)
+    if normalized_method == "GET" and job_id and delivery_requested:
+        return _get_job_delivery(make_pipeline, job_id)
+    if normalized_method == "GET" and job_id:
+        return _get_job(make_pipeline, job_id)
+
     return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
 
 def is_owner_request(headers: Mapping[str, str] | None, settings: RuntimeSettings) -> bool:
     if not settings.owner_auth_configured:
-        return True
+        return settings.grand_wizard_env == "local"
 
     authorization = _header_value(headers, "authorization")
     if authorization:
@@ -69,6 +84,137 @@ def is_owner_request(headers: Mapping[str, str] | None, settings: RuntimeSetting
             return True
 
     return _header_value(headers, "x-grand-wizard-owner-token") == settings.owner_token
+
+
+def _create_job(pipeline_factory: Callable[[], ClipPipeline], body: bytes | str | None) -> HttpJsonResponse:
+    request_payload = _json_payload(body)
+    if isinstance(request_payload, HttpJsonResponse):
+        return request_payload
+    try:
+        request = _create_request_from_payload(request_payload)
+        job = pipeline_factory().run(request)
+    except RuntimeConfigurationError as exc:
+        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+    except (KeyError, TypeError, ValueError) as exc:
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": _safe_message(exc)})
+    except Exception:
+        return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job processing failed"})
+    return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(ClipJobCreateResponse(job).job))
+
+
+def _run_sample_job(pipeline_factory: Callable[[], ClipPipeline]) -> HttpJsonResponse:
+    try:
+        job = pipeline_factory().run(sample_video_request())
+    except RuntimeConfigurationError as exc:
+        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+    except Exception:
+        return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job processing failed"})
+    return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(ClipJobCreateResponse(job).job))
+
+
+def _get_job(pipeline_factory: Callable[[], ClipPipeline], job_id: str) -> HttpJsonResponse:
+    try:
+        job = pipeline_factory().job_store.get(ClipJobId(job_id))
+    except RuntimeConfigurationError as exc:
+        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+    except KeyError:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+    return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobStateResponse(job).job))
+
+
+def _get_job_delivery(pipeline_factory: Callable[[], ClipPipeline], job_id: str) -> HttpJsonResponse:
+    try:
+        job = pipeline_factory().job_store.get(ClipJobId(job_id))
+    except RuntimeConfigurationError as exc:
+        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+    except KeyError:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+    if job.state is not ClipJobState.DELIVERED or job.delivery is None:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+    return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobDeliveryResponse(job.delivery).delivery))
+
+
+def _json_payload(body: bytes | str | None) -> Mapping[str, object] | HttpJsonResponse:
+    if body in (None, b"", ""):
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid json", "message": "request body is required"})
+    try:
+        raw = body.decode("utf-8") if isinstance(body, bytes) else body
+        payload = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid json"})
+    if not isinstance(payload, Mapping):
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "JSON body must be an object"})
+    return payload
+
+
+def _create_request_from_payload(payload: Mapping[str, object]) -> ClipJobCreateRequest:
+    return ClipJobCreateRequest(
+        owner_id=_required_text(payload, "owner_id"),
+        source_uri=_required_text(payload, "source_uri"),
+        filename=_required_text(payload, "filename"),
+        duration_ms=_required_int(payload, "duration_ms"),
+        content_type=_required_text(payload, "content_type"),
+        platform_ids=_platform_ids(payload.get("platform_ids", ())),
+        platform_config_selection=_optional_text(payload, "platform_config_selection"),
+    )
+
+
+def _required_text(payload: Mapping[str, object], key: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} is required")
+    return value.strip()
+
+
+def _optional_text(payload: Mapping[str, object], key: str) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{key} must be a non-empty string")
+    return value.strip()
+
+
+def _required_int(payload: Mapping[str, object], key: str) -> int:
+    value = payload.get(key)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"{key} is required")
+    return value
+
+
+def _platform_ids(value: object) -> tuple[PlatformId, ...]:
+    if value in (None, ()):
+        return ()
+    if not isinstance(value, list):
+        raise ValueError("platform_ids must be a list")
+    platform_ids: list[PlatformId] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError("platform_ids must contain non-empty strings")
+        platform_ids.append(PlatformId(item.strip()))
+    return tuple(platform_ids)
+
+
+def _default_pipeline_factory(settings: RuntimeSettings) -> Callable[[], ClipPipeline]:
+    global _LOCAL_PIPELINE
+    if settings.grand_wizard_env == "local":
+        if _LOCAL_PIPELINE is None:
+            _LOCAL_PIPELINE = runtime_pipeline_factory(settings)()
+        return lambda: _LOCAL_PIPELINE  # type: ignore[return-value]
+    return runtime_pipeline_factory(settings)
+
+
+def _match_job_route(path: str) -> tuple[str | None, bool]:
+    parts = tuple(part for part in path.split("/") if part)
+    if len(parts) == 2 and parts[0] == "jobs":
+        return parts[1], False
+    if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "delivery":
+        return parts[1], True
+    return None, False
+
+
+def _safe_message(exc: Exception) -> str:
+    return str(exc) or "invalid request"
 
 
 def _header_value(headers: Mapping[str, str] | None, name: str) -> str:

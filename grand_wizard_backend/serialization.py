@@ -3,9 +3,29 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Mapping
 
-from .domain import _Identifier
+from .domain import (
+    AudioBatch,
+    ClipJob,
+    ClipJobId,
+    ClipJobState,
+    DeliveryManifest,
+    FullTextOutputArtifact,
+    HighlightId,
+    HighlightRange,
+    HighlightTextOutputArtifact,
+    JobStateEvent,
+    MediaAssetId,
+    MediaSource,
+    MediaSourceId,
+    PlatformHighlightText,
+    PlatformId,
+    RenderedClipAsset,
+    TimestampRange,
+    TranscriptSegment,
+    TranscriptSegmentId,
+    _Identifier,
+)
 from .settings import RuntimeSettings
-
 
 
 def to_primitive(value: Any) -> Any:
@@ -23,4 +43,169 @@ def to_primitive(value: Any) -> Any:
         return [to_primitive(item) for item in value]
     if isinstance(value, list):
         return [to_primitive(item) for item in value]
+    return value
+
+
+def decode_clip_job(payload: Mapping[str, Any]) -> ClipJob:
+    full_text_output = _decode_full_text_output(payload.get("full_text_output"))
+    highlight_text_outputs = tuple(
+        _decode_highlight_text_output(item) for item in _list(payload, "highlight_text_outputs")
+    )
+    return ClipJob(
+        job_id=ClipJobId(_str(payload, "job_id")),
+        owner_id=_str(payload, "owner_id"),
+        source=_decode_media_source(_mapping(payload, "source")),
+        state=ClipJobState(_str(payload, "state")),
+        state_history=tuple(_decode_state_event(item) for item in _list(payload, "state_history")),
+        audio_batches=tuple(_decode_audio_batch(item) for item in _list(payload, "audio_batches")),
+        transcript_segments=tuple(_decode_transcript_segment(item) for item in _list(payload, "transcript_segments")),
+        highlights=tuple(_decode_highlight(item) for item in _list(payload, "highlights")),
+        rendered_clips=tuple(_decode_rendered_clip(item) for item in _list(payload, "rendered_clips")),
+        full_text_output=full_text_output,
+        highlight_text_outputs=highlight_text_outputs,
+        delivery=_decode_delivery(payload.get("delivery")),
+        failure_reason=payload.get("failure_reason"),
+    )
+
+
+def _decode_media_source(payload: Mapping[str, Any]) -> MediaSource:
+    return MediaSource(
+        source_id=MediaSourceId(_str(payload, "source_id")),
+        original_uri=_str(payload, "original_uri"),
+        filename=_str(payload, "filename"),
+        duration_ms=_int(payload, "duration_ms"),
+        content_type=_str(payload, "content_type"),
+    )
+
+
+def _decode_timestamp_range(payload: Mapping[str, Any]) -> TimestampRange:
+    return TimestampRange(start_ms=_int(payload, "start_ms"), end_ms=_int(payload, "end_ms"))
+
+
+def _decode_audio_batch(payload: Mapping[str, Any]) -> AudioBatch:
+    return AudioBatch(
+        asset_id=MediaAssetId(_str(payload, "asset_id")),
+        source_range=_decode_timestamp_range(_mapping(payload, "source_range")),
+        uri=_str(payload, "uri"),
+        sample_rate_hz=_int(payload, "sample_rate_hz"),
+    )
+
+
+def _decode_transcript_segment(payload: Mapping[str, Any]) -> TranscriptSegment:
+    return TranscriptSegment(
+        segment_id=TranscriptSegmentId(_str(payload, "segment_id")),
+        source_range=_decode_timestamp_range(_mapping(payload, "source_range")),
+        text=_str(payload, "text"),
+        confidence=float(payload["confidence"]),
+    )
+
+
+def _decode_highlight(payload: Mapping[str, Any]) -> HighlightRange:
+    return HighlightRange(
+        highlight_id=HighlightId(_str(payload, "highlight_id")),
+        source_range=_decode_timestamp_range(_mapping(payload, "source_range")),
+        title=_str(payload, "title"),
+        reason=_str(payload, "reason"),
+        source_segment_ids=tuple(TranscriptSegmentId(str(item)) for item in _list(payload, "source_segment_ids")),
+    )
+
+
+def _decode_rendered_clip(payload: Mapping[str, Any]) -> RenderedClipAsset:
+    narration_asset_id = payload.get("narration_asset_id")
+    return RenderedClipAsset(
+        asset_id=MediaAssetId(_str(payload, "asset_id")),
+        highlight_id=HighlightId(_str(payload, "highlight_id")),
+        source_range=_decode_timestamp_range(_mapping(payload, "source_range")),
+        uri=_str(payload, "uri"),
+        filename=_str(payload, "filename"),
+        content_type=_str(payload, "content_type"),
+        byte_size=_int(payload, "byte_size"),
+        video_codec=_str(payload, "video_codec"),
+        audio_codec=_str(payload, "audio_codec"),
+        narration_asset_id=MediaAssetId(str(narration_asset_id)) if narration_asset_id else None,
+    )
+
+
+def _decode_full_text_output(payload: object) -> FullTextOutputArtifact | None:
+    if payload is None:
+        return None
+    mapping = _ensure_mapping(payload)
+    return FullTextOutputArtifact(
+        asset_id=MediaAssetId(_str(mapping, "asset_id")),
+        uri=_str(mapping, "uri"),
+        transcript_text=_str(mapping, "transcript_text"),
+        summary=_str(mapping, "summary"),
+        segment_count=_int(mapping, "segment_count"),
+    )
+
+
+def _decode_highlight_text_output(payload: Mapping[str, Any]) -> HighlightTextOutputArtifact:
+    by_platform = {}
+    for key, value in _mapping(payload, "by_platform").items():
+        text = _decode_platform_highlight_text(_ensure_mapping(value), PlatformId(str(key)))
+        by_platform[text.platform_id] = text
+    return HighlightTextOutputArtifact(
+        highlight_id=HighlightId(_str(payload, "highlight_id")),
+        by_platform=by_platform,
+    )
+
+
+def _decode_platform_highlight_text(payload: Mapping[str, Any], fallback_platform_id: PlatformId) -> PlatformHighlightText:
+    platform_id = PlatformId(str(payload.get("platform_id") or fallback_platform_id.value))
+    return PlatformHighlightText(
+        platform_id=platform_id,
+        headline=_str(payload, "headline"),
+        caption=_str(payload, "caption"),
+        tags=tuple(str(item) for item in _list(payload, "tags")),
+    )
+
+
+def _decode_delivery(payload: object) -> DeliveryManifest | None:
+    if payload is None:
+        return None
+    mapping = _ensure_mapping(payload)
+    full_text_output = _decode_full_text_output(mapping.get("full_text_output"))
+    if full_text_output is None:
+        raise ValueError("delivery full_text_output is required")
+    return DeliveryManifest(
+        clip_assets=tuple(_decode_rendered_clip(item) for item in _list(mapping, "clip_assets")),
+        full_text_output=full_text_output,
+        highlight_text_outputs=tuple(
+            _decode_highlight_text_output(item) for item in _list(mapping, "highlight_text_outputs")
+        ),
+    )
+
+
+def _decode_state_event(payload: Mapping[str, Any]) -> JobStateEvent:
+    return JobStateEvent(state=ClipJobState(_str(payload, "state")), step=_int(payload, "step"))
+
+
+def _mapping(payload: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    return _ensure_mapping(payload[key])
+
+
+def _list(payload: Mapping[str, Any], key: str) -> list[Any]:
+    value = payload[key]
+    if not isinstance(value, list):
+        raise ValueError(f"{key} must be a list")
+    return value
+
+
+def _str(payload: Mapping[str, Any], key: str) -> str:
+    value = payload[key]
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string")
+    return value
+
+
+def _int(payload: Mapping[str, Any], key: str) -> int:
+    value = payload[key]
+    if not isinstance(value, int):
+        raise ValueError(f"{key} must be an integer")
+    return value
+
+
+def _ensure_mapping(value: object) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError("expected object payload")
     return value

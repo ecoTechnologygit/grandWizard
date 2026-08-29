@@ -13,6 +13,7 @@ from .domain import (
     HighlightTextOutputArtifact,
     MediaAssetId,
     MediaSource,
+    PlatformId,
     PlatformTextConfig,
     RenderedClipAsset,
     TimestampRange,
@@ -21,12 +22,43 @@ from .domain import (
 
 
 @dataclass(frozen=True, slots=True)
-class VideoIngestRequest:
+class ClipJobCreateRequest:
     owner_id: str
     source_uri: str
     filename: str
     duration_ms: int
     content_type: str = "video/mp4"
+    platform_ids: tuple[PlatformId, ...] = ()
+    platform_config_selection: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.owner_id.strip():
+            raise ValueError("owner_id is required")
+        if not self.source_uri.strip():
+            raise ValueError("source_uri is required")
+        if not self.filename.strip():
+            raise ValueError("filename is required")
+        if self.duration_ms <= 0:
+            raise ValueError("duration_ms must be positive")
+        if not self.content_type.strip():
+            raise ValueError("content_type is required")
+        if self.platform_config_selection not in (None, "default"):
+            raise ValueError("platform_config_selection must be default when provided")
+
+
+@dataclass(frozen=True, slots=True)
+class ClipJobCreateResponse:
+    job: ClipJob
+
+
+@dataclass(frozen=True, slots=True)
+class ClipJobStateResponse:
+    job: ClipJob
+
+
+@dataclass(frozen=True, slots=True)
+class ClipJobDeliveryResponse:
+    delivery: DeliveryManifest
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import json
+import unittest
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+from threading import Thread
+
+from grand_wizard_backend.domain import ClipJobId, ClipJobState
+from grand_wizard_backend.http_api import route
+from grand_wizard_backend.pipeline import RuntimeConfigurationError, build_local_pipeline, build_runtime_pipeline
+from grand_wizard_backend.settings import RuntimeSettings
+from grand_wizard_backend.server import make_handler
+
+
+OWNER_TOKEN = "configured-test-token"
+AUTH_HEADERS = {"Authorization": f"Bearer {OWNER_TOKEN}"}
+
+
+def create_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "owner_id": "owner-browser",
+        "source_uri": "gs://grand-wizard-uploads/owner-browser/raw-gameplay.mp4",
+        "filename": "raw-gameplay.mp4",
+        "duration_ms": 90_000,
+        "content_type": "video/mp4",
+    }
+    payload.update(overrides)
+    return payload
+
+
+class JobHttpApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN})
+        self.pipeline = build_local_pipeline()
+        self.pipeline_factory = lambda: self.pipeline
+
+    def test_create_get_and_delivery_routes_share_local_job_state(self) -> None:
+        create = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(platform_ids=["tiktok"], platform_config_selection="default")),
+        )
+
+        self.assertEqual(create.status.value, 201)
+        created = json.loads(create.body)
+        self.assertEqual(created["owner_id"], "owner-browser")
+        self.assertEqual(created["source"]["original_uri"], "gs://grand-wizard-uploads/owner-browser/raw-gameplay.mp4")
+        self.assertEqual(created["source"]["filename"], "raw-gameplay.mp4")
+        self.assertEqual(created["source"]["duration_ms"], 90_000)
+        self.assertEqual(created["source"]["content_type"], "video/mp4")
+        self.assertEqual(created["state"], ClipJobState.DELIVERED.value)
+        platform_text = created["highlight_text_outputs"][0]["by_platform"]
+        self.assertEqual(tuple(platform_text.keys()), ("tiktok",))
+
+        job_id = created["job_id"]
+        state = route("GET", f"/jobs/{job_id}", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        delivery = route("GET", f"/jobs/{job_id}/delivery", self.pipeline_factory, AUTH_HEADERS, self.settings)
+
+        self.assertEqual(state.status.value, 200)
+        self.assertEqual(json.loads(state.body), created)
+        self.assertEqual(delivery.status.value, 200)
+        manifest = json.loads(delivery.body)
+        self.assertEqual(manifest, created["delivery"])
+        self.assertEqual(manifest["clip_assets"][0]["source_range"], created["highlights"][0]["source_range"])
+
+    def test_bad_json_and_validation_failures_return_safe_400_payloads(self) -> None:
+        bad_json = route("POST", "/jobs", self.pipeline_factory, AUTH_HEADERS, self.settings, body="{")
+        invalid = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(duration_ms=0)),
+        )
+
+        self.assertEqual(bad_json.status.value, 400)
+        self.assertEqual(json.loads(bad_json.body), {"error": "invalid json"})
+        self.assertEqual(invalid.status.value, 400)
+        invalid_payload = json.loads(invalid.body)
+        self.assertEqual(invalid_payload["error"], "invalid request")
+        self.assertIn("duration_ms", invalid_payload["message"])
+        self.assertNotIn("Traceback", invalid.body.decode())
+        self.assertNotIn(OWNER_TOKEN, invalid.body.decode())
+
+    def test_missing_job_routes_return_404_without_identifier_or_internal_detail(self) -> None:
+        missing_state = route("GET", "/jobs/job-does-not-exist", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        missing_delivery = route(
+            "GET",
+            "/jobs/job-does-not-exist/delivery",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+        )
+
+        self.assertEqual(missing_state.status.value, 404)
+        self.assertEqual(missing_delivery.status.value, 404)
+        self.assertEqual(json.loads(missing_state.body), {"error": "not found"})
+        self.assertNotIn("job-does-not-exist", missing_state.body.decode())
+        self.assertNotIn("unknown clip job", missing_delivery.body.decode())
+
+    def test_owner_auth_is_required_for_every_non_health_job_endpoint_when_configured(self) -> None:
+        health = route("GET", "/health", self.pipeline_factory, settings=self.settings)
+        create = route("POST", "/jobs", self.pipeline_factory, settings=self.settings, body=json.dumps(create_payload()))
+        state = route("GET", "/jobs/job-any", self.pipeline_factory, settings=self.settings)
+        delivery = route("GET", "/jobs/job-any/delivery", self.pipeline_factory, settings=self.settings)
+        sample = route("POST", "/jobs/sample", self.pipeline_factory, settings=self.settings)
+
+        self.assertEqual(health.status.value, 200)
+        for response in (create, state, delivery, sample):
+            self.assertEqual(response.status.value, 401)
+            self.assertEqual(json.loads(response.body), {"error": "owner authentication required"})
+            self.assertNotIn(OWNER_TOKEN, response.body.decode())
+
+    def test_firebase_style_api_prefix_uses_same_create_get_delivery_routes(self) -> None:
+        create = route(
+            "POST",
+            "/api/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(filename="firebase-path.mp4")),
+        )
+        job_id = json.loads(create.body)["job_id"]
+
+        state = route("GET", f"/api/jobs/{job_id}", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        delivery = route("GET", f"/api/jobs/{job_id}/delivery", self.pipeline_factory, AUTH_HEADERS, self.settings)
+
+        self.assertEqual(create.status.value, 201)
+        self.assertEqual(state.status.value, 200)
+        self.assertEqual(delivery.status.value, 200)
+        self.assertEqual(json.loads(state.body)["source"]["filename"], "firebase-path.mp4")
+
+    def test_local_http_server_keeps_job_store_across_create_get_delivery_requests(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(settings=self.settings))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            create_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            create_connection.request(
+                "POST",
+                "/jobs",
+                body=json.dumps(create_payload(filename="server-persisted.mp4")),
+                headers={**AUTH_HEADERS, "Content-Type": "application/json"},
+            )
+            create_response = create_connection.getresponse()
+            created = json.loads(create_response.read())
+            create_connection.close()
+
+            state_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            state_connection.request("GET", f"/jobs/{created['job_id']}", headers=AUTH_HEADERS)
+            state_response = state_connection.getresponse()
+            state_payload = json.loads(state_response.read())
+            state_connection.close()
+
+            delivery_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            delivery_connection.request("GET", f"/jobs/{created['job_id']}/delivery", headers=AUTH_HEADERS)
+            delivery_response = delivery_connection.getresponse()
+            delivery_payload = json.loads(delivery_response.read())
+            delivery_connection.close()
+
+            self.assertEqual(create_response.status, 201)
+            self.assertEqual(state_response.status, 200)
+            self.assertEqual(delivery_response.status, 200)
+            self.assertEqual(state_payload["source"]["filename"], "server-persisted.mp4")
+            self.assertEqual(delivery_payload, state_payload["delivery"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class RuntimePipelineSelectionTests(unittest.TestCase):
+    def test_production_runtime_requires_firebase_clients_instead_of_local_fallback(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_ENV": "production",
+                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                "FIREBASE_PROJECT_ID": "grand-wizard-test",
+                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+            }
+        )
+
+        with self.assertRaises(RuntimeConfigurationError):
+            build_runtime_pipeline(settings)
+
+        response = route(
+            "POST",
+            "/jobs",
+            headers=AUTH_HEADERS,
+            settings=settings,
+            body=json.dumps(create_payload()),
+        )
+        self.assertEqual(response.status.value, 503)
+        self.assertEqual(json.loads(response.body)["error"], "runtime configuration error")
+        self.assertNotIn("Traceback", response.body.decode())
+
+    def test_production_runtime_can_select_firestore_and_storage_adapters_with_injected_clients(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_ENV": "production",
+                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                "FIREBASE_PROJECT_ID": "grand-wizard-test",
+                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+            }
+        )
+        firestore_client = RecordingFirestoreClient()
+        bucket = RecordingBucket("grand-wizard-test.appspot.com")
+        pipeline = build_runtime_pipeline(settings, firestore_client=firestore_client, storage_bucket=bucket)
+
+        job = pipeline.run(
+            build_local_create_request(
+                filename="firebase-backed.mp4",
+                source_uri="gs://grand-wizard-test.appspot.com/uploads/firebase-backed.mp4",
+            )
+        )
+        loaded = pipeline.job_store.get(ClipJobId(job.job_id.value))
+
+        self.assertEqual(loaded, job)
+        self.assertIn(job.job_id.value, firestore_client.documents)
+        self.assertGreaterEqual(len(bucket.blobs), 4)
+        self.assertTrue(all(name.startswith("grand-wizard/") for name in bucket.blobs))
+
+
+def build_local_create_request(**overrides: object):
+    from grand_wizard_backend.ports import ClipJobCreateRequest
+
+    payload = create_payload(**overrides)
+    return ClipJobCreateRequest(
+        owner_id=str(payload["owner_id"]),
+        source_uri=str(payload["source_uri"]),
+        filename=str(payload["filename"]),
+        duration_ms=int(payload["duration_ms"]),
+        content_type=str(payload["content_type"]),
+    )
+
+
+class RecordingFirestoreClient:
+    def __init__(self) -> None:
+        self.documents: dict[str, dict] = {}
+
+    def collection(self, name: str):
+        if name != "clip_jobs":
+            raise AssertionError(name)
+        return RecordingCollection(self.documents)
+
+
+class RecordingCollection:
+    def __init__(self, documents: dict[str, dict]) -> None:
+        self.documents = documents
+
+    def document(self, document_id: str):
+        return RecordingDocument(self.documents, document_id)
+
+
+class RecordingDocument:
+    def __init__(self, documents: dict[str, dict], document_id: str) -> None:
+        self.documents = documents
+        self.document_id = document_id
+
+    def set(self, payload: dict) -> None:
+        self.documents[self.document_id] = payload
+
+    def get(self):
+        return RecordingSnapshot(self.documents.get(self.document_id))
+
+
+class RecordingSnapshot:
+    def __init__(self, payload: dict | None) -> None:
+        self._payload = payload
+
+    def to_dict(self):
+        return self._payload
+
+
+class RecordingBucket:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.blobs: dict[str, RecordingBlob] = {}
+
+    def blob(self, name: str):
+        blob = RecordingBlob(name)
+        self.blobs[name] = blob
+        return blob
+
+
+class RecordingBlob:
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.content_type = ""
+        self.data = b""
+
+    def upload_from_file(self, file_obj, content_type: str, rewind: bool) -> None:
+        if rewind:
+            file_obj.seek(0)
+        self.content_type = content_type
+        self.data = file_obj.read()
+
+
+if __name__ == "__main__":
+    unittest.main()

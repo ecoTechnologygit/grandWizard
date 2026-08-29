@@ -9,10 +9,11 @@ refresh when structure shifts. Keep under ~150 lines.
 - `requirements.txt` — deploy-time Firebase Functions/Admin dependencies for Cloud Functions.
 - `.env.example` — non-secret setup template for future OpenAI/Firebase/runtime keys; real `.env*` files and service-account JSON are ignored.
 - `grand_wizard_backend/domain.py` — typed media/job/transcript/highlight/rendered-asset/platform-text/delivery contracts and workflow states.
-- `grand_wizard_backend/ports.py` — concrete request/response types plus ports for Firebase state/storage, media processing, transcription, narration, text generation, and delivery.
+- `grand_wizard_backend/ports.py` — concrete request/response types for HTTP job creation/delivery plus ports for Firebase state/storage, media processing, transcription, narration, text generation, and delivery.
 - `grand_wizard_backend/adapters.py` — deterministic local adapters for development/tests plus injected-client Firebase Firestore/Storage and OpenAI Whisper/TTS boundary adapters.
 - `grand_wizard_backend/platforms.py` — config registry for platform-specific prompt/caption constraints; adding a platform is a config addition.
-- `grand_wizard_backend/pipeline.py` — orchestrates ingest → audio batches → transcription → highlights → clipping → narration → text outputs → delivery.
-- `grand_wizard_backend/server.py` and `grand_wizard_backend/__main__.py` — HTTP service entry point (`/health`, `/jobs/sample`) and CLI smoke path.
-- `tests/test_foundation.py` — focused deterministic foundation tests covering workflow transitions, platform config extension, Firebase/OpenAI boundaries, and local HTTP startup.
+- `grand_wizard_backend/pipeline.py` — orchestrates ingest → audio batches → transcription → highlights → clipping → narration → text outputs → delivery and builds local/Firebase-shaped runtimes without local production fallback.
+- `grand_wizard_backend/server.py` and `grand_wizard_backend/__main__.py` — HTTP service entry point (`/health`, owner-authenticated `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/delivery`, `/jobs/sample`) and CLI smoke path.
+- `tests/test_foundation.py` — focused deterministic foundation tests covering workflow transitions, platform config extension, Firebase/OpenAI boundaries, Firebase entrypoint loading, and local HTTP startup.
+- `tests/test_http_api.py` — focused deterministic owner-authenticated create/get/delivery route tests, safe error tests, auth enforcement, persistent local store coverage, and Firebase-shaped runtime selection.
 - `clients/ios/` — reserved integration root for the future private iPhone/TestFlight client.
