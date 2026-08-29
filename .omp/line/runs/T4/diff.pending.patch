@@ -1,0 +1,836 @@
+ad47467 T4: add owner upload sessions
+
+diff --git a/.env.example b/.env.example
+index 8170ef3..b24043a 100644
+--- a/.env.example
++++ b/.env.example
+@@ -9,8 +9,10 @@ GRAND_WIZARD_PORT=8080
+ # Requests may send Authorization: Bearer <token> or X-Grand-Wizard-Owner-Token: <token>.
+ GRAND_WIZARD_OWNER_TOKEN=
+ 
+-# JSON job creation endpoint accepts uploaded video references shaped for Firebase Storage:
+-# POST /jobs with owner_id, source_uri, filename, duration_ms, content_type, and optional platform_ids.
++# JSON upload-session and job endpoints for browser/TestFlight ingestion:
++# POST /uploads with owner_id, filename, content_type, optional byte_size, and optional duration_ms
++# returns direct-to-storage upload instructions plus the source_uri for POST /jobs.
++# POST /jobs then accepts owner_id, source_uri, filename, duration_ms, content_type, and optional platform_ids.
+ 
+ # Firebase project/storage identifiers for cloud state/storage adapters in production.
+ # Firebase Functions reserves FIREBASE_* keys in deploy env files, so use the GRAND_WIZARD_* aliases there.
+diff --git a/.omp/line/context/repo-map.md b/.omp/line/context/repo-map.md
+index 789f898..84ddd2c 100644
+--- a/.omp/line/context/repo-map.md
++++ b/.omp/line/context/repo-map.md
+@@ -9,11 +9,11 @@ refresh when structure shifts. Keep under ~150 lines.
+ - `requirements.txt` — deploy-time Firebase Functions/Admin dependencies for Cloud Functions.
+ - `.env.example` — non-secret setup template for future OpenAI/Firebase/runtime keys; real `.env*` files and service-account JSON are ignored.
+ - `grand_wizard_backend/domain.py` — typed media/job/transcript/highlight/rendered-asset/platform-text/delivery contracts and workflow states.
+-- `grand_wizard_backend/ports.py` — concrete request/response types for HTTP job creation/delivery plus ports for Firebase state/storage, media processing, transcription, narration, text generation, and delivery.
+-- `grand_wizard_backend/adapters.py` — deterministic local adapters for development/tests plus injected-client Firebase Firestore/Storage and OpenAI Whisper/TTS boundary adapters.
++- `grand_wizard_backend/ports.py` — concrete request/response types for HTTP job creation/delivery and raw video upload sessions plus ports for Firebase state/storage, media processing, transcription, narration, text generation, and delivery.
++- `grand_wizard_backend/adapters.py` — deterministic local adapters for development/tests plus injected-client Firebase Firestore/Storage, direct Storage upload-session, and OpenAI Whisper/TTS boundary adapters.
+ - `grand_wizard_backend/platforms.py` — config registry for platform-specific prompt/caption constraints; adding a platform is a config addition.
+ - `grand_wizard_backend/pipeline.py` — orchestrates ingest → audio batches → transcription → highlights → clipping → narration → text outputs → delivery and builds local/Firebase-shaped runtimes without local production fallback.
+-- `grand_wizard_backend/server.py` and `grand_wizard_backend/__main__.py` — HTTP service entry point (`/health`, owner-authenticated `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/delivery`, `/jobs/sample`) and CLI smoke path.
++- `grand_wizard_backend/server.py` and `grand_wizard_backend/__main__.py` — HTTP service entry point (`/health`, owner-authenticated `/uploads`, `/jobs`, `/jobs/{job_id}`, `/jobs/{job_id}/delivery`, `/jobs/sample`) and CLI smoke path.
+ - `tests/test_foundation.py` — focused deterministic foundation tests covering workflow transitions, platform config extension, Firebase/OpenAI boundaries, Firebase entrypoint loading, and local HTTP startup.
+-- `tests/test_http_api.py` — focused deterministic owner-authenticated create/get/delivery route tests, safe error tests, auth enforcement, persistent local store coverage, and Firebase-shaped runtime selection.
++- `tests/test_http_api.py` — focused deterministic owner-authenticated upload-session/create/get/delivery route tests, safe error tests, auth enforcement, persistent local store coverage, and Firebase-shaped runtime selection.
+ - `clients/ios/` — reserved integration root for the future private iPhone/TestFlight client.
+diff --git a/.omp/line/runs/T4/decision.md b/.omp/line/runs/T4/decision.md
+new file mode 100644
+index 0000000..92ef0c1
+--- /dev/null
++++ b/.omp/line/runs/T4/decision.md
+@@ -0,0 +1,21 @@
++# Decision
++
++Add upload sessions as a shared HTTP route and typed storage-boundary port rather than a job-pipeline stage.
++
++## Why
++
++- Browser/TestFlight clients need to send large videos directly to Firebase Storage before creating processing jobs; the Cloud Function should only mint instructions and return the resulting `source_uri`.
++- Keeping `POST /uploads` in `grand_wizard_backend.http_api.route(...)` preserves the existing local/Firebase route-sharing convention and owner-auth enforcement from T3.
++- Keeping upload-session creation separate from `ClipPipeline` avoids making `/uploads` require Firestore/OpenAI/job processing dependencies.
++
++## Tradeoffs
++
++- Upload object paths are deterministic from owner id, filename, byte size, and duration. This is predictable and testable, but repeated identical metadata will intentionally target the same object path until a later resumable-upload record model exists.
++- Local mode returns `local://uploads/...` PUT instructions instead of persisting bytes. That keeps deterministic tests credential-free and avoids encouraging local/proxy media-byte handling in Functions.
++- Production mode depends on the Firebase Storage blob resumable-upload-session boundary and returns a safe `503` when configuration or bucket capabilities are missing.
++
++## Alternatives rejected
++
++- Proxying bytes through `POST /uploads`: rejected by the task and by the media-byte copy constraint.
++- Adding upload sessions as a Firestore-backed job state: premature before resumable upload completion callbacks or client UI exist.
++- Using caller-provided storage paths: rejected because the API must owner-scope paths and prevent filename traversal at the source.
+diff --git a/.omp/line/runs/T4/handoff.md b/.omp/line/runs/T4/handoff.md
+new file mode 100644
+index 0000000..4373f63
+--- /dev/null
++++ b/.omp/line/runs/T4/handoff.md
+@@ -0,0 +1,8 @@
++# Handoff
++
++- `POST /uploads` is owner-authenticated in the shared router; `/health` remains unauthenticated.
++- Local upload sessions return deterministic `local://uploads/...` PUT instructions and no bytes are stored or proxied.
++- Production upload sessions use Firebase Storage blob `create_resumable_upload_session(...)` through an injected bucket factory.
++- Upload object paths are sanitized under `uploads/{owner_id}/...`; callers never provide storage paths directly.
++- Use the returned `source_uri` as the `source_uri` field on `POST /jobs`; jobs still require known positive `duration_ms`.
++- Safe upload errors are `400` for malformed/invalid requests and `503` for runtime/Firebase configuration failures.
+diff --git a/.omp/line/runs/T4/plan.md b/.omp/line/runs/T4/plan.md
+new file mode 100644
+index 0000000..688151b
+--- /dev/null
++++ b/.omp/line/runs/T4/plan.md
+@@ -0,0 +1,8 @@
++# Plan
++
++- Inspect shared HTTP routing, typed request/response contracts, Firebase/local adapter boundaries, and focused HTTP tests from T3.
++- Add upload-session contracts and an upload-session port/adapter pair that returns deterministic local instructions locally and Firebase Storage resumable/direct instructions in production without accepting video bytes.
++- Add owner-authenticated `POST /uploads` handling in the shared router with safe JSON/request/configuration errors and keep `/health` unauthenticated plus existing job routes unchanged.
++- Ensure returned `source_uri` is deterministic, owner-scoped under `uploads/{owner_id}/...`, sanitized against filename traversal, and acceptable to the existing `POST /jobs` contract.
++- Add focused deterministic tests for local sessions, invalid uploads, auth enforcement, production fake adapter behavior/config failures, and no regressions for create/get/delivery routes.
++- Update `.env.example`, `.omp/line/context/repo-map.md`, and command/API notes touched by upload sessions.
+diff --git a/grand_wizard_backend/adapters.py b/grand_wizard_backend/adapters.py
+index 2475abd..4888a77 100644
+--- a/grand_wizard_backend/adapters.py
++++ b/grand_wizard_backend/adapters.py
+@@ -29,11 +29,15 @@ from .ports import (
+     HighlightSelectionRequest,
+     HighlightSelectionResult,
+     NarrationRequest,
++    RawVideoUploadInstructions,
++    RawVideoUploadSessionRequest,
++    RawVideoUploadSessionResponse,
+     NarrationResult,
+     TextGenerationRequest,
+     TextGenerationResult,
+     TranscriptionRequest,
+     TranscriptionResult,
++    UploadSessionConfigurationError,
+ )
+ from .serialization import to_primitive
+ 
+@@ -98,6 +102,115 @@ class FirebaseAssetStore:
+         blob.upload_from_file(BytesIO(data), content_type=content_type, rewind=True)
+         return f"gs://{self._storage_bucket.name}/{blob.name}"
+ 
++class LocalRawVideoUploadSessionCreator:
++    """Deterministic upload-session adapter for local tests and development."""
++
++    def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
++        storage_path = raw_video_upload_path(request)
++        source_uri = f"local://{storage_path}"
++        return RawVideoUploadSessionResponse(
++            owner_id=request.owner_id,
++            filename=request.filename,
++            content_type=request.content_type,
++            byte_size=request.byte_size,
++            duration_ms=request.duration_ms,
++            source_uri=source_uri,
++            upload=RawVideoUploadInstructions(
++                mode="local-direct",
++                method="PUT",
++                url=source_uri,
++                headers={"Content-Type": request.content_type},
++                storage_path=storage_path,
++            ),
++        )
++
++
++class FirebaseRawVideoUploadSessionCreator:
++    """Creates Firebase Storage resumable upload sessions without receiving media bytes."""
++
++    _CONFIGURATION_ERROR = "Firebase Storage upload sessions could not be created from production configuration"
++
++    def __init__(self, storage_bucket: Any) -> None:
++        self._storage_bucket = storage_bucket
++
++    def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
++        storage_path = raw_video_upload_path(request)
++        bucket_name = str(getattr(self._storage_bucket, "name", "")).strip()
++        if not bucket_name:
++            raise UploadSessionConfigurationError("Firebase Storage bucket name is required for upload sessions")
++        try:
++            blob = self._storage_bucket.blob(storage_path)
++            create_session = getattr(blob, "create_resumable_upload_session", None)
++            if not callable(create_session):
++                raise UploadSessionConfigurationError(
++                    "Firebase Storage bucket does not support resumable upload sessions"
++                )
++            try:
++                upload_url = create_session(content_type=request.content_type, size=request.byte_size)
++            except TypeError:
++                upload_url = create_session(content_type=request.content_type)
++        except UploadSessionConfigurationError:
++            raise
++        except Exception as exc:
++            raise UploadSessionConfigurationError(self._CONFIGURATION_ERROR) from exc
++        return RawVideoUploadSessionResponse(
++            owner_id=request.owner_id,
++            filename=request.filename,
++            content_type=request.content_type,
++            byte_size=request.byte_size,
++            duration_ms=request.duration_ms,
++            source_uri=f"gs://{bucket_name}/{storage_path}",
++            upload=RawVideoUploadInstructions(
++                mode="firebase-resumable",
++                method="PUT",
++                url=str(upload_url),
++                headers={"Content-Type": request.content_type},
++                storage_path=storage_path,
++            ),
++        )
++
++
++def raw_video_upload_path(request: RawVideoUploadSessionRequest) -> str:
++    owner_segment = _safe_path_segment(request.owner_id, "owner")
++    filename = _safe_filename(request.filename)
++    size_token = request.byte_size if request.byte_size is not None else "unknown-size"
++    duration_token = request.duration_ms if request.duration_ms is not None else "unknown-duration"
++    session_segment = _safe_path_segment(
++        f"{request.owner_id}-{request.filename}-{size_token}-{duration_token}",
++        "raw-video",
++    )
++    return f"uploads/{owner_segment}/{session_segment}/{filename}"
++
++
++def _safe_filename(filename: str) -> str:
++    leaf = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
++    if leaf in ("", ".", ".."):
++        return "video-upload"
++    cleaned = []
++    previous_dash = False
++    for char in leaf:
++        if char.isalnum() or char in ("-", "_", "."):
++            cleaned.append(char)
++            previous_dash = False
++        elif not previous_dash:
++            cleaned.append("-")
++            previous_dash = True
++    safe = "".join(cleaned).strip(".-")
++    return safe or "video-upload"
++
++
++def _safe_path_segment(value: str, fallback: str) -> str:
++    cleaned = []
++    previous_dash = False
++    for char in value.lower():
++        if char.isalnum() or char == "_":
++            cleaned.append(char)
++            previous_dash = False
++        elif not previous_dash:
++            cleaned.append("-")
++            previous_dash = True
++    return "".join(cleaned).strip("-_") or fallback
++
+ 
+ class OpenAIWhisperTranscriptionService:
+     """Whisper-compatible boundary; local runtime never constructs this adapter."""
+diff --git a/grand_wizard_backend/http_api.py b/grand_wizard_backend/http_api.py
+index 2608cbd..dd818ef 100644
+--- a/grand_wizard_backend/http_api.py
++++ b/grand_wizard_backend/http_api.py
+@@ -6,8 +6,22 @@ from http import HTTPStatus
+ from typing import Callable, Mapping
+ 
+ from .domain import ClipJobId, ClipJobState, PlatformId
+-from .pipeline import ClipPipeline, RuntimeConfigurationError, runtime_pipeline_factory, sample_video_request
+-from .ports import ClipJobCreateRequest, ClipJobCreateResponse, ClipJobDeliveryResponse, ClipJobStateResponse
++from .pipeline import (
++    ClipPipeline,
++    RuntimeConfigurationError,
++    runtime_pipeline_factory,
++    sample_video_request,
++    upload_session_creator_factory,
++)
++from .ports import (
++    ClipJobCreateRequest,
++    ClipJobCreateResponse,
++    ClipJobDeliveryResponse,
++    ClipJobStateResponse,
++    RawVideoUploadSessionCreator,
++    RawVideoUploadSessionRequest,
++    UploadSessionConfigurationError,
++)
+ from .settings import RuntimeSettings
+ from .serialization import to_primitive
+ 
+@@ -46,6 +60,7 @@ def route(
+     headers: Mapping[str, str] | None = None,
+     settings: RuntimeSettings | None = None,
+     body: bytes | str | None = None,
++    upload_session_factory: Callable[[], RawVideoUploadSessionCreator] | None = None,
+ ) -> HttpJsonResponse:
+     runtime_settings = settings or RuntimeSettings.from_env()
+     normalized_method = method.upper()
+@@ -58,6 +73,10 @@ def route(
+     if not is_owner_request(headers, runtime_settings):
+         return HttpJsonResponse(HTTPStatus.UNAUTHORIZED, {"error": "owner authentication required"})
+ 
++    if normalized_method == "POST" and normalized_path == "/uploads":
++        make_upload_session = upload_session_factory or _default_upload_session_factory(runtime_settings)
++        return _create_upload_session(make_upload_session, body)
++
+     make_pipeline = pipeline_factory or _default_pipeline_factory(runtime_settings)
+     if normalized_method == "POST" and normalized_path == "/jobs":
+         return _create_job(make_pipeline, body)
+@@ -86,6 +105,25 @@ def is_owner_request(headers: Mapping[str, str] | None, settings: RuntimeSetting
+     return _header_value(headers, "x-grand-wizard-owner-token") == settings.owner_token
+ 
+ 
++def _create_upload_session(
++    upload_session_factory: Callable[[], RawVideoUploadSessionCreator],
++    body: bytes | str | None,
++) -> HttpJsonResponse:
++    request_payload = _json_payload(body)
++    if isinstance(request_payload, HttpJsonResponse):
++        return request_payload
++    try:
++        request = _upload_request_from_payload(request_payload)
++        session = upload_session_factory().create_upload_session(request)
++    except (RuntimeConfigurationError, UploadSessionConfigurationError) as exc:
++        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
++    except (KeyError, TypeError, ValueError) as exc:
++        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": _safe_message(exc)})
++    except Exception:
++        return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "upload session creation failed"})
++    return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(session))
++
++
+ def _create_job(pipeline_factory: Callable[[], ClipPipeline], body: bytes | str | None) -> HttpJsonResponse:
+     request_payload = _json_payload(body)
+     if isinstance(request_payload, HttpJsonResponse):
+@@ -158,6 +196,20 @@ def _create_request_from_payload(payload: Mapping[str, object]) -> ClipJobCreate
+         platform_config_selection=_optional_text(payload, "platform_config_selection"),
+     )
+ 
++def _upload_request_from_payload(payload: Mapping[str, object]) -> RawVideoUploadSessionRequest:
++    allowed_fields = {"owner_id", "filename", "content_type", "byte_size", "duration_ms"}
++    unknown_fields = sorted(str(key) for key in payload if key not in allowed_fields)
++    if unknown_fields:
++        raise ValueError(f"unsupported upload request field {unknown_fields[0]}")
++    return RawVideoUploadSessionRequest(
++        owner_id=_required_text(payload, "owner_id"),
++        filename=_required_text(payload, "filename"),
++        content_type=_required_text(payload, "content_type"),
++        byte_size=_optional_int(payload, "byte_size"),
++        duration_ms=_optional_int(payload, "duration_ms"),
++    )
++
++
+ 
+ def _required_text(payload: Mapping[str, object], key: str) -> str:
+     value = payload.get(key)
+@@ -181,6 +233,15 @@ def _required_int(payload: Mapping[str, object], key: str) -> int:
+         raise ValueError(f"{key} is required")
+     return value
+ 
++def _optional_int(payload: Mapping[str, object], key: str) -> int | None:
++    value = payload.get(key)
++    if value is None:
++        return None
++    if not isinstance(value, int) or isinstance(value, bool):
++        raise ValueError(f"{key} must be an integer when provided")
++    return value
++
++
+ 
+ def _platform_ids(value: object) -> tuple[PlatformId, ...]:
+     if value in (None, ()):
+@@ -203,6 +264,9 @@ def _default_pipeline_factory(settings: RuntimeSettings) -> Callable[[], ClipPip
+         return lambda: _LOCAL_PIPELINE  # type: ignore[return-value]
+     return runtime_pipeline_factory(settings)
+ 
++def _default_upload_session_factory(settings: RuntimeSettings) -> Callable[[], RawVideoUploadSessionCreator]:
++    return upload_session_creator_factory(settings)
++
+ 
+ def _match_job_route(path: str) -> tuple[str | None, bool]:
+     parts = tuple(part for part in path.split("/") if part)
+diff --git a/grand_wizard_backend/pipeline.py b/grand_wizard_backend/pipeline.py
+index 086fa8c..50d877d 100644
+--- a/grand_wizard_backend/pipeline.py
++++ b/grand_wizard_backend/pipeline.py
+@@ -11,8 +11,10 @@ from .adapters import (
+     DeterministicTranscriptionService,
+     FirebaseAssetStore,
+     FirebaseJobStateStore,
++    FirebaseRawVideoUploadSessionCreator,
+     LocalAssetStore,
+     LocalDeliveryService,
++    LocalRawVideoUploadSessionCreator,
+     LocalJobStateStore,
+ )
+ from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
+@@ -29,6 +31,7 @@ from .ports import (
+     JobStateStore,
+     MediaProcessor,
+     NarrationRequest,
++    RawVideoUploadSessionCreator,
+     NarrationService,
+     TextGenerationRequest,
+     TextGenerationService,
+@@ -248,6 +251,45 @@ def runtime_pipeline_factory(
+ 
+     return make_pipeline
+ 
++def build_upload_session_creator(
++    settings: RuntimeSettings | None = None,
++    *,
++    storage_bucket: object | None = None,
++) -> RawVideoUploadSessionCreator:
++    runtime_settings = settings or RuntimeSettings.from_env()
++    if runtime_settings.grand_wizard_env == "local":
++        return LocalRawVideoUploadSessionCreator()
++
++    _validate_production_settings(runtime_settings)
++    if storage_bucket is None:
++        raise RuntimeConfigurationError("Firebase Storage bucket is required for upload sessions in production")
++    return FirebaseRawVideoUploadSessionCreator(storage_bucket)
++
++
++def upload_session_creator_factory(
++    settings: RuntimeSettings | None = None,
++    *,
++    storage_bucket_factory: Callable[[str], object] | None = None,
++) -> Callable[[], RawVideoUploadSessionCreator]:
++    runtime_settings = settings or RuntimeSettings.from_env()
++    if runtime_settings.grand_wizard_env == "local":
++        creator = LocalRawVideoUploadSessionCreator()
++        return lambda: creator
++
++    def make_creator() -> RawVideoUploadSessionCreator:
++        _validate_production_settings(runtime_settings)
++        try:
++            storage_bucket = (
++                storage_bucket_factory(runtime_settings.firebase_storage_bucket)
++                if storage_bucket_factory is not None
++                else None
++            )
++        except Exception as exc:
++            raise RuntimeConfigurationError(_FIREBASE_CLIENT_CONSTRUCTION_ERROR) from exc
++        return build_upload_session_creator(runtime_settings, storage_bucket=storage_bucket)
++
++    return make_creator
++
+ 
+ def _validate_production_settings(runtime_settings: RuntimeSettings) -> None:
+     if not runtime_settings.owner_auth_configured:
+diff --git a/grand_wizard_backend/ports.py b/grand_wizard_backend/ports.py
+index 81d32f0..688d88c 100644
+--- a/grand_wizard_backend/ports.py
++++ b/grand_wizard_backend/ports.py
+@@ -1,7 +1,7 @@
+ from __future__ import annotations
+ 
+ from dataclasses import dataclass
+-from typing import Protocol
++from typing import Mapping, Protocol
+ 
+ from .domain import (
+     AudioBatch,
+@@ -61,6 +61,57 @@ class ClipJobDeliveryResponse:
+     delivery: DeliveryManifest
+ 
+ 
++@dataclass(frozen=True, slots=True)
++class RawVideoUploadSessionRequest:
++    owner_id: str
++    filename: str
++    content_type: str
++    byte_size: int | None = None
++    duration_ms: int | None = None
++
++    def __post_init__(self) -> None:
++        if not self.owner_id.strip():
++            raise ValueError("owner_id is required")
++        if not self.filename.strip():
++            raise ValueError("filename is required")
++        if not self.content_type.strip():
++            raise ValueError("content_type is required")
++        if not self.content_type.strip().lower().startswith("video/"):
++            raise ValueError("content_type must be a video media type")
++        if self.byte_size is not None and self.byte_size <= 0:
++            raise ValueError("byte_size must be positive when provided")
++        if self.duration_ms is not None and self.duration_ms <= 0:
++            raise ValueError("duration_ms must be positive when provided")
++
++
++@dataclass(frozen=True, slots=True)
++class RawVideoUploadInstructions:
++    mode: str
++    method: str
++    url: str
++    headers: Mapping[str, str]
++    storage_path: str
++
++
++@dataclass(frozen=True, slots=True)
++class RawVideoUploadSessionResponse:
++    owner_id: str
++    filename: str
++    content_type: str
++    byte_size: int | None
++    duration_ms: int | None
++    source_uri: str
++    upload: RawVideoUploadInstructions
++
++
++class UploadSessionConfigurationError(RuntimeError):
++    """Raised when upload session instructions cannot be created safely."""
++
++
++class RawVideoUploadSessionCreator(Protocol):
++    def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
++        """Create direct-to-storage upload instructions for a raw video."""
++
+ @dataclass(frozen=True, slots=True)
+ class AudioExtractionRequest:
+     job_id: ClipJobId
+diff --git a/grand_wizard_backend/server.py b/grand_wizard_backend/server.py
+index db87b00..3f4fd1c 100644
+--- a/grand_wizard_backend/server.py
++++ b/grand_wizard_backend/server.py
+@@ -5,7 +5,14 @@ from typing import Callable
+ 
+ from .domain import ClipJob
+ from .http_api import route
+-from .pipeline import ClipPipeline, build_local_pipeline, runtime_pipeline_factory, sample_video_request
++from .pipeline import (
++    ClipPipeline,
++    build_local_pipeline,
++    runtime_pipeline_factory,
++    sample_video_request,
++    upload_session_creator_factory,
++)
++from .ports import RawVideoUploadSessionCreator
+ from .settings import RuntimeSettings
+ 
+ 
+@@ -17,10 +24,11 @@ def run_local_smoke(pipeline: ClipPipeline | None = None) -> ClipJob:
+ def make_handler(
+     pipeline_factory: Callable[[], ClipPipeline] | None = None,
+     settings: RuntimeSettings | None = None,
++    upload_session_factory: Callable[[], RawVideoUploadSessionCreator] | None = None,
+ ) -> type[BaseHTTPRequestHandler]:
+     runtime_settings = settings or RuntimeSettings.from_env()
+     make_pipeline = pipeline_factory or runtime_pipeline_factory(runtime_settings)
+-
++    make_upload_session = upload_session_factory or upload_session_creator_factory(runtime_settings)
+     class GrandWizardHandler(BaseHTTPRequestHandler):
+         server_version = "GrandWizardBackend/0.1"
+ 
+@@ -29,7 +37,17 @@ def make_handler(
+ 
+         def do_POST(self) -> None:
+             body = self.rfile.read(_content_length(self.headers))
+-            self._write_response(route("POST", self.path, make_pipeline, self.headers, runtime_settings, body=body))
++            self._write_response(
++                route(
++                    "POST",
++                    self.path,
++                    make_pipeline,
++                    self.headers,
++                    runtime_settings,
++                    body=body,
++                    upload_session_factory=make_upload_session,
++                )
++            )
+ 
+         def do_OPTIONS(self) -> None:
+             self._write_response(route("OPTIONS", self.path, make_pipeline, self.headers, runtime_settings))
+diff --git a/main.py b/main.py
+index 53a1b91..553e762 100644
+--- a/main.py
++++ b/main.py
+@@ -4,7 +4,7 @@ from firebase_admin import firestore, initialize_app, storage
+ from firebase_functions import https_fn, options
+ 
+ from grand_wizard_backend.http_api import route
+-from grand_wizard_backend.pipeline import runtime_pipeline_factory
++from grand_wizard_backend.pipeline import runtime_pipeline_factory, upload_session_creator_factory
+ from grand_wizard_backend.settings import RuntimeSettings
+ initialize_app()
+ 
+@@ -28,6 +28,10 @@ def api(req: https_fn.Request) -> https_fn.Response:
+         headers=req.headers,
+         settings=settings,
+         body=_request_body(req),
++        upload_session_factory=upload_session_creator_factory(
++            settings,
++            storage_bucket_factory=lambda bucket_name: storage.bucket(bucket_name),
++        ),
+     )
+     return https_fn.Response(
+         response.body,
+diff --git a/tests/test_http_api.py b/tests/test_http_api.py
+index d78f51f..60a0e19 100644
+--- a/tests/test_http_api.py
++++ b/tests/test_http_api.py
+@@ -13,6 +13,7 @@ from grand_wizard_backend.pipeline import (
+     build_local_pipeline,
+     build_runtime_pipeline,
+     runtime_pipeline_factory,
++    upload_session_creator_factory,
+ )
+ from grand_wizard_backend.settings import RuntimeSettings
+ from grand_wizard_backend.server import make_handler
+@@ -38,6 +39,18 @@ def create_payload(**overrides: object) -> dict[str, object]:
+     return payload
+ 
+ 
++def upload_payload(**overrides: object) -> dict[str, object]:
++    payload: dict[str, object] = {
++        "owner_id": "owner-browser",
++        "filename": "raw-gameplay.mp4",
++        "content_type": "video/mp4",
++        "byte_size": 524_288_000,
++        "duration_ms": 90_000,
++    }
++    payload.update(overrides)
++    return payload
++
++
+ class JobHttpApiTests(unittest.TestCase):
+     def setUp(self) -> None:
+         self.settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN})
+@@ -76,6 +89,58 @@ class JobHttpApiTests(unittest.TestCase):
+         self.assertEqual(manifest, created["delivery"])
+         self.assertEqual(manifest["clip_assets"][0]["source_range"], created["highlights"][0]["source_range"])
+ 
++    def test_create_upload_session_returns_local_instructions_and_job_source_uri(self) -> None:
++        upload = route(
++            "POST",
++            "/uploads",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(upload_payload(filename="../raw gameplay.mov", content_type="video/quicktime")),
++        )
++
++        self.assertEqual(upload.status.value, 201)
++        session = json.loads(upload.body)
++        self.assertEqual(session["owner_id"], "owner-browser")
++        self.assertEqual(session["filename"], "../raw gameplay.mov")
++        self.assertEqual(session["content_type"], "video/quicktime")
++        self.assertEqual(session["byte_size"], 524_288_000)
++        self.assertEqual(session["duration_ms"], 90_000)
++        self.assertTrue(session["source_uri"].startswith("local://uploads/owner-browser/"))
++        self.assertTrue(session["source_uri"].endswith("/raw-gameplay.mov"))
++        self.assertNotIn("..", session["source_uri"])
++        self.assertEqual(
++            session["upload"],
++            {
++                "headers": {"Content-Type": "video/quicktime"},
++                "method": "PUT",
++                "mode": "local-direct",
++                "storage_path": session["source_uri"].removeprefix("local://"),
++                "url": session["source_uri"],
++            },
++        )
++
++        create = route(
++            "POST",
++            "/jobs",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(
++                create_payload(
++                    source_uri=session["source_uri"],
++                    filename=session["filename"],
++                    duration_ms=session["duration_ms"],
++                    content_type=session["content_type"],
++                )
++            ),
++        )
++        created = json.loads(create.body)
++
++        self.assertEqual(create.status.value, 201)
++        self.assertEqual(created["source"]["original_uri"], session["source_uri"])
++        self.assertEqual(created["source"]["content_type"], "video/quicktime")
++
+     def test_bad_json_and_validation_failures_return_safe_400_payloads(self) -> None:
+         bad_json = route("POST", "/jobs", self.pipeline_factory, AUTH_HEADERS, self.settings, body="{")
+         invalid = route(
+@@ -96,6 +161,35 @@ class JobHttpApiTests(unittest.TestCase):
+         self.assertNotIn("Traceback", invalid.body.decode())
+         self.assertNotIn(OWNER_TOKEN, invalid.body.decode())
+ 
++
++    def test_invalid_upload_sessions_return_safe_400_payloads(self) -> None:
++        bad_json = route("POST", "/uploads", self.pipeline_factory, AUTH_HEADERS, self.settings, body="{")
++        invalid_size = route(
++            "POST",
++            "/uploads",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(upload_payload(byte_size=0)),
++        )
++        full_bytes_attempt = route(
++            "POST",
++            "/uploads",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(upload_payload(data="not accepted through functions")),
++        )
++
++        self.assertEqual(bad_json.status.value, 400)
++        self.assertEqual(json.loads(bad_json.body), {"error": "invalid json"})
++        for response in (invalid_size, full_bytes_attempt):
++            self.assertEqual(response.status.value, 400)
++            payload = json.loads(response.body)
++            self.assertEqual(payload["error"], "invalid request")
++            self.assertNotIn("Traceback", response.body.decode())
++            self.assertNotIn(OWNER_TOKEN, response.body.decode())
++
+     def test_missing_job_routes_return_404_without_identifier_or_internal_detail(self) -> None:
+         missing_state = route("GET", "/jobs/job-does-not-exist", self.pipeline_factory, AUTH_HEADERS, self.settings)
+         missing_delivery = route(
+@@ -114,13 +208,14 @@ class JobHttpApiTests(unittest.TestCase):
+ 
+     def test_owner_auth_is_required_for_every_non_health_job_endpoint_when_configured(self) -> None:
+         health = route("GET", "/health", self.pipeline_factory, settings=self.settings)
++        upload = route("POST", "/uploads", self.pipeline_factory, settings=self.settings, body=json.dumps(upload_payload()))
+         create = route("POST", "/jobs", self.pipeline_factory, settings=self.settings, body=json.dumps(create_payload()))
+         state = route("GET", "/jobs/job-any", self.pipeline_factory, settings=self.settings)
+         delivery = route("GET", "/jobs/job-any/delivery", self.pipeline_factory, settings=self.settings)
+         sample = route("POST", "/jobs/sample", self.pipeline_factory, settings=self.settings)
+ 
+         self.assertEqual(health.status.value, 200)
+-        for response in (create, state, delivery, sample):
++        for response in (upload, create, state, delivery, sample):
+             self.assertEqual(response.status.value, 401)
+             self.assertEqual(json.loads(response.body), {"error": "owner authentication required"})
+             self.assertNotIn(OWNER_TOKEN, response.body.decode())
+@@ -331,6 +426,114 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+         self.assertGreaterEqual(len(bucket.blobs), 4)
+         self.assertTrue(all(name.startswith("grand-wizard/") for name in bucket.blobs))
+ 
++    def test_production_upload_session_uses_firebase_storage_resumable_boundary(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_ENV": "production",
++                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
++                "FIREBASE_PROJECT_ID": "grand-wizard-test",
++                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
++            }
++        )
++        bucket = RecordingBucket("grand-wizard-test.appspot.com")
++        upload_factory = upload_session_creator_factory(settings, storage_bucket_factory=lambda bucket_name: bucket)
++
++        response = route(
++            "POST",
++            "/api/uploads",
++            headers=AUTH_HEADERS,
++            settings=settings,
++            body=json.dumps(upload_payload(filename="../../Final Match.MOV", content_type="video/quicktime")),
++            upload_session_factory=upload_factory,
++        )
++        session = json.loads(response.body)
++        storage_path = session["upload"]["storage_path"]
++        blob = bucket.blobs[storage_path]
++
++        self.assertEqual(response.status.value, 201)
++        self.assertTrue(storage_path.startswith("uploads/owner-browser/"))
++        self.assertTrue(storage_path.endswith("/Final-Match.MOV"))
++        self.assertNotIn("..", storage_path)
++        self.assertEqual(session["source_uri"], f"gs://grand-wizard-test.appspot.com/{storage_path}")
++        self.assertEqual(session["upload"]["mode"], "firebase-resumable")
++        self.assertEqual(session["upload"]["method"], "PUT")
++        self.assertEqual(session["upload"]["url"], f"https://upload.test/{storage_path}")
++        self.assertEqual(session["upload"]["headers"], {"Content-Type": "video/quicktime"})
++        self.assertEqual(blob.resumable_sessions, [{"content_type": "video/quicktime", "size": 524_288_000}])
++        self.assertEqual(blob.data, b"")
++
++    def test_production_upload_session_configuration_failures_are_safe_503s(self) -> None:
++        missing_bucket_settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_ENV": "production",
++                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
++                "FIREBASE_PROJECT_ID": "grand-wizard-test",
++            }
++        )
++        factory_calls: list[str] = []
++
++        def storage_bucket_factory(bucket_name: str) -> object:
++            factory_calls.append(bucket_name)
++            raise AssertionError("Storage factory should not run with invalid production settings")
++
++        response = route(
++            "POST",
++            "/uploads",
++            headers=AUTH_HEADERS,
++            settings=missing_bucket_settings,
++            body=json.dumps(upload_payload()),
++            upload_session_factory=upload_session_creator_factory(
++                missing_bucket_settings,
++                storage_bucket_factory=storage_bucket_factory,
++            ),
++        )
++
++        self.assertEqual(response.status.value, 503)
++        self.assertEqual(
++            json.loads(response.body),
++            {
++                "error": "runtime configuration error",
++                "message": "Firebase project and storage bucket must be configured in production",
++            },
++        )
++        self.assertEqual(factory_calls, [])
++
++        unsafe_secret = "firebase-service-account-secret"
++
++        def broken_storage_bucket(bucket_name: str) -> object:
++            raise RuntimeError(f"Traceback: credential {unsafe_secret} failed for {bucket_name}")
++
++        configured_settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_ENV": "production",
++                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
++                "FIREBASE_PROJECT_ID": "grand-wizard-test",
++                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
++            }
++        )
++        broken = route(
++            "POST",
++            "/uploads",
++            headers=AUTH_HEADERS,
++            settings=configured_settings,
++            body=json.dumps(upload_payload()),
++            upload_session_factory=upload_session_creator_factory(
++                configured_settings,
++                storage_bucket_factory=broken_storage_bucket,
++            ),
++        )
++
++        self.assertEqual(broken.status.value, 503)
++        self.assertEqual(
++            json.loads(broken.body),
++            {
++                "error": "runtime configuration error",
++                "message": SAFE_FIREBASE_CONSTRUCTION_MESSAGE,
++            },
++        )
++        self.assertNotIn("Traceback", broken.body.decode())
++        self.assertNotIn(unsafe_secret, broken.body.decode())
++
+ 
+ def build_local_create_request(**overrides: object):
+     from grand_wizard_backend.ports import ClipJobCreateRequest
+@@ -399,6 +602,11 @@ class RecordingBlob:
+         self.name = name
+         self.content_type = ""
+         self.data = b""
++        self.resumable_sessions: list[dict[str, object]] = []
++
++    def create_resumable_upload_session(self, content_type: str, size: int | None = None) -> str:
++        self.resumable_sessions.append({"content_type": content_type, "size": size})
++        return f"https://upload.test/{self.name}"
+ 
+     def upload_from_file(self, file_obj, content_type: str, rewind: bool) -> None:
+         if rewind:
