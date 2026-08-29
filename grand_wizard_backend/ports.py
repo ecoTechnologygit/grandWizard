@@ -215,6 +215,9 @@ class AssetStore(Protocol):
     def put_file(self, asset_id: MediaAssetId, content_type: str, path: str) -> str:
         """Persist an asset from a local file path and return a delivery URI."""
 
+    def download_url(self, uri: str) -> str:
+        """Return a browser-readable download URL for a persisted asset URI."""
+
 
 @dataclass(frozen=True, slots=True)
 class MediaSourceLoadRequest:

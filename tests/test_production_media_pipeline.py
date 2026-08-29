@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 from grand_wizard_backend.adapters import (
+    FirebaseAssetStore,
     FirebaseStorageMediaSourceLoader,
     FfmpegMediaProcessor,
     LocalAssetStore,
@@ -47,7 +48,7 @@ AUTH_HEADERS = {"Authorization": f"Bearer {OWNER_TOKEN}"}
 JOB_ID = MediaSourceId("raw-gameplay")
 
 
-class FirebaseStorageMediaSourceLoaderTests(unittest.TestCase):
+class FirebaseProductionStorageTests(unittest.TestCase):
     def test_loader_downloads_owner_scoped_configured_bucket_source_to_temp(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             bucket = RecordingBucket("grand-wizard-test.appspot.com")
@@ -65,6 +66,19 @@ class FirebaseStorageMediaSourceLoaderTests(unittest.TestCase):
             self.assertEqual(Path(loaded.local_path).read_bytes(), b"video-source")
             self.assertTrue(str(loaded.local_path).startswith(temp_dir))
             self.assertEqual(bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"].downloads, 1)
+
+
+    def test_firebase_assets_include_signed_download_urls(self) -> None:
+        bucket = RecordingBucket("grand-wizard-test.appspot.com")
+        store = FirebaseAssetStore(bucket)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "clip.mp4"
+            path.write_bytes(b"clip")
+            uri = store.put_file(MediaAssetId("clip-01"), "video/mp4", str(path))
+
+        self.assertEqual(uri, "gs://grand-wizard-test.appspot.com/grand-wizard/clip-01")
+        self.assertTrue(store.download_url(uri).startswith("https://firebasestorage.googleapis.com/v0/b/grand-wizard-test.appspot.com/o/grand-wizard%2Fclip-01?alt=media&token="))
 
     def test_loader_rejects_unsupported_wrong_bucket_and_non_owner_sources(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -425,6 +439,7 @@ class RecordingBucket:
         blob = self.blobs.get(name)
         if blob is None:
             blob = RecordingBlob()
+            blob.name = name
             self.blobs[name] = blob
         return blob
 
@@ -433,7 +448,14 @@ class RecordingBlob:
     def __init__(self, data: bytes = b"") -> None:
         self.data = data
         self.downloads = 0
+        self.name = ""
+        self.metadata = {}
         self.content_type = ""
+
+    def generate_signed_url(self, *, version: str, expiration, method: str) -> str:
+        if version != "v4" or method != "GET":
+            raise AssertionError("download URLs must be signed read URLs")
+        return "https://signed.example/grand-wizard/clip-01"
 
     def download_to_filename(self, filename: str) -> None:
         self.downloads += 1

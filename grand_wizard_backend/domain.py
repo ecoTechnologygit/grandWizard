@@ -164,6 +164,7 @@ class RenderedClipAsset:
     video_codec: str
     audio_codec: str
     narration_asset_id: MediaAssetId | None = None
+    download_url: str | None = None
 
     def __post_init__(self) -> None:
         if self.byte_size <= 0:

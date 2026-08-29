@@ -123,6 +123,7 @@ def _decode_rendered_clip(payload: Mapping[str, Any]) -> RenderedClipAsset:
         video_codec=_str(payload, "video_codec"),
         audio_codec=_str(payload, "audio_codec"),
         narration_asset_id=MediaAssetId(str(narration_asset_id)) if narration_asset_id else None,
+        download_url=str(payload["download_url"]) if payload.get("download_url") else None,
     )
 
 

@@ -8,6 +8,8 @@ import tempfile
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import quote
+from uuid import uuid4
 from typing import Any, Callable, Mapping
 
 from .domain import (
@@ -82,6 +84,9 @@ class LocalAssetStore:
         data = Path(path).read_bytes()
         return self.put_bytes(asset_id, content_type, data)
 
+    def download_url(self, uri: str) -> str:
+        return uri
+
     def get_bytes(self, asset_id: MediaAssetId) -> bytes:
         return self._assets[asset_id][1]
 
@@ -106,6 +111,8 @@ class FirebaseJobStateStore:
 
 class FirebaseAssetStore:
     """Cloud Storage-shaped boundary for rendered clips and text artifacts."""
+    _DOWNLOAD_TOKEN_METADATA = "firebaseStorageDownloadTokens"
+
 
     def __init__(self, storage_bucket: Any, prefix: str = "grand-wizard") -> None:
         self._storage_bucket = storage_bucket
@@ -115,6 +122,7 @@ class FirebaseAssetStore:
         if not data:
             raise ValueError("asset data cannot be empty")
         blob = self._storage_bucket.blob(f"{self._prefix}/{asset_id.value}")
+        self._attach_download_token(blob)
         blob.upload_from_file(BytesIO(data), content_type=content_type, rewind=True)
         return f"gs://{self._storage_bucket.name}/{blob.name}"
 
@@ -123,9 +131,46 @@ class FirebaseAssetStore:
         if not file_path.is_file() or file_path.stat().st_size <= 0:
             raise ValueError("asset file cannot be empty")
         blob = self._storage_bucket.blob(f"{self._prefix}/{asset_id.value}")
+        self._attach_download_token(blob)
         with file_path.open("rb") as file_obj:
             blob.upload_from_file(file_obj, content_type=content_type, rewind=True)
         return f"gs://{self._storage_bucket.name}/{blob.name}"
+
+    def download_url(self, uri: str) -> str:
+        parsed = _parse_gs_uri(uri)
+        if parsed is None:
+            return uri
+        bucket_name, blob_name = parsed
+        if bucket_name != self._storage_bucket.name:
+            return uri
+        blob = self._storage_bucket.blob(blob_name)
+        metadata = getattr(blob, "metadata", None)
+        if not metadata:
+            reload_blob = getattr(blob, "reload", None)
+            if callable(reload_blob):
+                reload_blob()
+            metadata = getattr(blob, "metadata", None)
+        token = self._download_token(metadata)
+        if not token:
+            return uri
+        return "https://firebasestorage.googleapis.com/v0/b/{bucket}/o/{blob}?alt=media&token={token}".format(
+            bucket=quote(bucket_name, safe=""),
+            blob=quote(blob_name, safe=""),
+            token=quote(token, safe=""),
+        )
+
+    def _attach_download_token(self, blob: Any) -> None:
+        metadata = dict(getattr(blob, "metadata", None) or {})
+        metadata.setdefault(self._DOWNLOAD_TOKEN_METADATA, str(uuid4()))
+        blob.metadata = metadata
+
+    def _download_token(self, metadata: object) -> str | None:
+        if not isinstance(metadata, Mapping):
+            return None
+        raw_token = metadata.get(self._DOWNLOAD_TOKEN_METADATA)
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            return None
+        return raw_token.split(",", 1)[0].strip()
 
 class LocalRawVideoUploadSessionCreator:
     """Deterministic upload-session adapter for local tests and development."""
@@ -408,6 +453,7 @@ class FfmpegMediaProcessor:
         self._runner(args)
         _require_non_empty_file(output_path, "rendered clip")
         uri = self._asset_store.put_file(asset_id, "video/mp4", str(output_path))
+        download_url = _asset_download_url(self._asset_store, uri)
         with self._rendered_paths_lock:
             self._rendered_paths[asset_id] = str(output_path)
         return RenderedClipAsset(
@@ -419,6 +465,7 @@ class FfmpegMediaProcessor:
             content_type="video/mp4",
             byte_size=output_path.stat().st_size,
             video_codec="h264",
+            download_url=download_url,
             audio_codec="aac",
         )
 
@@ -458,6 +505,7 @@ class FfmpegMediaProcessor:
         self._runner(args)
         _require_non_empty_file(output_path, "narrated clip")
         uri = self._asset_store.put_file(asset_id, request.clip.content_type, str(output_path))
+        download_url = _asset_download_url(self._asset_store, uri)
         with self._rendered_paths_lock:
             self._rendered_paths[asset_id] = str(output_path)
         return replace(
@@ -468,6 +516,7 @@ class FfmpegMediaProcessor:
             byte_size=output_path.stat().st_size,
             audio_codec="aac+narration",
             narration_asset_id=request.narration.asset_id,
+            download_url=download_url,
         )
 
     def _job_temp_dir(self, job_id: ClipJobId, stage: str) -> Path:
@@ -992,6 +1041,14 @@ def _parse_gs_uri(uri: str) -> tuple[str, str] | None:
         return None
     return bucket.strip(), blob.strip()
 
+def _asset_download_url(asset_store: Any, uri: str) -> str | None:
+    download_url = getattr(asset_store, "download_url", None)
+    if callable(download_url):
+        return str(download_url(uri))
+    if uri.startswith(("http://", "https://", "file://", "local://")):
+        return uri
+    return None
+
 
 def _file_uri_path(uri: str | None) -> str | None:
     if uri is None or not uri.startswith("file://"):
@@ -1045,6 +1102,7 @@ class DeterministicMediaProcessor:
             f"{highlight.source_range.start_ms}:{highlight.source_range.end_ms}"
         ).encode()
         uri = self._asset_store.put_bytes(asset_id, "video/mp4", payload)
+        download_url = _asset_download_url(self._asset_store, uri)
         return RenderedClipAsset(
             asset_id=asset_id,
             highlight_id=highlight.highlight_id,
@@ -1055,12 +1113,14 @@ class DeterministicMediaProcessor:
             byte_size=max(1, highlight.source_range.duration_ms * 12),
             video_codec="h264",
             audio_codec="aac",
+            download_url=download_url,
         )
 
     def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
         asset_id = MediaAssetId(f"{request.clip.asset_id.value}-narrated")
         payload = f"narrated:{request.clip.asset_id.value}:{request.narration.asset_id.value}".encode()
         uri = self._asset_store.put_bytes(asset_id, request.clip.content_type, payload)
+        download_url = _asset_download_url(self._asset_store, uri)
         return replace(
             request.clip,
             asset_id=asset_id,
@@ -1069,6 +1129,7 @@ class DeterministicMediaProcessor:
             byte_size=request.clip.byte_size + len(request.narration.script.encode()),
             audio_codec="aac+narration",
             narration_asset_id=request.narration.asset_id,
+            download_url=download_url,
         )
 
 

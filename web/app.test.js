@@ -100,7 +100,7 @@ async function testWorkflowContract() {
     }
     if (url.endsWith("/jobs/job-123/delivery")) {
       return response(200, {
-        clip_assets: [{ filename: "opening-hook.mp4", byte_size: 1000, video_codec: "h264", audio_codec: "aac", source_range: { start_ms: 1000, end_ms: 9000 } }],
+        clip_assets: [{ filename: "opening-hook.mp4", download_url: "https://storage.example/opening-hook.mp4?token=abc", byte_size: 1000, video_codec: "h264", audio_codec: "aac", source_range: { start_ms: 1000, end_ms: 9000 } }],
         full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 },
         highlight_text_outputs: [{ highlight_id: "highlight-1", by_platform: { tiktok: { platform_id: "tiktok", headline: "Opening hook", caption: "Post this hook", tags: ["#clip"] } } }]
       });
@@ -157,6 +157,31 @@ async function testWorkflowContract() {
   assert.equal(calls[4].url, "https://backend.example/jobs/job-123/advance");
   assert.equal(calls[5].url, "https://backend.example/jobs/job-123/delivery");
   assert.equal(calls[5].options.method, "GET");
+}
+
+async function testRenderDownloadLinks() {
+  const target = {
+    className: "",
+    innerHTML: "",
+    querySelectorAll: () => []
+  };
+  app.renderResults(target, {
+    job: {
+      job_id: "job-123",
+      state: "delivered",
+      source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
+      highlights: []
+    },
+    delivery: {
+      clip_assets: [{ filename: "opening-hook.mp4", download_url: "https://storage.example/opening-hook.mp4?token=abc", byte_size: 1000, video_codec: "h264", audio_codec: "aac", source_range: { start_ms: 1000, end_ms: 9000 } }],
+      full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 },
+      highlight_text_outputs: []
+    }
+  });
+  assert.equal(target.className, "results-grid");
+  assert.match(target.innerHTML, /href="https:\/\/storage\.example\/opening-hook\.mp4\?token=abc"/);
+  assert.match(target.innerHTML, /download="opening-hook\.mp4"/);
+  assert.match(target.innerHTML, />Download clip<\/a>/);
 }
 
 async function testSafeErrorStages() {
@@ -231,6 +256,7 @@ async function testSafeErrorStages() {
 async function main() {
   await testPayloadBuilders();
   await testWorkflowContract();
+  await testRenderDownloadLinks();
   await testSafeErrorStages();
   console.log("web console contract smoke passed");
 }

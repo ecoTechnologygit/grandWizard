@@ -346,8 +346,10 @@
       return "<p>No clips or highlights returned.</p>";
     }
     var clipHtml = clips.map(function (clip) {
+      var downloadUrl = clip.download_url || (/^(https?:|file:|local:)/.test(String(clip.uri || "")) ? clip.uri : "");
+      var downloadLink = downloadUrl ? "<a class=\"download-link\" href=\"" + escapeHtml(downloadUrl) + "\" download=\"" + escapeHtml(clip.filename || "clip.mp4") + "\" target=\"_blank\" rel=\"noopener\">Download clip</a>" : "<span class=\"download-link download-link--disabled\">Download unavailable</span>";
       return "<li class=\"clip-row\"><div><strong>" + escapeHtml(clip.filename || clip.asset_id || "clip") + "</strong><p>" +
-        escapeHtml((clip.video_codec || "video") + " / " + (clip.audio_codec || "audio")) + " · " + escapeHtml(String(clip.byte_size || 0)) + " bytes</p></div><span class=\"timecode\">" +
+        escapeHtml((clip.video_codec || "video") + " / " + (clip.audio_codec || "audio")) + " · " + escapeHtml(String(clip.byte_size || 0)) + " bytes</p>" + downloadLink + "</div><span class=\"timecode\">" +
         escapeHtml(rangeLabel(clip.source_range)) + "</span></li>";
     }).join("");
     var highlightHtml = highlights.map(function (highlight) {
@@ -582,6 +584,7 @@
     loadSettings: loadSettings,
     normalizeBackendUrl: normalizeBackendUrl,
     runWorkflow: runWorkflow,
+    renderResults: renderResults,
     safeApiMessage: safeApiMessage,
     saveSettings: saveSettings,
     selectedPlatformIds: selectedPlatformIds,
