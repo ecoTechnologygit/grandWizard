@@ -298,6 +298,23 @@ class OpenAITranscriptionBoundaryTests(unittest.TestCase):
 
         self.assertEqual(result.segments[0].source_range, TimestampRange(661_200, 668_400))
 
+    def test_whisper_skips_blank_transcript_segments(self) -> None:
+        batch = AudioBatch(MediaAssetId("batch-01"), TimestampRange(0, 30_000), "file://unused.wav", 16_000)
+        client = RecordingTranscriptionOpenAIClient(
+            [
+                {"start": 0.0, "end": 0.5, "text": "   ", "avg_logprob": -0.05},
+                {"start": 1.0, "end": 2.5, "text": " Hook lands ", "avg_logprob": -0.05},
+                {"start": 3.0, "end": 3.5, "text": None, "avg_logprob": -0.05},
+            ]
+        )
+        transcriber = OpenAIWhisperTranscriptionService(client, audio_loader=lambda _: b"wav")
+
+        result = transcriber.transcribe(TranscriptionRequest(job_id=clip_job_id(), audio_batches=(batch,)))
+
+        self.assertEqual(len(result.segments), 1)
+        self.assertEqual(result.segments[0].text, "Hook lands")
+        self.assertEqual(result.segments[0].source_range, TimestampRange(1_000, 2_500))
+
 class OpenAIResponsesValidationTests(unittest.TestCase):
     def test_highlight_selector_validates_ranges_and_segment_ids(self) -> None:
         source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=20_000)

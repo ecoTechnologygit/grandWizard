@@ -584,13 +584,20 @@ class OpenAIWhisperTranscriptionService:
                 timestamp_granularities=["segment"],
             )
             for segment_index, item in enumerate(_field(response, "segments") or ()):
-                source_range = _whisper_segment_source_range(batch, _field(item, "start"), _field(item, "end"))
+                text = _optional_transcript_text(item)
+                if text is None:
+                    continue
+                source_range = _whisper_segment_source_range(
+                    batch,
+                    _optional_field(item, "start"),
+                    _optional_field(item, "end"),
+                )
                 segments.append(
                     TranscriptSegment(
                         segment_id=TranscriptSegmentId(f"seg-{batch_index:02d}-{segment_index:02d}"),
                         source_range=source_range,
-                        text=str(_field(item, "text")).strip(),
-                        confidence=_confidence_from_logprob(_field(item, "avg_logprob")),
+                        text=text,
+                        confidence=_confidence_from_logprob(_optional_field(item, "avg_logprob")),
                     )
                 )
         if not segments:
@@ -642,6 +649,19 @@ class OpenAITtsNarrationService:
             script=request.script,
             local_uri=local_uri,
         )
+
+def _optional_field(value: Any, name: str) -> Any:
+    if isinstance(value, dict):
+        return value.get(name)
+    return getattr(value, name, None)
+
+
+def _optional_transcript_text(segment: Any) -> str | None:
+    value = _optional_field(segment, "text")
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text or None
 
 
 def _field(value: Any, name: str) -> Any:
