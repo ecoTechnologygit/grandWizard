@@ -391,6 +391,8 @@ class FfmpegMediaProcessor:
             "0:a:0?",
             "-c:v",
             "libx264",
+            "-preset",
+            "ultrafast",
             "-c:a",
             "aac",
             "-movflags",
