@@ -102,18 +102,9 @@ class ClipPipeline:
             if job.state is ClipJobState.CREATED:
                 job = job.transition(ClipJobState.VIDEO_INGESTED)
             elif job.state is ClipJobState.VIDEO_INGESTED:
-                audio_result = self._components.media_processor.extract_audio(
-                    AudioExtractionRequest(job_id=job.job_id, owner_id=job.owner_id, source=job.source)
-                )
-                job = job.transition(ClipJobState.AUDIO_EXTRACTED, audio_batches=audio_result.batches)
+                job = self._extract_and_transcribe(job)
             elif job.state is ClipJobState.AUDIO_EXTRACTED:
-                transcription_result = self._components.transcriber.transcribe(
-                    TranscriptionRequest(job_id=job.job_id, audio_batches=job.audio_batches)
-                )
-                job = job.transition(
-                    ClipJobState.TRANSCRIBED,
-                    transcript_segments=transcription_result.segments,
-                )
+                job = self._extract_and_transcribe(job)
             elif job.state is ClipJobState.TRANSCRIBED:
                 highlight_result = self._components.highlight_selector.select(
                     HighlightSelectionRequest(
@@ -162,6 +153,19 @@ class ClipPipeline:
             if isinstance(missing, PlatformId):
                 raise ValueError(f"unknown platform_id {missing.value}") from exc
             raise ValueError("unknown platform_id") from exc
+
+    def _extract_and_transcribe(self, job: ClipJob) -> ClipJob:
+        audio_result = self._components.media_processor.extract_audio(
+            AudioExtractionRequest(job_id=job.job_id, owner_id=job.owner_id, source=job.source)
+        )
+        audio_job = job.transition(ClipJobState.AUDIO_EXTRACTED, audio_batches=audio_result.batches)
+        transcription_result = self._components.transcriber.transcribe(
+            TranscriptionRequest(job_id=audio_job.job_id, audio_batches=audio_job.audio_batches)
+        )
+        return audio_job.transition(
+            ClipJobState.TRANSCRIBED,
+            transcript_segments=transcription_result.segments,
+        )
 
     def _render_and_attach_narration(self, job: ClipJob) -> ClipJob:
         clips = tuple(
