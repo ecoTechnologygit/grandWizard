@@ -1,24 +1,21 @@
-# T3 plan
+# T3 rework plan
+
+## Goal
+Fix review rework #1 by ensuring production Firebase runtime construction fails closed with a safe, explicit `RuntimeConfigurationError` before HTTP job handlers can degrade into generic job-processing failures when real Firebase clients are unavailable or not constructible.
 
 ## Approach
-- Extend the typed port contracts for job creation from an uploaded video reference, including owner id, source metadata, content type, and optional platform id/config selection fields.
-- Add a runtime pipeline builder that chooses deterministic local stores in local mode and fails closed with explicit safe configuration errors in production when Firebase clients are not injected/available.
-- Expand the shared HTTP router to accept request bodies, parse JSON safely, enforce owner auth on every non-health endpoint, and serve `POST /jobs`, `GET /jobs/{job_id}`, `GET /jobs/{job_id}/delivery`, plus the existing sample path.
-- Update local server and Firebase entrypoint to pass bodies into the same router and to keep one local pipeline/store alive per process where needed.
-- Update `.env.example`, repo map, and command metadata only where the API surface/runtime construction changed.
+1. Inspect the existing T3 implementation in `grand_wizard_backend/pipeline.py`, `main.py`, and `tests/test_http_api.py` to confirm where production runtime construction validates settings and instantiates Firestore/Storage clients.
+2. Move/extend production validation so `runtime_pipeline_factory` validates required production settings before invoking `firestore_client_factory` or `storage_bucket_factory`.
+3. Wrap exceptions raised while constructing real Firestore/Storage clients in `RuntimeConfigurationError` with an explicit safe configuration message that does not include traceback details, secrets, credentials, project IDs from exception text, or low-level SDK errors.
+4. Keep route behavior shared through the existing HTTP API error handling instead of adding route-specific special cases.
+5. Add deterministic focused HTTP coverage that injects factories raising construction errors in production mode and asserts the shared route returns the safe runtime-configuration response.
 
-## Files to touch
-- `grand_wizard_backend/ports.py`
+## Files expected to touch
 - `grand_wizard_backend/pipeline.py`
-- `grand_wizard_backend/http_api.py`
-- `grand_wizard_backend/server.py`
-- `main.py`
-- `tests/test_foundation.py`
-- `.env.example`
-- `pyproject.toml` if command/API metadata needs a note
-- `.omp/line/context/repo-map.md`
-- `.omp/line/context/decisions.md`
+- `tests/test_http_api.py`
+- `main.py` only if the production entry point needs a callsite adjustment after inspection
+- `.omp/line/runs/T3/{plan,decision,handoff}.md`
 
 ## Focused test plan
-- Add deterministic unit tests for create/get/delivery route success, bad JSON, validation error, missing job, auth enforcement, persistent local server store, shared `/api/...` Firebase-style routing, and production fail-closed configuration.
-- Run only the focused foundation tests that cover the changed API/server/Firebase paths and a quick import smoke check through the Firebase entrypoint fake modules.
+- Run the existing focused HTTP API tests covering T3 routes after adding the new regression test.
+- If a narrower test selector is available, first run the new production failure test directly, then run `tests/test_http_api.py` to check no regression to the shared routes touched by this change.

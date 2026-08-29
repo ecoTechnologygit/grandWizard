@@ -55,6 +55,11 @@ class PipelineComponents:
 class RuntimeConfigurationError(RuntimeError):
     """Raised when a runtime would otherwise fall back to unsafe local state."""
 
+_FIREBASE_CLIENT_CONSTRUCTION_ERROR = (
+    "Firebase clients could not be constructed from production configuration; "
+    "verify Firebase credentials, project, billing, and storage bucket configuration"
+)
+
 
 class ClipPipeline:
     def __init__(self, components: PipelineComponents) -> None:
@@ -199,10 +204,7 @@ def build_runtime_pipeline(
     if runtime_settings.grand_wizard_env == "local":
         return build_local_pipeline(platform_registry=platform_registry)
 
-    if not runtime_settings.owner_auth_configured:
-        raise RuntimeConfigurationError("owner authentication must be configured in production")
-    if not runtime_settings.firebase_configured:
-        raise RuntimeConfigurationError("Firebase project and storage bucket must be configured in production")
+    _validate_production_settings(runtime_settings)
     if firestore_client is None or storage_bucket is None:
         raise RuntimeConfigurationError("Firebase Firestore and Storage clients are required in production")
 
@@ -227,12 +229,16 @@ def runtime_pipeline_factory(
         return lambda: pipeline
 
     def make_pipeline() -> ClipPipeline:
-        firestore_client = firestore_client_factory() if firestore_client_factory is not None else None
-        storage_bucket = (
-            storage_bucket_factory(runtime_settings.firebase_storage_bucket)
-            if storage_bucket_factory is not None
-            else None
-        )
+        _validate_production_settings(runtime_settings)
+        try:
+            firestore_client = firestore_client_factory() if firestore_client_factory is not None else None
+            storage_bucket = (
+                storage_bucket_factory(runtime_settings.firebase_storage_bucket)
+                if storage_bucket_factory is not None
+                else None
+            )
+        except Exception as exc:
+            raise RuntimeConfigurationError(_FIREBASE_CLIENT_CONSTRUCTION_ERROR) from exc
         return build_runtime_pipeline(
             runtime_settings,
             firestore_client=firestore_client,
@@ -241,6 +247,13 @@ def runtime_pipeline_factory(
         )
 
     return make_pipeline
+
+
+def _validate_production_settings(runtime_settings: RuntimeSettings) -> None:
+    if not runtime_settings.owner_auth_configured:
+        raise RuntimeConfigurationError("owner authentication must be configured in production")
+    if not runtime_settings.firebase_configured:
+        raise RuntimeConfigurationError("Firebase project and storage bucket must be configured in production")
 
 
 def sample_video_request() -> ClipJobCreateRequest:

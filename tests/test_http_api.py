@@ -8,13 +8,22 @@ from threading import Thread
 
 from grand_wizard_backend.domain import ClipJobId, ClipJobState
 from grand_wizard_backend.http_api import route
-from grand_wizard_backend.pipeline import RuntimeConfigurationError, build_local_pipeline, build_runtime_pipeline
+from grand_wizard_backend.pipeline import (
+    RuntimeConfigurationError,
+    build_local_pipeline,
+    build_runtime_pipeline,
+    runtime_pipeline_factory,
+)
 from grand_wizard_backend.settings import RuntimeSettings
 from grand_wizard_backend.server import make_handler
 
 
 OWNER_TOKEN = "configured-test-token"
 AUTH_HEADERS = {"Authorization": f"Bearer {OWNER_TOKEN}"}
+SAFE_FIREBASE_CONSTRUCTION_MESSAGE = (
+    "Firebase clients could not be constructed from production configuration; "
+    "verify Firebase credentials, project, billing, and storage bucket configuration"
+)
 
 
 def create_payload(**overrides: object) -> dict[str, object]:
@@ -197,6 +206,104 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
         self.assertEqual(response.status.value, 503)
         self.assertEqual(json.loads(response.body)["error"], "runtime configuration error")
         self.assertNotIn("Traceback", response.body.decode())
+
+    def test_production_runtime_validates_settings_before_invoking_firebase_factories(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_ENV": "production",
+                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                "FIREBASE_PROJECT_ID": "grand-wizard-test",
+            }
+        )
+        factory_calls: list[str] = []
+
+        def firestore_client_factory() -> object:
+            factory_calls.append("firestore")
+            raise AssertionError("Firestore factory should not run with invalid production settings")
+
+        def storage_bucket_factory(bucket_name: str) -> object:
+            factory_calls.append(f"storage:{bucket_name}")
+            raise AssertionError("Storage factory should not run with invalid production settings")
+
+        pipeline_factory = runtime_pipeline_factory(
+            settings,
+            firestore_client_factory=firestore_client_factory,
+            storage_bucket_factory=storage_bucket_factory,
+        )
+        response = route(
+            "POST",
+            "/jobs",
+            pipeline_factory,
+            AUTH_HEADERS,
+            settings,
+            body=json.dumps(create_payload()),
+        )
+
+        self.assertEqual(response.status.value, 503)
+        self.assertEqual(
+            json.loads(response.body),
+            {
+                "error": "runtime configuration error",
+                "message": "Firebase project and storage bucket must be configured in production",
+            },
+        )
+        self.assertEqual(factory_calls, [])
+
+    def test_production_runtime_wraps_firebase_client_construction_failures_safely(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_ENV": "production",
+                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                "FIREBASE_PROJECT_ID": "grand-wizard-test",
+                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+            }
+        )
+        unsafe_secret = "firebase-service-account-secret"
+
+        def firestore_client() -> object:
+            return object()
+
+        def storage_bucket(bucket_name: str) -> object:
+            return RecordingBucket(bucket_name)
+
+        def broken_firestore_client() -> object:
+            raise RuntimeError(f"Traceback: credential {unsafe_secret} is unavailable")
+
+        def broken_storage_bucket(bucket_name: str) -> object:
+            raise RuntimeError(f"billing disabled for {unsafe_secret} at {bucket_name}")
+
+        failure_modes = (
+            ("firestore", broken_firestore_client, storage_bucket),
+            ("storage", firestore_client, broken_storage_bucket),
+        )
+        routes = (
+            ("POST", "/jobs", json.dumps(create_payload())),
+            ("GET", "/jobs/job-firebase-unavailable", None),
+            ("GET", "/jobs/job-firebase-unavailable/delivery", None),
+        )
+
+        for client_name, firestore_factory, storage_factory in failure_modes:
+            for method, path, body in routes:
+                with self.subTest(client=client_name, method=method, path=path):
+                    pipeline_factory = runtime_pipeline_factory(
+                        settings,
+                        firestore_client_factory=firestore_factory,
+                        storage_bucket_factory=storage_factory,
+                    )
+                    response = route(method, path, pipeline_factory, AUTH_HEADERS, settings, body=body)
+
+                    self.assertEqual(response.status.value, 503)
+                    self.assertEqual(
+                        json.loads(response.body),
+                        {
+                            "error": "runtime configuration error",
+                            "message": SAFE_FIREBASE_CONSTRUCTION_MESSAGE,
+                        },
+                    )
+                    body_text = response.body.decode()
+                    self.assertNotIn("Traceback", body_text)
+                    self.assertNotIn(unsafe_secret, body_text)
+                    self.assertNotIn("billing disabled", body_text)
 
     def test_production_runtime_can_select_firestore_and_storage_adapters_with_injected_clients(self) -> None:
         settings = RuntimeSettings.from_env(
