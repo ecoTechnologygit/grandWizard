@@ -1,22 +1,19 @@
-# T3 decision
+# T3 landing conflict decision
 
-Use the existing standard-library shared router as the single API boundary and keep Firebase runtime construction fail-closed inside `runtime_pipeline_factory`/`build_runtime_pipeline` rather than adding Firebase-only route handling.
+Resolve the landing conflict by rebasing `line/T3` onto current `main` and preserving both sides of the deployment/runtime contract: the approved T3 shared job API and production fail-closed behavior, plus main's Firebase deployment fixes.
 
 ## Why
-- Local server and Firebase Functions already share `route(...)`; keeping all job routes there prevents auth, CORS, safe-error, and path-normalization drift.
-- `ClipJobCreateRequest` carries the uploaded-video reference and optional platform selection into the deterministic pipeline without copying full job metadata into a second request model.
-- `make_handler(...)` captures one local runtime pipeline/store per server process so create → get → delivery works without external services.
-- Production runtime construction explicitly requires owner auth, Firebase project/bucket config, and injected/constructible Firestore and Storage clients. Missing pieces raise `RuntimeConfigurationError` and HTTP returns a safe 503 instead of silently switching to local memory.
-- Rework #1 validates required production settings before invoking Firebase factories, then wraps low-level Firestore/Storage construction exceptions in one safe configuration message so SDK tracebacks, credential text, billing errors, and secrets do not enter HTTP responses.
+- The conflict was in `.env.example`, where T3 documented uploaded-video job routing and production Firebase fail-closed requirements while main switched deploy-safe Firebase identifiers to `GRAND_WIZARD_FIREBASE_PROJECT_ID` / `GRAND_WIZARD_FIREBASE_STORAGE_BUCKET` with `grand-wizard-ai-clipper` defaults.
+- Keeping the alias defaults in `.env.example` matches Firebase Functions deploy constraints because `FIREBASE_*` keys are reserved in deploy env files.
+- Keeping the empty `FIREBASE_PROJECT_ID` / `FIREBASE_STORAGE_BUCKET` lines as optional non-Firebase aliases preserves local/non-managed runtime ergonomics without changing the preferred deployed configuration.
+- Keeping `main.api` with `invoker="public"` preserves public function invocation while owner-token auth remains enforced by the shared router for non-health routes.
+- Keeping `runtime_pipeline_factory(...)` and the T3 route tests intact preserves the approved fail-closed production job API behavior: production requires owner auth and Firebase config/clients and returns safe 503 payloads on runtime configuration failure.
 
 ## Tradeoffs
-- Production still uses deterministic media/transcription/text components behind Firebase state/storage because real ffmpeg/OpenAI work is out of scope for this task.
-- Response contracts wrap domain types and the router returns the serialized domain payload directly to preserve the current top-level job/manifest API shape.
-- Local direct-router calls share a cached fallback pipeline when no factory is supplied; tests that need isolation inject their own factory.
-- The wrapped Firebase construction message intentionally does not include the original exception text. This sacrifices detail in HTTP responses to preserve safe fail-closed behavior; the exception chain remains available to in-process logging/debugging if added later.
+- The resolved env template contains both deploy-safe and reserved Firebase variable names. This is intentionally explicit rather than minimal so future local/non-Firebase users see the fallback names without accidentally relying on them for Firebase Functions deploy env files.
+- A focused settings regression test was kept for alias precedence in addition to main's alias-readiness test; this is a small guard against regressing the deployed alias behavior during future route/runtime changes.
 
 ## Alternatives rejected
-- Separate local and Firebase route implementations: easier to specialize, but would invite auth and validation drift.
-- Creating a new local pipeline per HTTP request: simple, but fails the required read-after-create behavior.
-- Falling back to local stores in production when Firebase clients are absent or not constructible: convenient in emulators, but unsafe for owner-only cloud deployment because state would disappear per process/request.
-- Catching Firebase SDK failures only in `main.api`: would protect the deployed entry point but leave the shared route/factory path and tests with a second convention.
+- Taking only T3's `.env.example` side would remove the deployed Firebase-safe aliases/defaults and recreate the landing conflict.
+- Taking only main's `.env.example` side would drop the approved T3 job API guidance and production fail-closed note.
+- Removing `invoker="public"` from `main.api` would undo the current deployed-cloud fix even though owner-only access remains enforced at the HTTP route layer.
