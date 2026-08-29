@@ -1,0 +1,321 @@
+09ca281 T6: propagate upload origin
+
+diff --git a/.omp/line/runs/T6/decision.md b/.omp/line/runs/T6/decision.md
+new file mode 100644
+index 0000000..a9b5274
+--- /dev/null
++++ b/.omp/line/runs/T6/decision.md
+@@ -0,0 +1,15 @@
++# T6 decision
++
++## Decision
++Propagate the browser `Origin` header as server-side request context by adding an optional `browser_origin` field to `RawVideoUploadSessionRequest`. The `/uploads` JSON body contract remains unchanged: `origin` is still rejected as an unsupported payload field.
++
++## Why
++Google Cloud Storage uses the origin supplied at resumable-session creation time to make later browser direct-upload responses CORS-readable. The backend already creates the resumable session; therefore the safe place to attach this context is the server-side route layer, not the client body.
++
++## Safety
++Only HTTP/HTTPS serialized origins with scheme, host, optional valid port, and no path/query/fragment/userinfo are forwarded. Missing or malformed origins are omitted, preserving CLI/local callers and avoiding header-derived data in responses. Unexpected upload-session exceptions still return the existing generic 500 payload.
++
++## Alternatives rejected
++- Accepting `origin` in `/uploads` JSON: rejected because it changes the body contract and trusts client-supplied payload data instead of HTTP request context.
++- Proxying media through Functions: rejected by the card and by the existing direct-to-Storage upload design.
++- Reflecting the origin in API responses: unnecessary for GCS session creation and would expand exposure of request-derived data.
+diff --git a/.omp/line/runs/T6/handoff.md b/.omp/line/runs/T6/handoff.md
+new file mode 100644
+index 0000000..dc1a37f
+--- /dev/null
++++ b/.omp/line/runs/T6/handoff.md
+@@ -0,0 +1,7 @@
++# T6 handoff
++
++- `/uploads` reads `Origin` only from HTTP headers; the JSON payload still does not accept `origin`.
++- `RawVideoUploadSessionRequest.browser_origin` is server context for upload-session creators, not response data.
++- Firebase upload sessions pass `origin=` only after strict serialized-origin validation.
++- Missing or malformed origins are omitted so CLI/local upload sessions remain deterministic.
++- Upload-session errors intentionally return generic payloads; do not include signed URLs, credentials, tokens, or tracebacks.
+diff --git a/.omp/line/runs/T6/plan.md b/.omp/line/runs/T6/plan.md
+new file mode 100644
+index 0000000..a5baffb
+--- /dev/null
++++ b/.omp/line/runs/T6/plan.md
+@@ -0,0 +1,17 @@
++# T6 plan
++
++## Approach
++- Add an optional request-context field on `RawVideoUploadSessionRequest` for a sanitized browser `Origin` header, without accepting `origin` in the `/uploads` JSON body.
++- Extract and validate the HTTP `Origin` header in `route()` only for `POST /uploads`, keeping health/auth behavior unchanged.
++- Pass a valid origin to Firebase Storage `create_resumable_upload_session(..., origin=...)` and omit it when absent or unsafe.
++- Keep the local upload-session adapter deterministic and credential-free by ignoring the context field.
++
++## Files to touch
++- `grand_wizard_backend/ports.py`
++- `grand_wizard_backend/http_api.py`
++- `grand_wizard_backend/adapters.py`
++- `tests/test_http_api.py`
++- Run artifacts in `.omp/line/runs/T6/`
++
++## Focused test plan
++- Run targeted `unittest` cases in `tests.test_http_api` covering local upload compatibility, Firebase origin propagation, invalid-origin safety, and safe configuration errors.
+diff --git a/grand_wizard_backend/adapters.py b/grand_wizard_backend/adapters.py
+index 4888a77..b57e41c 100644
+--- a/grand_wizard_backend/adapters.py
++++ b/grand_wizard_backend/adapters.py
+@@ -145,10 +145,16 @@ class FirebaseRawVideoUploadSessionCreator:
+                 raise UploadSessionConfigurationError(
+                     "Firebase Storage bucket does not support resumable upload sessions"
+                 )
++            session_kwargs: dict[str, object] = {"content_type": request.content_type, "size": request.byte_size}
++            if request.browser_origin is not None:
++                session_kwargs["origin"] = request.browser_origin
+             try:
+-                upload_url = create_session(content_type=request.content_type, size=request.byte_size)
++                upload_url = create_session(**session_kwargs)
+             except TypeError:
+-                upload_url = create_session(content_type=request.content_type)
++                fallback_kwargs: dict[str, object] = {"content_type": request.content_type}
++                if request.browser_origin is not None:
++                    fallback_kwargs["origin"] = request.browser_origin
++                upload_url = create_session(**fallback_kwargs)
+         except UploadSessionConfigurationError:
+             raise
+         except Exception as exc:
+diff --git a/grand_wizard_backend/http_api.py b/grand_wizard_backend/http_api.py
+index dd818ef..2e75497 100644
+--- a/grand_wizard_backend/http_api.py
++++ b/grand_wizard_backend/http_api.py
+@@ -1,9 +1,10 @@
+ from __future__ import annotations
+ 
+-import json
+ from dataclasses import dataclass
++import json
+ from http import HTTPStatus
+ from typing import Callable, Mapping
++from urllib.parse import urlsplit
+ 
+ from .domain import ClipJobId, ClipJobState, PlatformId
+ from .pipeline import (
+@@ -75,7 +76,7 @@ def route(
+ 
+     if normalized_method == "POST" and normalized_path == "/uploads":
+         make_upload_session = upload_session_factory or _default_upload_session_factory(runtime_settings)
+-        return _create_upload_session(make_upload_session, body)
++        return _create_upload_session(make_upload_session, headers, body)
+ 
+     make_pipeline = pipeline_factory or _default_pipeline_factory(runtime_settings)
+     if normalized_method == "POST" and normalized_path == "/jobs":
+@@ -107,13 +108,14 @@ def is_owner_request(headers: Mapping[str, str] | None, settings: RuntimeSetting
+ 
+ def _create_upload_session(
+     upload_session_factory: Callable[[], RawVideoUploadSessionCreator],
++    headers: Mapping[str, str] | None,
+     body: bytes | str | None,
+ ) -> HttpJsonResponse:
+     request_payload = _json_payload(body)
+     if isinstance(request_payload, HttpJsonResponse):
+         return request_payload
+     try:
+-        request = _upload_request_from_payload(request_payload)
++        request = _upload_request_from_payload(request_payload, _safe_browser_origin(_header_value(headers, "origin")))
+         session = upload_session_factory().create_upload_session(request)
+     except (RuntimeConfigurationError, UploadSessionConfigurationError) as exc:
+         return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+@@ -196,7 +198,10 @@ def _create_request_from_payload(payload: Mapping[str, object]) -> ClipJobCreate
+         platform_config_selection=_optional_text(payload, "platform_config_selection"),
+     )
+ 
+-def _upload_request_from_payload(payload: Mapping[str, object]) -> RawVideoUploadSessionRequest:
++def _upload_request_from_payload(
++    payload: Mapping[str, object],
++    browser_origin: str | None = None,
++) -> RawVideoUploadSessionRequest:
+     allowed_fields = {"owner_id", "filename", "content_type", "byte_size", "duration_ms"}
+     unknown_fields = sorted(str(key) for key in payload if key not in allowed_fields)
+     if unknown_fields:
+@@ -207,6 +212,7 @@ def _upload_request_from_payload(payload: Mapping[str, object]) -> RawVideoUploa
+         content_type=_required_text(payload, "content_type"),
+         byte_size=_optional_int(payload, "byte_size"),
+         duration_ms=_optional_int(payload, "duration_ms"),
++        browser_origin=browser_origin,
+     )
+ 
+ 
+@@ -277,6 +283,27 @@ def _match_job_route(path: str) -> tuple[str | None, bool]:
+     return None, False
+ 
+ 
++def _safe_browser_origin(value: str) -> str | None:
++    if not value or any(char in value for char in ("\r", "\n", "\t", " ")):
++        return None
++    try:
++        origin = urlsplit(value)
++        if origin.scheme not in {"http", "https"}:
++            return None
++        if not origin.netloc or not origin.hostname:
++            return None
++        if origin.username or origin.password:
++            return None
++        if origin.path or origin.query or origin.fragment:
++            return None
++        if "," in origin.netloc:
++            return None
++        origin.port
++    except ValueError:
++        return None
++    return value
++
++
+ def _safe_message(exc: Exception) -> str:
+     return str(exc) or "invalid request"
+ 
+diff --git a/grand_wizard_backend/ports.py b/grand_wizard_backend/ports.py
+index 688d88c..a239456 100644
+--- a/grand_wizard_backend/ports.py
++++ b/grand_wizard_backend/ports.py
+@@ -68,6 +68,7 @@ class RawVideoUploadSessionRequest:
+     content_type: str
+     byte_size: int | None = None
+     duration_ms: int | None = None
++    browser_origin: str | None = None
+ 
+     def __post_init__(self) -> None:
+         if not self.owner_id.strip():
+diff --git a/tests/test_http_api.py b/tests/test_http_api.py
+index 60a0e19..75c88cb 100644
+--- a/tests/test_http_api.py
++++ b/tests/test_http_api.py
+@@ -180,16 +180,49 @@ class JobHttpApiTests(unittest.TestCase):
+             self.settings,
+             body=json.dumps(upload_payload(data="not accepted through functions")),
+         )
++        origin_body_attempt = route(
++            "POST",
++            "/uploads",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(upload_payload(origin="https://console.grand-wizard.test")),
++        )
+ 
+         self.assertEqual(bad_json.status.value, 400)
+         self.assertEqual(json.loads(bad_json.body), {"error": "invalid json"})
+-        for response in (invalid_size, full_bytes_attempt):
++        for response in (invalid_size, full_bytes_attempt, origin_body_attempt):
+             self.assertEqual(response.status.value, 400)
+             payload = json.loads(response.body)
+             self.assertEqual(payload["error"], "invalid request")
+             self.assertNotIn("Traceback", response.body.decode())
+             self.assertNotIn(OWNER_TOKEN, response.body.decode())
+ 
++    def test_unexpected_upload_session_failures_return_safe_payloads(self) -> None:
++        unsafe_token = "owner-upload-session-secret"
++        unsafe_upload_url = f"https://upload.test/raw.mp4?X-Goog-Signature={unsafe_token}"
++
++        class BrokenUploadSessionCreator:
++            def create_upload_session(self, request) -> object:
++                raise RuntimeError(f"Traceback: signed upload URL leaked: {unsafe_upload_url}")
++
++        response = route(
++            "POST",
++            "/uploads",
++            self.pipeline_factory,
++            {**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test"},
++            self.settings,
++            body=json.dumps(upload_payload()),
++            upload_session_factory=lambda: BrokenUploadSessionCreator(),
++        )
++
++        self.assertEqual(response.status.value, 500)
++        self.assertEqual(json.loads(response.body), {"error": "upload session creation failed"})
++        body_text = response.body.decode()
++        self.assertNotIn("Traceback", body_text)
++        self.assertNotIn(unsafe_upload_url, body_text)
++        self.assertNotIn(unsafe_token, body_text)
++
+     def test_missing_job_routes_return_404_without_identifier_or_internal_detail(self) -> None:
+         missing_state = route("GET", "/jobs/job-does-not-exist", self.pipeline_factory, AUTH_HEADERS, self.settings)
+         missing_delivery = route(
+@@ -441,7 +474,7 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+         response = route(
+             "POST",
+             "/api/uploads",
+-            headers=AUTH_HEADERS,
++            headers={**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test"},
+             settings=settings,
+             body=json.dumps(upload_payload(filename="../../Final Match.MOV", content_type="video/quicktime")),
+             upload_session_factory=upload_factory,
+@@ -459,9 +492,56 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+         self.assertEqual(session["upload"]["method"], "PUT")
+         self.assertEqual(session["upload"]["url"], f"https://upload.test/{storage_path}")
+         self.assertEqual(session["upload"]["headers"], {"Content-Type": "video/quicktime"})
+-        self.assertEqual(blob.resumable_sessions, [{"content_type": "video/quicktime", "size": 524_288_000}])
++        self.assertNotIn("origin", session)
++        self.assertEqual(
++            blob.resumable_sessions,
++            [{"content_type": "video/quicktime", "size": 524_288_000, "origin": "https://console.grand-wizard.test"}],
++        )
+         self.assertEqual(blob.data, b"")
+ 
++    def test_production_upload_session_omits_origin_when_header_is_missing_or_malformed(self) -> None:
++        settings = RuntimeSettings.from_env(
++            {
++                "GRAND_WIZARD_ENV": "production",
++                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
++                "FIREBASE_PROJECT_ID": "grand-wizard-test",
++                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
++            }
++        )
++        header_cases = (
++            AUTH_HEADERS,
++            {**AUTH_HEADERS, "Origin": "null"},
++            {**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test/uploads?token=owner-secret"},
++            {**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test:bad-port"},
++            {**AUTH_HEADERS, "Origin": "https://owner:secret@console.grand-wizard.test"},
++        )
++
++        for headers in header_cases:
++            with self.subTest(origin=headers.get("Origin", "missing")):
++                bucket = RecordingBucket("grand-wizard-test.appspot.com")
++                upload_factory = upload_session_creator_factory(settings, storage_bucket_factory=lambda bucket_name: bucket)
++
++                response = route(
++                    "POST",
++                    "/api/uploads",
++                    headers=headers,
++                    settings=settings,
++                    body=json.dumps(upload_payload(filename="browser.mov", content_type="video/quicktime")),
++                    upload_session_factory=upload_factory,
++                )
++                session = json.loads(response.body)
++                storage_path = session["upload"]["storage_path"]
++                blob = bucket.blobs[storage_path]
++
++                self.assertEqual(response.status.value, 201)
++                self.assertEqual(blob.resumable_sessions, [{"content_type": "video/quicktime", "size": 524_288_000, "origin": None}])
++                body_text = response.body.decode()
++                bad_origin = headers.get("Origin")
++                if bad_origin:
++                    self.assertNotIn(bad_origin, body_text)
++                self.assertNotIn("owner-secret", body_text)
++                self.assertNotIn("owner:secret", body_text)
++
+     def test_production_upload_session_configuration_failures_are_safe_503s(self) -> None:
+         missing_bucket_settings = RuntimeSettings.from_env(
+             {
+@@ -604,8 +684,13 @@ class RecordingBlob:
+         self.data = b""
+         self.resumable_sessions: list[dict[str, object]] = []
+ 
+-    def create_resumable_upload_session(self, content_type: str, size: int | None = None) -> str:
+-        self.resumable_sessions.append({"content_type": content_type, "size": size})
++    def create_resumable_upload_session(
++        self,
++        content_type: str,
++        size: int | None = None,
++        origin: str | None = None,
++    ) -> str:
++        self.resumable_sessions.append({"content_type": content_type, "size": size, "origin": origin})
+         return f"https://upload.test/{self.name}"
+ 
+     def upload_from_file(self, file_obj, content_type: str, rewind: bool) -> None:
