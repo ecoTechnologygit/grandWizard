@@ -216,6 +216,8 @@ class FoundationSmokeTests(unittest.TestCase):
 
     def test_clip_asset_stage_renders_highlights_concurrently(self) -> None:
         from threading import Barrier
+        narration_barrier = Barrier(3, timeout=1)
+        mux_barrier = Barrier(3, timeout=1)
         from grand_wizard_backend.domain import (
             ClipJob,
             ClipJobId,
@@ -260,6 +262,7 @@ class FoundationSmokeTests(unittest.TestCase):
                 )
 
             def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
+                mux_barrier.wait()
                 return RenderedClipAsset(
                     asset_id=MediaAssetId(f"{request.clip.asset_id.value}-narrated"),
                     highlight_id=request.clip.highlight_id,
@@ -275,6 +278,7 @@ class FoundationSmokeTests(unittest.TestCase):
 
         class BarrierNarrator:
             def synthesize(self, request: NarrationRequest) -> NarrationResult:
+                narration_barrier.wait()
                 return NarrationResult(
                     asset_id=MediaAssetId(f"{request.highlight.highlight_id.value}-tts"),
                     uri="local://tts",
@@ -322,11 +326,45 @@ class FoundationSmokeTests(unittest.TestCase):
 
         self.assertEqual(result.state, ClipJobState.NARRATION_ATTACHED)
         self.assertEqual(len(result.rendered_clips), 3)
+        self.assertEqual(
+            tuple(clip.highlight_id.value for clip in result.rendered_clips),
+            ("highlight-0", "highlight-1", "highlight-2"),
+        )
 
         clips_rendered = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=())
         resumed = pipeline._render_and_attach_narration(clips_rendered, record_clips_rendered=False)
         self.assertEqual(resumed.state, ClipJobState.NARRATION_ATTACHED)
         self.assertEqual(len(resumed.rendered_clips), 3)
+
+        class MemoryJobStore:
+            def __init__(self, stored_job: ClipJob) -> None:
+                self.job = stored_job
+
+            def get(self, job_id: ClipJobId) -> ClipJob:
+                if job_id != self.job.job_id:
+                    raise AssertionError(f"unexpected job id {job_id}")
+                return self.job
+
+            def save(self, saved_job: ClipJob) -> None:
+                self.job = saved_job
+
+        job_store = MemoryJobStore(clips_rendered)
+        pipeline_with_store = ClipPipeline(
+            PipelineComponents(
+                job_store=job_store,
+                asset_store=LocalAssetStore(),
+                media_processor=media_processor,
+                transcriber=object(),
+                highlight_selector=object(),
+                narrator=BarrierNarrator(),
+                text_generator=object(),
+                delivery=object(),
+                platform_registry=PlatformRegistry.from_configs((PlatformTextConfig(PlatformId("tiktok"), "TikTok", "Write short copy.", 120, True, "1 tag"),)),
+            )
+        )
+        advanced = pipeline_with_store.advance(clips_rendered.job_id)
+        self.assertEqual(advanced.state, ClipJobState.NARRATION_ATTACHED)
+        self.assertEqual([event.state for event in advanced.state_history].count(ClipJobState.CLIPS_RENDERED), 1)
 
     def test_domain_rejects_invalid_timestamp_ranges_and_state_skips(self) -> None:
         with self.assertRaises(ValueError):

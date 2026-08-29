@@ -265,7 +265,7 @@ class FirebaseStorageMediaSourceLoader:
 
     def load_source(self, request: MediaSourceLoadRequest) -> LoadedMediaSource:
         bucket_name, blob_name = self._validated_blob_name(request)
-        cache_key = (bucket_name, blob_name)
+        cache_key = (request.job_id.value, bucket_name, blob_name)
         with self._load_lock:
             cached = self._loaded_paths.get(cache_key)
             if cached and Path(cached).is_file():
@@ -274,13 +274,15 @@ class FirebaseStorageMediaSourceLoader:
             source_dir = self._temp_dir / "grand-wizard" / request.job_id.value / "source"
             source_dir.mkdir(parents=True, exist_ok=True)
             local_path = source_dir / _safe_filename(request.source.filename)
+            partial_path = local_path.with_name(f".{local_path.name}.part")
             blob = self._storage_bucket.blob(blob_name)
             download = getattr(blob, "download_to_filename", None)
             if not callable(download):
                 raise ValueError("Firebase Storage blob does not support source downloads")
-            download(str(local_path))
-            if not local_path.is_file() or local_path.stat().st_size <= 0:
+            download(str(partial_path))
+            if not partial_path.is_file() or partial_path.stat().st_size <= 0:
                 raise ValueError("downloaded source video is empty")
+            partial_path.replace(local_path)
             self._loaded_paths[cache_key] = str(local_path)
             return LoadedMediaSource(source=request.source, local_path=str(local_path))
 
@@ -456,7 +458,8 @@ class FfmpegMediaProcessor:
         self._runner(args)
         _require_non_empty_file(output_path, "narrated clip")
         uri = self._asset_store.put_file(asset_id, request.clip.content_type, str(output_path))
-        self._rendered_paths[asset_id] = str(output_path)
+        with self._rendered_paths_lock:
+            self._rendered_paths[asset_id] = str(output_path)
         return replace(
             request.clip,
             asset_id=asset_id,
