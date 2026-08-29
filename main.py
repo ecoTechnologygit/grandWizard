@@ -13,6 +13,8 @@ initialize_app()
     region="us-central1",
     timeout_sec=1800,
     memory=options.MemoryOption.GB_2,
+    max_instances=1,
+    concurrency=1,
     invoker="public",
 )
 def api(req: https_fn.Request) -> https_fn.Response:

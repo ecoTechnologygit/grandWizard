@@ -459,6 +459,8 @@ class FirebaseEntrypointTests(unittest.TestCase):
 
                 self.assertEqual(function_options["timeout_sec"], 1800)
                 self.assertEqual(function_options["memory"], "2GiB")
+                self.assertEqual(function_options["max_instances"], 1)
+                self.assertEqual(function_options["concurrency"], 1)
                 rejected = main_module.api(types.SimpleNamespace(method="POST", path="/jobs/sample", headers={}))
                 accepted = main_module.api(
                     types.SimpleNamespace(
