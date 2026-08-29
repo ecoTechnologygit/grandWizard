@@ -39,8 +39,8 @@ class RuntimeSettings:
             host=_read_text(source, "GRAND_WIZARD_HOST", DEFAULT_HOST),
             port=_read_port(source),
             owner_token=_read_text(source, "GRAND_WIZARD_OWNER_TOKEN", ""),
-            firebase_project_id=_read_text(source, "FIREBASE_PROJECT_ID", ""),
-            firebase_storage_bucket=_read_text(source, "FIREBASE_STORAGE_BUCKET", ""),
+            firebase_project_id=_read_text_any(source, ("GRAND_WIZARD_FIREBASE_PROJECT_ID", "FIREBASE_PROJECT_ID"), ""),
+            firebase_storage_bucket=_read_text_any(source, ("GRAND_WIZARD_FIREBASE_STORAGE_BUCKET", "FIREBASE_STORAGE_BUCKET"), ""),
             openai_api_key=_read_text(source, "OPENAI_API_KEY", ""),
             openai_transcription_model=_read_text(source, "OPENAI_TRANSCRIPTION_MODEL", DEFAULT_TRANSCRIPTION_MODEL),
             openai_tts_model=_read_text(source, "OPENAI_TTS_MODEL", DEFAULT_TTS_MODEL),
@@ -111,6 +111,14 @@ def _read_text(env: Mapping[str, str], name: str, default: str) -> str:
         return default
     return value.strip()
 
+
+
+def _read_text_any(env: Mapping[str, str], names: tuple[str, ...], default: str) -> str:
+    for name in names:
+        value = env.get(name)
+        if value is not None and value.strip() != "":
+            return value.strip()
+    return default
 
 def _read_port(env: Mapping[str, str]) -> int:
     raw = env.get("GRAND_WIZARD_PORT")

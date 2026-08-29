@@ -91,6 +91,18 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(settings.openai_tts_model, "gpt-4o-mini-tts")
         self.assertEqual(settings.openai_tts_voice, "ash")
 
+    def test_grand_wizard_firebase_env_aliases_work_on_firebase_functions(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_FIREBASE_PROJECT_ID": "grand-wizard-ai-clipper",
+                "GRAND_WIZARD_FIREBASE_STORAGE_BUCKET": "grand-wizard-ai-clipper.appspot.com",
+            }
+        )
+
+        self.assertTrue(settings.firebase_configured)
+        self.assertEqual(settings.firebase_project_id, "grand-wizard-ai-clipper")
+        self.assertEqual(settings.firebase_storage_bucket, "grand-wizard-ai-clipper.appspot.com")
+
     def test_health_and_safe_config_payloads_do_not_include_secrets(self) -> None:
         settings = RuntimeSettings.from_env(
             {
