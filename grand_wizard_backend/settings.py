@@ -111,6 +111,13 @@ def _read_text(env: Mapping[str, str], name: str, default: str) -> str:
         return default
     return value.strip()
 
+def _read_text_any(env: Mapping[str, str], names: tuple[str, ...], default: str) -> str:
+    for name in names:
+        value = env.get(name)
+        if value is not None and value.strip() != "":
+            return value.strip()
+    return default
+
 
 
 def _read_text_any(env: Mapping[str, str], names: tuple[str, ...], default: str) -> str:

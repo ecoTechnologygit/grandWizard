@@ -103,6 +103,19 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(settings.firebase_project_id, "grand-wizard-ai-clipper")
         self.assertEqual(settings.firebase_storage_bucket, "grand-wizard-ai-clipper.appspot.com")
 
+    def test_firebase_safe_aliases_take_precedence_over_reserved_names(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_FIREBASE_PROJECT_ID": "grand-wizard-alias",
+                "GRAND_WIZARD_FIREBASE_STORAGE_BUCKET": "grand-wizard-alias.appspot.com",
+                "FIREBASE_PROJECT_ID": "reserved-project",
+                "FIREBASE_STORAGE_BUCKET": "reserved-bucket.appspot.com",
+            }
+        )
+
+        self.assertEqual(settings.firebase_project_id, "grand-wizard-alias")
+        self.assertEqual(settings.firebase_storage_bucket, "grand-wizard-alias.appspot.com")
+
     def test_health_and_safe_config_payloads_do_not_include_secrets(self) -> None:
         settings = RuntimeSettings.from_env(
             {
