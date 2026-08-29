@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Grand Wizard Upload Console</title>
+    <meta
+      name="description"
+      content="Private AI Clipper console for direct Firebase Storage uploads and job delivery review."
+    >
+    <link rel="stylesheet" href="./styles.css">
+  </head>
+  <body>
+    <div class="console-shell">
+      <header class="hero" aria-labelledby="page-title">
+        <div class="hero__signal" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+        <div class="hero__copy">
+          <p class="eyebrow">Private ingest deck</p>
+          <h1 id="page-title">Grand Wizard AI Clipper</h1>
+          <p>
+            Upload long-form footage straight to cloud storage, mint a clip job, and inspect post-ready delivery text without routing video bytes through Functions.
+          </p>
+        </div>
+        <div class="hero__status" aria-label="Operator status">
+          <span class="status-dot"></span>
+          <span>Owner-only console</span>
+        </div>
+      </header>
+
+      <main class="ops-grid">
+        <section class="panel panel--config" aria-labelledby="config-title">
+          <div class="panel__header">
+            <div>
+              <p class="section-kicker">01 / access</p>
+              <h2 id="config-title">Backend channel</h2>
+            </div>
+            <button class="ghost-button" type="button" id="save-settings">Save locally</button>
+          </div>
+          <div class="field-stack">
+            <label>
+              <span>Backend URL</span>
+              <input id="backend-url" type="url" inputmode="url" placeholder="https://api-abc123-uc.a.run.app" autocomplete="url">
+            </label>
+            <label>
+              <span>Owner token</span>
+              <input id="owner-token" type="password" placeholder="Stored only in this browser" autocomplete="current-password">
+            </label>
+            <label>
+              <span>Owner id</span>
+              <input id="owner-id" type="text" value="owner-browser" autocomplete="username">
+            </label>
+          </div>
+          <p class="fine-print">Settings are stored in localStorage on this device. No owner token is embedded in the app assets.</p>
+        </section>
+
+        <section class="panel panel--source" aria-labelledby="source-title">
+          <div class="panel__header">
+            <div>
+              <p class="section-kicker">02 / source</p>
+              <h2 id="source-title">Raw video</h2>
+            </div>
+            <span class="metadata-pill" id="metadata-state">Waiting for file</span>
+          </div>
+          <form id="clip-form" class="clip-form">
+            <label class="drop-zone" for="video-file">
+              <input id="video-file" type="file" accept="video/*">
+              <span class="drop-zone__mark">⌁</span>
+              <span class="drop-zone__title">Select video source</span>
+              <span class="drop-zone__meta" id="file-summary">MP4, MOV, or another browser-readable video file</span>
+            </label>
+
+            <div class="field-grid">
+              <label>
+                <span>Duration seconds</span>
+                <input id="duration-seconds" type="number" min="0.001" step="0.001" placeholder="Autofilled when metadata loads">
+              </label>
+              <label>
+                <span>Content type</span>
+                <input id="content-type" type="text" placeholder="video/mp4">
+              </label>
+            </div>
+
+            <fieldset class="platform-fieldset">
+              <legend>Platform output</legend>
+              <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
+              <label><input type="checkbox" name="platform" value="instagram_reels" checked> Instagram Reels</label>
+              <label><input type="checkbox" name="platform" value="youtube_shorts" checked> YouTube Shorts</label>
+            </fieldset>
+
+            <button class="submit-button" type="submit">
+              <span>Run cloud clipping job</span>
+              <span aria-hidden="true">→</span>
+            </button>
+          </form>
+        </section>
+
+        <section class="panel panel--timeline" aria-labelledby="timeline-title">
+          <div class="panel__header">
+            <div>
+              <p class="section-kicker">03 / run</p>
+              <h2 id="timeline-title">Live contract</h2>
+            </div>
+          </div>
+          <ol class="run-steps" id="run-steps" aria-live="polite">
+            <li data-step="upload-session"><span></span>Create upload session</li>
+            <li data-step="direct-upload"><span></span>Direct Storage upload</li>
+            <li data-step="job-create"><span></span>Create clip job</li>
+            <li data-step="delivery-fetch"><span></span>Fetch delivery manifest</li>
+          </ol>
+          <div class="error-card" id="error-card" role="alert" hidden></div>
+        </section>
+
+        <section class="panel panel--results" aria-labelledby="results-title">
+          <div class="panel__header">
+            <div>
+              <p class="section-kicker">04 / delivery</p>
+              <h2 id="results-title">Post-ready output</h2>
+            </div>
+          </div>
+          <div id="results" class="empty-results">
+            <p>No job has run in this browser session yet.</p>
+            <p>Delivery manifests will appear here with clip metadata, transcript summary, and platform copy.</p>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <template id="copy-button-template">
+      <button class="copy-button" type="button">Copy</button>
+    </template>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>

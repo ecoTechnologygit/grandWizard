@@ -3,9 +3,10 @@
 Entry points, key modules, where things live. Orchestrator: fill this on first run,
 refresh when structure shifts. Keep under ~150 lines.
 
-- `Makefile` — root commands: `make dev` starts the local backend, `make test` runs focused deterministic tests, `make smoke` runs the local end-to-end pipeline once, `make emulate` starts Firebase Functions emulator, `make deploy` deploys Functions.
-- `pyproject.toml` — project metadata and discoverable command strings for dev/test/smoke/emulate/deploy.
-- `firebase.json`, `.firebaserc`, and root `main.py` — Firebase Cloud Functions Python 2nd gen configuration, project alias (`grand-wizard-ai-clipper`), and HTTP function entry point (`api`) that routes to the shared backend HTTP API.
+- `Makefile` — root commands: `make dev` starts the local backend, `make test` runs focused deterministic backend tests, `make web-test` runs the static console API-contract smoke, `make smoke` runs the local end-to-end pipeline once, `make emulate` starts Firebase Functions emulator, `make emulate-hosting` starts Functions + Hosting emulators, `make deploy` deploys Functions, and `make deploy-hosting` deploys the Firebase Hosting console.
+- `pyproject.toml` — project metadata and discoverable command strings for dev/test/web-test/smoke/emulate/deploy hosting and Functions workflows.
+- `firebase.json`, `.firebaserc`, and root `main.py` — Firebase Cloud Functions Python 2nd gen configuration, project alias (`grand-wizard-ai-clipper`), HTTP function entry point (`api`) that routes to the shared backend HTTP API, plus Firebase Hosting config serving the private static browser console from `web/`.
+- `web/` — dependency-free Firebase Hosting browser console for owner-local backend URL/token storage, direct-to-Storage video upload via `POST /uploads`, job creation, delivery fetch, and post-ready delivery review.
 - `requirements.txt` — deploy-time Firebase Functions/Admin dependencies for Cloud Functions.
 - `.env.example` — non-secret setup template for future OpenAI/Firebase/runtime keys; real `.env*` files and service-account JSON are ignored.
 - `grand_wizard_backend/domain.py` — typed media/job/transcript/highlight/rendered-asset/platform-text/delivery contracts and workflow states.

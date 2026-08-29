@@ -1,0 +1,210 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const app = require("./app.js");
+
+function response(status, payload) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => payload === undefined ? "" : JSON.stringify(payload)
+  };
+}
+
+function makeFile(overrides = {}) {
+  return Object.assign({ name: "match-film.mov", type: "video/quicktime", size: 1024 * 1024 * 42 }, overrides);
+}
+
+async function rejectsStage(stage, fn) {
+  await assert.rejects(fn, (err) => {
+    assert.equal(err.stage, stage);
+    assert.equal(typeof err.message, "string");
+    assert.equal(err.message.includes("fixture-owner-token"), false);
+    assert.equal(err.message.includes("Traceback"), false);
+    return true;
+  });
+}
+
+async function testPayloadBuilders() {
+  const file = makeFile({ type: "" });
+  assert.equal(app.normalizeBackendUrl(" https://example.test/// "), "https://example.test");
+  assert.equal(app.durationMsFromSeconds("12.3456"), 12346);
+  assert.deepEqual(app.buildUploadPayload({ ownerId: " owner-browser ", file, contentType: "", durationMs: 90000 }), {
+    owner_id: "owner-browser",
+    filename: "match-film.mov",
+    content_type: "video/mp4",
+    byte_size: 44040192,
+    duration_ms: 90000
+  });
+  assert.deepEqual(app.buildJobPayload({
+    ownerId: "owner-browser",
+    file,
+    contentType: "video/mp4",
+    durationMs: 90000,
+    platformIds: ["tiktok", "youtube_shorts"],
+    session: { source_uri: "gs://bucket/raw/match-film.mov", filename: "stored.mov", content_type: "video/quicktime" }
+  }), {
+    owner_id: "owner-browser",
+    source_uri: "gs://bucket/raw/match-film.mov",
+    filename: "stored.mov",
+    duration_ms: 90000,
+    content_type: "video/quicktime",
+    platform_ids: ["tiktok", "youtube_shorts"]
+  });
+}
+
+async function testWorkflowContract() {
+  const calls = [];
+  const file = makeFile();
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (url.endsWith("/uploads")) {
+      return response(201, {
+        owner_id: "owner-browser",
+        filename: "match-film.mov",
+        content_type: "video/quicktime",
+        byte_size: file.size,
+        duration_ms: 61000,
+        source_uri: "gs://grand-wizard-uploads/owner-browser/match-film.mov",
+        upload: {
+          mode: "firebase-resumable",
+          method: "PUT",
+          url: "https://storage-upload.example/session-1",
+          headers: { "Content-Type": "video/quicktime", "X-Goog-Upload-Command": "upload, finalize" },
+          storage_path: "raw/owner-browser/match-film.mov"
+        }
+      });
+    }
+    if (url === "https://storage-upload.example/session-1") {
+      return response(200);
+    }
+    if (url.endsWith("/jobs")) {
+      return response(201, {
+        job_id: "job-123",
+        owner_id: "owner-browser",
+        state: "delivered",
+        source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
+        highlights: [{ highlight_id: "highlight-1", title: "Opening hook", reason: "Strong first beat", source_range: { start_ms: 1000, end_ms: 9000 } }]
+      });
+    }
+    if (url.endsWith("/jobs/job-123/delivery")) {
+      return response(200, {
+        clip_assets: [{ filename: "opening-hook.mp4", byte_size: 1000, video_codec: "h264", audio_codec: "aac", source_range: { start_ms: 1000, end_ms: 9000 } }],
+        full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 },
+        highlight_text_outputs: [{ highlight_id: "highlight-1", by_platform: { tiktok: { platform_id: "tiktok", headline: "Opening hook", caption: "Post this hook", tags: ["#clip"] } } }]
+      });
+    }
+    return response(404, { error: "not found" });
+  };
+
+  const result = await app.runWorkflow({
+    backendUrl: "https://backend.example///",
+    ownerToken: "fixture-owner-token",
+    ownerId: "owner-browser",
+    file,
+    contentType: "video/quicktime",
+    durationMs: 61000,
+    platformIds: ["tiktok", "youtube_shorts"],
+    fetchImpl
+  });
+
+  assert.equal(result.job.job_id, "job-123");
+  assert.equal(result.delivery.full_text_output.summary, "Tight summary");
+  assert.equal(calls.length, 4);
+
+  const uploadSession = calls[0];
+  assert.equal(uploadSession.url, "https://backend.example/uploads");
+  assert.equal(uploadSession.options.method, "POST");
+  assert.equal(uploadSession.options.headers.Authorization, "Bearer fixture-owner-token");
+  const uploadBody = JSON.parse(uploadSession.options.body);
+  assert.deepEqual(uploadBody, {
+    owner_id: "owner-browser",
+    filename: "match-film.mov",
+    content_type: "video/quicktime",
+    byte_size: file.size,
+    duration_ms: 61000
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(uploadBody, "data"), false);
+
+  const directUpload = calls[1];
+  assert.equal(directUpload.url, "https://storage-upload.example/session-1");
+  assert.equal(directUpload.options.method, "PUT");
+  assert.deepEqual(directUpload.options.headers, { "Content-Type": "video/quicktime", "X-Goog-Upload-Command": "upload, finalize" });
+  assert.equal(Object.prototype.hasOwnProperty.call(directUpload.options.headers, "Authorization"), false);
+  assert.equal(directUpload.options.body, file);
+
+  const createJob = calls[2];
+  assert.equal(createJob.url, "https://backend.example/jobs");
+  const jobBody = JSON.parse(createJob.options.body);
+  assert.equal(jobBody.source_uri, "gs://grand-wizard-uploads/owner-browser/match-film.mov");
+  assert.deepEqual(jobBody.platform_ids, ["tiktok", "youtube_shorts"]);
+
+  assert.equal(calls[3].url, "https://backend.example/jobs/job-123/delivery");
+  assert.equal(calls[3].options.method, "GET");
+}
+
+async function testSafeErrorStages() {
+  const file = makeFile();
+  const base = {
+    backendUrl: "https://backend.example",
+    ownerToken: "fixture-owner-token",
+    ownerId: "owner-browser",
+    file,
+    contentType: "video/quicktime",
+    durationMs: 61000,
+    platformIds: ["tiktok"]
+  };
+
+  await rejectsStage("auth", () => app.runWorkflow(Object.assign({}, base, {
+    fetchImpl: async () => response(401, { error: "owner authentication required", message: "fixture-owner-token" })
+  })));
+
+  await rejectsStage("upload-session", () => app.runWorkflow(Object.assign({}, base, {
+    fetchImpl: async () => response(400, { error: "invalid request", message: "duration_ms must be positive" })
+  })));
+
+  await rejectsStage("direct-upload", () => app.runWorkflow(Object.assign({}, base, {
+    fetchImpl: async (url) => url.endsWith("/uploads")
+      ? response(201, { source_uri: "gs://bucket/raw.mov", filename: "raw.mov", content_type: "video/quicktime", upload: { method: "PUT", url: "https://storage.example/session", headers: {} } })
+      : response(500, { error: "signed url details should not be displayed" })
+  })));
+
+  await rejectsStage("job-create", () => app.runWorkflow(Object.assign({}, base, {
+    fetchImpl: async (url) => {
+      if (url.endsWith("/uploads")) {
+        return response(201, { source_uri: "gs://bucket/raw.mov", filename: "raw.mov", content_type: "video/quicktime", upload: { method: "PUT", url: "https://storage.example/session", headers: {} } });
+      }
+      if (url === "https://storage.example/session") {
+        return response(200);
+      }
+      return response(500, { error: "job processing failed" });
+    }
+  })));
+
+  await rejectsStage("delivery-fetch", () => app.runWorkflow(Object.assign({}, base, {
+    fetchImpl: async (url) => {
+      if (url.endsWith("/uploads")) {
+        return response(201, { source_uri: "gs://bucket/raw.mov", filename: "raw.mov", content_type: "video/quicktime", upload: { method: "PUT", url: "https://storage.example/session", headers: {} } });
+      }
+      if (url === "https://storage.example/session") {
+        return response(200);
+      }
+      if (url.endsWith("/jobs")) {
+        return response(201, { job_id: "job-500" });
+      }
+      return response(503, { error: "runtime configuration error", message: "delivery unavailable" });
+    }
+  })));
+}
+
+async function main() {
+  await testPayloadBuilders();
+  await testWorkflowContract();
+  await testSafeErrorStages();
+  console.log("web console contract smoke passed");
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
