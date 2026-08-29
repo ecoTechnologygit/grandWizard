@@ -12,6 +12,7 @@ initialize_app()
     region="us-central1",
     timeout_sec=300,
     memory=options.MemoryOption.MB_512,
+    invoker="public",
 )
 def api(req: https_fn.Request) -> https_fn.Response:
     response = route(req.method, req.path, headers=req.headers)
