@@ -1,0 +1,3 @@
+# gate run @ cf55d7f0 — 2026-08-29T07:15:01.776Z
+no gates configured in .omp/line/config.json — treated as pass
+
