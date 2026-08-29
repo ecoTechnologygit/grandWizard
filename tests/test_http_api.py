@@ -180,15 +180,48 @@ class JobHttpApiTests(unittest.TestCase):
             self.settings,
             body=json.dumps(upload_payload(data="not accepted through functions")),
         )
+        origin_body_attempt = route(
+            "POST",
+            "/uploads",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(upload_payload(origin="https://console.grand-wizard.test")),
+        )
 
         self.assertEqual(bad_json.status.value, 400)
         self.assertEqual(json.loads(bad_json.body), {"error": "invalid json"})
-        for response in (invalid_size, full_bytes_attempt):
+        for response in (invalid_size, full_bytes_attempt, origin_body_attempt):
             self.assertEqual(response.status.value, 400)
             payload = json.loads(response.body)
             self.assertEqual(payload["error"], "invalid request")
             self.assertNotIn("Traceback", response.body.decode())
             self.assertNotIn(OWNER_TOKEN, response.body.decode())
+
+    def test_unexpected_upload_session_failures_return_safe_payloads(self) -> None:
+        unsafe_token = "owner-upload-session-secret"
+        unsafe_upload_url = f"https://upload.test/raw.mp4?X-Goog-Signature={unsafe_token}"
+
+        class BrokenUploadSessionCreator:
+            def create_upload_session(self, request) -> object:
+                raise RuntimeError(f"Traceback: signed upload URL leaked: {unsafe_upload_url}")
+
+        response = route(
+            "POST",
+            "/uploads",
+            self.pipeline_factory,
+            {**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test"},
+            self.settings,
+            body=json.dumps(upload_payload()),
+            upload_session_factory=lambda: BrokenUploadSessionCreator(),
+        )
+
+        self.assertEqual(response.status.value, 500)
+        self.assertEqual(json.loads(response.body), {"error": "upload session creation failed"})
+        body_text = response.body.decode()
+        self.assertNotIn("Traceback", body_text)
+        self.assertNotIn(unsafe_upload_url, body_text)
+        self.assertNotIn(unsafe_token, body_text)
 
     def test_missing_job_routes_return_404_without_identifier_or_internal_detail(self) -> None:
         missing_state = route("GET", "/jobs/job-does-not-exist", self.pipeline_factory, AUTH_HEADERS, self.settings)
@@ -441,7 +474,7 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
         response = route(
             "POST",
             "/api/uploads",
-            headers=AUTH_HEADERS,
+            headers={**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test"},
             settings=settings,
             body=json.dumps(upload_payload(filename="../../Final Match.MOV", content_type="video/quicktime")),
             upload_session_factory=upload_factory,
@@ -459,8 +492,55 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
         self.assertEqual(session["upload"]["method"], "PUT")
         self.assertEqual(session["upload"]["url"], f"https://upload.test/{storage_path}")
         self.assertEqual(session["upload"]["headers"], {"Content-Type": "video/quicktime"})
-        self.assertEqual(blob.resumable_sessions, [{"content_type": "video/quicktime", "size": 524_288_000}])
+        self.assertNotIn("origin", session)
+        self.assertEqual(
+            blob.resumable_sessions,
+            [{"content_type": "video/quicktime", "size": 524_288_000, "origin": "https://console.grand-wizard.test"}],
+        )
         self.assertEqual(blob.data, b"")
+
+    def test_production_upload_session_omits_origin_when_header_is_missing_or_malformed(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_ENV": "production",
+                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                "FIREBASE_PROJECT_ID": "grand-wizard-test",
+                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+            }
+        )
+        header_cases = (
+            AUTH_HEADERS,
+            {**AUTH_HEADERS, "Origin": "null"},
+            {**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test/uploads?token=owner-secret"},
+            {**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test:bad-port"},
+            {**AUTH_HEADERS, "Origin": "https://owner:secret@console.grand-wizard.test"},
+        )
+
+        for headers in header_cases:
+            with self.subTest(origin=headers.get("Origin", "missing")):
+                bucket = RecordingBucket("grand-wizard-test.appspot.com")
+                upload_factory = upload_session_creator_factory(settings, storage_bucket_factory=lambda bucket_name: bucket)
+
+                response = route(
+                    "POST",
+                    "/api/uploads",
+                    headers=headers,
+                    settings=settings,
+                    body=json.dumps(upload_payload(filename="browser.mov", content_type="video/quicktime")),
+                    upload_session_factory=upload_factory,
+                )
+                session = json.loads(response.body)
+                storage_path = session["upload"]["storage_path"]
+                blob = bucket.blobs[storage_path]
+
+                self.assertEqual(response.status.value, 201)
+                self.assertEqual(blob.resumable_sessions, [{"content_type": "video/quicktime", "size": 524_288_000, "origin": None}])
+                body_text = response.body.decode()
+                bad_origin = headers.get("Origin")
+                if bad_origin:
+                    self.assertNotIn(bad_origin, body_text)
+                self.assertNotIn("owner-secret", body_text)
+                self.assertNotIn("owner:secret", body_text)
 
     def test_production_upload_session_configuration_failures_are_safe_503s(self) -> None:
         missing_bucket_settings = RuntimeSettings.from_env(
@@ -604,8 +684,13 @@ class RecordingBlob:
         self.data = b""
         self.resumable_sessions: list[dict[str, object]] = []
 
-    def create_resumable_upload_session(self, content_type: str, size: int | None = None) -> str:
-        self.resumable_sessions.append({"content_type": content_type, "size": size})
+    def create_resumable_upload_session(
+        self,
+        content_type: str,
+        size: int | None = None,
+        origin: str | None = None,
+    ) -> str:
+        self.resumable_sessions.append({"content_type": content_type, "size": size, "origin": origin})
         return f"https://upload.test/{self.name}"
 
     def upload_from_file(self, file_obj, content_type: str, rewind: bool) -> None:

@@ -68,6 +68,7 @@ class RawVideoUploadSessionRequest:
     content_type: str
     byte_size: int | None = None
     duration_ms: int | None = None
+    browser_origin: str | None = None
 
     def __post_init__(self) -> None:
         if not self.owner_id.strip():

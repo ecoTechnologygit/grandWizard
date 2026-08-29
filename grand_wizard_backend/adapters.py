@@ -145,10 +145,16 @@ class FirebaseRawVideoUploadSessionCreator:
                 raise UploadSessionConfigurationError(
                     "Firebase Storage bucket does not support resumable upload sessions"
                 )
+            session_kwargs: dict[str, object] = {"content_type": request.content_type, "size": request.byte_size}
+            if request.browser_origin is not None:
+                session_kwargs["origin"] = request.browser_origin
             try:
-                upload_url = create_session(content_type=request.content_type, size=request.byte_size)
+                upload_url = create_session(**session_kwargs)
             except TypeError:
-                upload_url = create_session(content_type=request.content_type)
+                fallback_kwargs: dict[str, object] = {"content_type": request.content_type}
+                if request.browser_origin is not None:
+                    fallback_kwargs["origin"] = request.browser_origin
+                upload_url = create_session(**fallback_kwargs)
         except UploadSessionConfigurationError:
             raise
         except Exception as exc:

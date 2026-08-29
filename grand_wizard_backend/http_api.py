@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
+import json
 from http import HTTPStatus
 from typing import Callable, Mapping
+from urllib.parse import urlsplit
 
 from .domain import ClipJobId, ClipJobState, PlatformId
 from .pipeline import (
@@ -75,7 +76,7 @@ def route(
 
     if normalized_method == "POST" and normalized_path == "/uploads":
         make_upload_session = upload_session_factory or _default_upload_session_factory(runtime_settings)
-        return _create_upload_session(make_upload_session, body)
+        return _create_upload_session(make_upload_session, headers, body)
 
     make_pipeline = pipeline_factory or _default_pipeline_factory(runtime_settings)
     if normalized_method == "POST" and normalized_path == "/jobs":
@@ -107,13 +108,14 @@ def is_owner_request(headers: Mapping[str, str] | None, settings: RuntimeSetting
 
 def _create_upload_session(
     upload_session_factory: Callable[[], RawVideoUploadSessionCreator],
+    headers: Mapping[str, str] | None,
     body: bytes | str | None,
 ) -> HttpJsonResponse:
     request_payload = _json_payload(body)
     if isinstance(request_payload, HttpJsonResponse):
         return request_payload
     try:
-        request = _upload_request_from_payload(request_payload)
+        request = _upload_request_from_payload(request_payload, _safe_browser_origin(_header_value(headers, "origin")))
         session = upload_session_factory().create_upload_session(request)
     except (RuntimeConfigurationError, UploadSessionConfigurationError) as exc:
         return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
@@ -196,7 +198,10 @@ def _create_request_from_payload(payload: Mapping[str, object]) -> ClipJobCreate
         platform_config_selection=_optional_text(payload, "platform_config_selection"),
     )
 
-def _upload_request_from_payload(payload: Mapping[str, object]) -> RawVideoUploadSessionRequest:
+def _upload_request_from_payload(
+    payload: Mapping[str, object],
+    browser_origin: str | None = None,
+) -> RawVideoUploadSessionRequest:
     allowed_fields = {"owner_id", "filename", "content_type", "byte_size", "duration_ms"}
     unknown_fields = sorted(str(key) for key in payload if key not in allowed_fields)
     if unknown_fields:
@@ -207,6 +212,7 @@ def _upload_request_from_payload(payload: Mapping[str, object]) -> RawVideoUploa
         content_type=_required_text(payload, "content_type"),
         byte_size=_optional_int(payload, "byte_size"),
         duration_ms=_optional_int(payload, "duration_ms"),
+        browser_origin=browser_origin,
     )
 
 
@@ -275,6 +281,27 @@ def _match_job_route(path: str) -> tuple[str | None, bool]:
     if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "delivery":
         return parts[1], True
     return None, False
+
+
+def _safe_browser_origin(value: str) -> str | None:
+    if not value or any(char in value for char in ("\r", "\n", "\t", " ")):
+        return None
+    try:
+        origin = urlsplit(value)
+        if origin.scheme not in {"http", "https"}:
+            return None
+        if not origin.netloc or not origin.hostname:
+            return None
+        if origin.username or origin.password:
+            return None
+        if origin.path or origin.query or origin.fragment:
+            return None
+        if "," in origin.netloc:
+            return None
+        origin.port
+    except ValueError:
+        return None
+    return value
 
 
 def _safe_message(exc: Exception) -> str:
