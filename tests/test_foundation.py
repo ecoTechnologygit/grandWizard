@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import importlib
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from threading import Thread
+import sys
 import unittest
+from unittest.mock import patch
+import types
 
 from grand_wizard_backend.adapters import (
     FirebaseAssetStore,
@@ -30,6 +34,84 @@ from grand_wizard_backend.platforms import PlatformRegistry
 from grand_wizard_backend.ports import NarrationRequest, TranscriptionRequest
 from grand_wizard_backend.http_api import route
 from grand_wizard_backend.server import make_handler
+from grand_wizard_backend.serialization import to_primitive
+from grand_wizard_backend.settings import RuntimeSettings
+
+
+class RuntimeSettingsTests(unittest.TestCase):
+    def test_defaults_with_no_env_keep_local_development_runnable(self) -> None:
+        settings = RuntimeSettings.from_env({})
+
+        self.assertEqual(settings.grand_wizard_env, "local")
+        self.assertEqual(settings.host, "127.0.0.1")
+        self.assertEqual(settings.port, 8080)
+        self.assertFalse(settings.owner_auth_configured)
+        self.assertFalse(settings.firebase_configured)
+        self.assertFalse(settings.openai_configured)
+        self.assertEqual(settings.openai_transcription_model, "whisper-1")
+        self.assertEqual(settings.openai_tts_model, "tts-1")
+        self.assertEqual(settings.openai_tts_voice, "alloy")
+
+    def test_cli_server_overrides_take_precedence_over_env_defaults(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_HOST": "env-host",
+                "GRAND_WIZARD_PORT": "7000",
+            }
+        ).with_server_overrides(host="cli-host", port=7001)
+
+        self.assertEqual(settings.host, "cli-host")
+        self.assertEqual(settings.port, 7001)
+
+    def test_explicit_env_parsing_supports_all_runtime_variables(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_ENV": "production",
+                "GRAND_WIZARD_HOST": "0.0.0.0",
+                "GRAND_WIZARD_PORT": "9090",
+                "GRAND_WIZARD_OWNER_TOKEN": "configured-test-token",
+                "FIREBASE_PROJECT_ID": "grand-wizard-test",
+                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+                "OPENAI_API_KEY": "configured-openai-key",
+                "OPENAI_TRANSCRIPTION_MODEL": "gpt-4o-mini-transcribe",
+                "OPENAI_TTS_MODEL": "gpt-4o-mini-tts",
+                "OPENAI_TTS_VOICE": "ash",
+            }
+        )
+
+        self.assertEqual(settings.grand_wizard_env, "production")
+        self.assertEqual(settings.host, "0.0.0.0")
+        self.assertEqual(settings.port, 9090)
+        self.assertTrue(settings.owner_auth_configured)
+        self.assertTrue(settings.firebase_configured)
+        self.assertTrue(settings.openai_configured)
+        self.assertEqual(settings.firebase_project_id, "grand-wizard-test")
+        self.assertEqual(settings.firebase_storage_bucket, "grand-wizard-test.appspot.com")
+        self.assertEqual(settings.openai_transcription_model, "gpt-4o-mini-transcribe")
+        self.assertEqual(settings.openai_tts_model, "gpt-4o-mini-tts")
+        self.assertEqual(settings.openai_tts_voice, "ash")
+
+    def test_health_and_safe_config_payloads_do_not_include_secrets(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_OWNER_TOKEN": "configured-test-token",
+                "OPENAI_API_KEY": "configured-openai-key",
+            }
+        )
+
+        payload_text = json.dumps(
+            {
+                "health": settings.health_payload(),
+                "config": settings.safe_config_payload(),
+                "serialized": to_primitive(settings),
+                "repr": repr(settings),
+            },
+            sort_keys=True,
+        )
+        self.assertNotIn("configured-test-token", payload_text)
+        self.assertNotIn("configured-openai-key", payload_text)
+        self.assertIn('"owner_auth_configured": true', payload_text)
+        self.assertIn('"api_key_configured": true', payload_text)
 
 
 class FoundationSmokeTests(unittest.TestCase):
@@ -113,7 +195,8 @@ class FoundationSmokeTests(unittest.TestCase):
 
 
     def test_http_backend_serves_health_and_sample_job_without_credentials(self) -> None:
-        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler())
+        settings = RuntimeSettings.from_env({})
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(settings=settings))
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -121,7 +204,7 @@ class FoundationSmokeTests(unittest.TestCase):
             connection.request("GET", "/health")
             response = connection.getresponse()
             self.assertEqual(response.status, 200)
-            self.assertEqual(json.loads(response.read()), {"ok": True, "service": "grand-wizard-backend"})
+            self.assertEqual(json.loads(response.read()), settings.health_payload())
 
             connection.request("POST", "/jobs/sample")
             response = connection.getresponse()
@@ -134,14 +217,122 @@ class FoundationSmokeTests(unittest.TestCase):
             server.server_close()
 
     def test_shared_http_router_supports_firebase_function_paths_and_cors(self) -> None:
-        health = route("GET", "/api/health")
+        settings = RuntimeSettings.from_env({})
+        health = route("GET", "/api/health", settings=settings)
         self.assertEqual(health.status.value, 200)
-        self.assertEqual(json.loads(health.body), {"ok": True, "service": "grand-wizard-backend"})
+        self.assertEqual(json.loads(health.body), settings.health_payload())
         self.assertEqual(health.headers["Access-Control-Allow-Origin"], "*")
 
-        preflight = route("OPTIONS", "/api/jobs/sample")
+        preflight = route("OPTIONS", "/api/jobs/sample", settings=settings)
         self.assertEqual(preflight.status.value, 204)
         self.assertEqual(preflight.headers["Access-Control-Allow-Methods"], "GET,POST,OPTIONS")
+
+    def test_sample_job_requires_owner_auth_when_token_configured(self) -> None:
+        settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"})
+
+        response = route("POST", "/jobs/sample", settings=settings)
+
+        self.assertEqual(response.status.value, 401)
+        body = response.body.decode()
+        self.assertIn("owner authentication required", body)
+        self.assertNotIn("configured-test-token", body)
+
+    def test_sample_job_accepts_bearer_and_owner_token_header(self) -> None:
+        settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"})
+
+        bearer = route(
+            "POST",
+            "/jobs/sample",
+            headers={"Authorization": "Bearer configured-test-token"},
+            settings=settings,
+        )
+        header = route(
+            "POST",
+            "/jobs/sample",
+            headers={"X-Grand-Wizard-Owner-Token": "configured-test-token"},
+            settings=settings,
+        )
+
+        self.assertEqual(bearer.status.value, 201)
+        self.assertEqual(header.status.value, 201)
+        self.assertEqual(json.loads(bearer.body)["state"], ClipJobState.DELIVERED.value)
+        self.assertEqual(json.loads(header.body)["state"], ClipJobState.DELIVERED.value)
+
+    def test_local_server_auth_behavior_matches_shared_router(self) -> None:
+        settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"})
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(settings=settings))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+            connection.request("POST", "/jobs/sample")
+            server_response = connection.getresponse()
+            server_payload = server_response.read()
+
+            router_response = route("POST", "/jobs/sample", settings=settings)
+
+            self.assertEqual(server_response.status, router_response.status.value)
+            self.assertEqual(server_payload, router_response.body)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class FirebaseEntrypointTests(unittest.TestCase):
+    def test_firebase_function_entrypoint_loads_and_uses_shared_router_auth(self) -> None:
+        initialized = []
+
+        class FakeResponse:
+            def __init__(self, body: bytes, status: int, headers: dict[str, str]) -> None:
+                self.body = body
+                self.status = status
+                self.headers = headers
+
+        firebase_admin = types.ModuleType("firebase_admin")
+        firebase_admin.initialize_app = lambda: initialized.append(True)
+
+        firebase_functions = types.ModuleType("firebase_functions")
+        firebase_functions.options = types.SimpleNamespace(
+            MemoryOption=types.SimpleNamespace(MB_512="512MiB")
+        )
+        firebase_functions.https_fn = types.SimpleNamespace(
+            Request=object,
+            Response=FakeResponse,
+            on_request=lambda **_: lambda handler: handler,
+        )
+
+        previous_main = sys.modules.pop("main", None)
+        module_names = ("firebase_admin", "firebase_functions")
+        previous_modules = {name: sys.modules.get(name) for name in module_names}
+        try:
+            sys.modules["firebase_admin"] = firebase_admin
+            sys.modules["firebase_functions"] = firebase_functions
+            with patch.dict("os.environ", {"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"}, clear=True):
+                main_module = importlib.import_module("main")
+
+                rejected = main_module.api(types.SimpleNamespace(method="POST", path="/jobs/sample", headers={}))
+                accepted = main_module.api(
+                    types.SimpleNamespace(
+                        method="POST",
+                        path="/jobs/sample",
+                        headers={"Authorization": "Bearer configured-test-token"},
+                    )
+                )
+
+            self.assertTrue(initialized)
+            self.assertEqual(rejected.status, 401)
+            self.assertEqual(accepted.status, 201)
+            self.assertEqual(json.loads(accepted.body)["state"], ClipJobState.DELIVERED.value)
+        finally:
+            sys.modules.pop("main", None)
+            if previous_main is not None:
+                sys.modules["main"] = previous_main
+            for name, module in previous_modules.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+
 
 class FirebaseBoundaryTests(unittest.TestCase):
     def test_firestore_boundary_saves_serialized_job_and_decodes_loaded_snapshot(self) -> None:

@@ -8,7 +8,7 @@ requires-python = ">=3.11"
 grand-wizard-backend = "grand_wizard_backend.__main__:main"
 
 [tool.grand-wizard.commands]
-dev = "python3 -m grand_wizard_backend --host 127.0.0.1 --port 8080"
+dev = "python3 -m grand_wizard_backend"
 test = "python3 -m unittest discover -s tests"
 smoke = "python3 -m grand_wizard_backend --smoke"
 emulate = "firebase emulators:start --only functions --project demo-grand-wizard"

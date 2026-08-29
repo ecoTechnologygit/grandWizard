@@ -1,7 +1,7 @@
 .PHONY: dev test smoke emulate deploy
 
 dev:
-	python3 -m grand_wizard_backend --host 127.0.0.1 --port 8080
+	python3 -m grand_wizard_backend
 
 test:
 	python3 -m unittest discover -s tests

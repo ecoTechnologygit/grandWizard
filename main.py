@@ -14,7 +14,7 @@ initialize_app()
     memory=options.MemoryOption.MB_512,
 )
 def api(req: https_fn.Request) -> https_fn.Response:
-    response = route(req.method, req.path)
+    response = route(req.method, req.path, headers=req.headers)
     return https_fn.Response(
         response.body,
         status=response.status.value,
