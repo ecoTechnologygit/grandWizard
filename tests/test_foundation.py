@@ -323,6 +323,11 @@ class FoundationSmokeTests(unittest.TestCase):
         self.assertEqual(result.state, ClipJobState.NARRATION_ATTACHED)
         self.assertEqual(len(result.rendered_clips), 3)
 
+        clips_rendered = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=())
+        resumed = pipeline._render_and_attach_narration(clips_rendered, record_clips_rendered=False)
+        self.assertEqual(resumed.state, ClipJobState.NARRATION_ATTACHED)
+        self.assertEqual(len(resumed.rendered_clips), 3)
+
     def test_domain_rejects_invalid_timestamp_ranges_and_state_skips(self) -> None:
         with self.assertRaises(ValueError):
             TimestampRange(100, 100)

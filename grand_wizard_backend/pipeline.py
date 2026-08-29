@@ -120,7 +120,7 @@ class ClipPipeline:
             elif job.state is ClipJobState.HIGHLIGHTS_SELECTED:
                 job = self._render_and_attach_narration(job)
             elif job.state is ClipJobState.CLIPS_RENDERED:
-                job = self._render_and_attach_narration(job)
+                job = self._render_and_attach_narration(job, record_clips_rendered=False)
             elif job.state is ClipJobState.NARRATION_ATTACHED:
                 text_result = self._components.text_generator.generate(
                     TextGenerationRequest(
@@ -170,8 +170,8 @@ class ClipPipeline:
             transcript_segments=transcription_result.segments,
         )
 
-    def _render_and_attach_narration(self, job: ClipJob) -> ClipJob:
-        rendered_job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=())
+    def _render_and_attach_narration(self, job: ClipJob, *, record_clips_rendered: bool = True) -> ClipJob:
+        rendered_job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=()) if record_clips_rendered else job
         if not job.highlights:
             return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=())
 
