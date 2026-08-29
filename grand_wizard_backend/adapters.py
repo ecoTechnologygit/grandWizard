@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+from threading import Lock
 import tempfile
 from dataclasses import replace
 from io import BytesIO
@@ -260,26 +261,28 @@ class FirebaseStorageMediaSourceLoader:
         self._configured_bucket = configured_bucket.strip()
         self._temp_dir = Path(temp_dir or tempfile.gettempdir())
         self._loaded_paths: dict[tuple[str, str], str] = {}
+        self._load_lock = Lock()
 
     def load_source(self, request: MediaSourceLoadRequest) -> LoadedMediaSource:
         bucket_name, blob_name = self._validated_blob_name(request)
         cache_key = (bucket_name, blob_name)
-        cached = self._loaded_paths.get(cache_key)
-        if cached and Path(cached).is_file():
-            return LoadedMediaSource(source=request.source, local_path=cached)
+        with self._load_lock:
+            cached = self._loaded_paths.get(cache_key)
+            if cached and Path(cached).is_file():
+                return LoadedMediaSource(source=request.source, local_path=cached)
 
-        source_dir = self._temp_dir / "grand-wizard" / request.job_id.value / "source"
-        source_dir.mkdir(parents=True, exist_ok=True)
-        local_path = source_dir / _safe_filename(request.source.filename)
-        blob = self._storage_bucket.blob(blob_name)
-        download = getattr(blob, "download_to_filename", None)
-        if not callable(download):
-            raise ValueError("Firebase Storage blob does not support source downloads")
-        download(str(local_path))
-        if not local_path.is_file() or local_path.stat().st_size <= 0:
-            raise ValueError("downloaded source video is empty")
-        self._loaded_paths[cache_key] = str(local_path)
-        return LoadedMediaSource(source=request.source, local_path=str(local_path))
+            source_dir = self._temp_dir / "grand-wizard" / request.job_id.value / "source"
+            source_dir.mkdir(parents=True, exist_ok=True)
+            local_path = source_dir / _safe_filename(request.source.filename)
+            blob = self._storage_bucket.blob(blob_name)
+            download = getattr(blob, "download_to_filename", None)
+            if not callable(download):
+                raise ValueError("Firebase Storage blob does not support source downloads")
+            download(str(local_path))
+            if not local_path.is_file() or local_path.stat().st_size <= 0:
+                raise ValueError("downloaded source video is empty")
+            self._loaded_paths[cache_key] = str(local_path)
+            return LoadedMediaSource(source=request.source, local_path=str(local_path))
 
     def _validated_blob_name(self, request: MediaSourceLoadRequest) -> tuple[str, str]:
         source = request.source
@@ -323,6 +326,7 @@ class FfmpegMediaProcessor:
         self._runner = runner or self._run_ffmpeg
         self._audio_sample_rate_hz = audio_sample_rate_hz
         self._rendered_paths: dict[MediaAssetId, str] = {}
+        self._rendered_paths_lock = Lock()
 
     def extract_audio(self, request: AudioExtractionRequest) -> AudioExtractionResult:
         if request.batch_duration_ms <= 0:
@@ -402,7 +406,8 @@ class FfmpegMediaProcessor:
         self._runner(args)
         _require_non_empty_file(output_path, "rendered clip")
         uri = self._asset_store.put_file(asset_id, "video/mp4", str(output_path))
-        self._rendered_paths[asset_id] = str(output_path)
+        with self._rendered_paths_lock:
+            self._rendered_paths[asset_id] = str(output_path)
         return RenderedClipAsset(
             asset_id=asset_id,
             highlight_id=request.highlight.highlight_id,
@@ -423,7 +428,9 @@ class FfmpegMediaProcessor:
         output_dir = self._job_temp_dir(request.job_id, "narrated")
         asset_id = MediaAssetId(f"{request.clip.asset_id.value}-narrated")
         output_path = output_dir / _temp_asset_filename(asset_id, ".mp4")
-        clip_path = self._rendered_paths.get(request.clip.asset_id) or _file_uri_path(request.clip.uri)
+        with self._rendered_paths_lock:
+            clip_path = self._rendered_paths.get(request.clip.asset_id)
+        clip_path = clip_path or _file_uri_path(request.clip.uri)
         if clip_path is None:
             raise ValueError("rendered clip must be materialized locally before narration muxing")
         args = (

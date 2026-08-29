@@ -214,6 +214,115 @@ class FoundationSmokeTests(unittest.TestCase):
         self.assertEqual(output[PlatformId("threads")].headline, "")
         self.assertLessEqual(len(output[PlatformId("threads")].caption), 180)
 
+    def test_clip_asset_stage_renders_highlights_concurrently(self) -> None:
+        from threading import Barrier
+        from grand_wizard_backend.domain import (
+            ClipJob,
+            ClipJobId,
+            MediaSource,
+            MediaSourceId,
+            RenderedClipAsset,
+            TranscriptSegment,
+        )
+        from grand_wizard_backend.pipeline import ClipPipeline, PipelineComponents
+        from grand_wizard_backend.ports import (
+            AttachNarrationRequest,
+            ClipRenderRequest,
+            DeliveryManifest,
+            FullTextOutputArtifact,
+            HighlightSelectionRequest,
+            HighlightSelectionResult,
+            NarrationResult,
+            TextGenerationRequest,
+            TextGenerationResult,
+            TranscriptionResult,
+        )
+
+        class BarrierMediaProcessor:
+            def __init__(self) -> None:
+                self.render_barrier = Barrier(3, timeout=1)
+
+            def extract_audio(self, request):
+                raise AssertionError("extract_audio is not used by this test")
+
+            def render_clip(self, request: ClipRenderRequest) -> RenderedClipAsset:
+                self.render_barrier.wait()
+                return RenderedClipAsset(
+                    asset_id=MediaAssetId(f"{request.highlight.highlight_id.value}-clip"),
+                    highlight_id=request.highlight.highlight_id,
+                    source_range=request.highlight.source_range,
+                    uri="local://clip",
+                    filename=f"{request.highlight.highlight_id.value}.mp4",
+                    content_type="video/mp4",
+                    byte_size=1,
+                    video_codec="h264",
+                    audio_codec="aac",
+                )
+
+            def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
+                return RenderedClipAsset(
+                    asset_id=MediaAssetId(f"{request.clip.asset_id.value}-narrated"),
+                    highlight_id=request.clip.highlight_id,
+                    source_range=request.clip.source_range,
+                    uri="local://clip-narrated",
+                    filename=request.clip.filename.replace(".mp4", "-narrated.mp4"),
+                    content_type="video/mp4",
+                    byte_size=2,
+                    video_codec="h264",
+                    audio_codec="aac+narration",
+                    narration_asset_id=request.narration.asset_id,
+                )
+
+        class BarrierNarrator:
+            def synthesize(self, request: NarrationRequest) -> NarrationResult:
+                return NarrationResult(
+                    asset_id=MediaAssetId(f"{request.highlight.highlight_id.value}-tts"),
+                    uri="local://tts",
+                    source_range=request.highlight.source_range,
+                    script=request.script,
+                )
+
+        media_processor = BarrierMediaProcessor()
+        pipeline = ClipPipeline(
+            PipelineComponents(
+                job_store=LocalAssetStore(),  # unused by the private method under test
+                asset_store=LocalAssetStore(),
+                media_processor=media_processor,
+                transcriber=object(),
+                highlight_selector=object(),
+                narrator=BarrierNarrator(),
+                text_generator=object(),
+                delivery=object(),
+                platform_registry=PlatformRegistry.from_configs((PlatformTextConfig(PlatformId("tiktok"), "TikTok", "Write short copy.", 120, True, "1 tag"),)),
+            )
+        )
+        source = MediaSource(MediaSourceId("source"), "file://source.mp4", "source.mp4", 30_000, "video/mp4")
+        highlights = tuple(
+            HighlightRange(
+                highlight_id=HighlightId(f"highlight-{index}"),
+                source_range=TimestampRange(index * 1_000, index * 1_000 + 500),
+                title=f"Highlight {index}",
+                reason="Test parallel render",
+                source_segment_ids=(TranscriptSegmentId("seg-01"),),
+            )
+            for index in range(3)
+        )
+        job = ClipJob(ClipJobId("job-parallel"), owner_id="owner", source=source).transition(ClipJobState.VIDEO_INGESTED)
+        job = job.transition(
+            ClipJobState.AUDIO_EXTRACTED,
+            audio_batches=(AudioBatch(MediaAssetId("batch"), TimestampRange(0, 30_000), "local://audio", 16_000),),
+        )
+        job = job.transition(
+            ClipJobState.TRANSCRIBED,
+            transcript_segments=(TranscriptSegment(TranscriptSegmentId("seg-01"), TimestampRange(0, 30_000), "text", 1.0),),
+        )
+        job = job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlights)
+
+        result = pipeline._render_and_attach_narration(job)
+
+        self.assertEqual(result.state, ClipJobState.NARRATION_ATTACHED)
+        self.assertEqual(len(result.rendered_clips), 3)
+
     def test_domain_rejects_invalid_timestamp_ranges_and_state_skips(self) -> None:
         with self.assertRaises(ValueError):
             TimestampRange(100, 100)

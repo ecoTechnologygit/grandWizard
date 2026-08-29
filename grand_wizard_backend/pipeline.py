@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Callable
 
@@ -73,6 +74,8 @@ _OPENAI_CLIENT_CONSTRUCTION_ERROR = (
     "OpenAI client could not be constructed from production configuration; "
     "verify OPENAI_API_KEY and OpenAI SDK installation"
 )
+
+_CLIP_ASSET_WORKER_LIMIT = 3
 
 
 class ClipPipeline:
@@ -168,8 +171,12 @@ class ClipPipeline:
         )
 
     def _render_and_attach_narration(self, job: ClipJob) -> ClipJob:
-        clips = tuple(
-            self._components.media_processor.render_clip(
+        rendered_job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=())
+        if not job.highlights:
+            return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=())
+
+        def render_attach(highlight: HighlightRange) -> RenderedClipAsset:
+            clip = self._components.media_processor.render_clip(
                 ClipRenderRequest(
                     job_id=job.job_id,
                     owner_id=job.owner_id,
@@ -177,10 +184,11 @@ class ClipPipeline:
                     highlight=highlight,
                 )
             )
-            for highlight in job.highlights
-        )
-        rendered_job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=clips)
-        narrated_clips = tuple(self._attach_narration(rendered_job, clip) for clip in rendered_job.rendered_clips)
+            return self._attach_narration(rendered_job, clip)
+
+        worker_count = min(_CLIP_ASSET_WORKER_LIMIT, len(job.highlights))
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            narrated_clips = tuple(executor.map(render_attach, job.highlights))
         return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=narrated_clips)
 
     def _attach_narration(self, job: ClipJob, clip: RenderedClipAsset) -> RenderedClipAsset:
