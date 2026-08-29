@@ -8,17 +8,19 @@ findings for the largest product gaps.
 
 ## North star
 
-Ingest a long video from the owner’s iPhone or home network, extract and
-transcribe the audio reliably, identify the moments worth posting, cut the source
-video to those timestamped highlights, add narration when configured, and return
-clips plus text that are ready to download and publish. The system should feel
-like a dependable private production tool: clear job state, recoverable failures,
-repeatable output, and no manual timestamp hunting.
+Ingest a long video from the owner’s browser, iPhone TestFlight app, or private
+home-network path into a Firebase-hosted backend that does not depend on the
+owner’s computer staying online. The service should extract and transcribe audio,
+identify the moments worth posting, cut the source video to those timestamped
+highlights, add narration when configured, and return clips plus text that are
+ready to download and publish. The system should feel like a dependable private
+production tool: clear job state, recoverable failures, repeatable output, and no
+manual timestamp hunting.
 
 ## Primary workflow
 
-1. **Ingest video** — accept large video uploads from the private iPhone
-   TestFlight app and home-network access path.
+1. **Ingest video** — accept large video uploads from the private browser app,
+   iPhone TestFlight app, and owner-only home-network access path.
 2. **Extract audio** — process the full audio or deterministic batches when the
    source is too large for a single transcription pass.
 3. **Transcribe with Whisper** — use OpenAI Whisper-compatible transcription and
@@ -43,8 +45,8 @@ repeatable output, and no manual timestamp hunting.
 3. **Platform-extensible copy** — each posting platform has its own prompt/config
    for highlight text; adding a new platform must not require rewriting the core
    pipeline.
-4. **Private owner-first access** — Firebase-backed state and storage serve the
-   owner’s home-network workflow and single-phone TestFlight app before any
+4. **Private cloud-first access** — Firebase-backed Functions, state, and storage
+   serve the owner’s browser workflow and single-phone TestFlight app before any
    public multi-user SaaS assumptions.
 5. **Maintainer clarity** — media pipeline stages, job state transitions, data
    contracts, and failure modes are named plainly and covered by deterministic
