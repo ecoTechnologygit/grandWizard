@@ -1,0 +1,299 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from enum import Enum
+from typing import Mapping
+
+
+class ClipJobState(str, Enum):
+    CREATED = "created"
+    VIDEO_INGESTED = "video_ingested"
+    AUDIO_EXTRACTED = "audio_extracted"
+    TRANSCRIBED = "transcribed"
+    HIGHLIGHTS_SELECTED = "highlights_selected"
+    CLIPS_RENDERED = "clips_rendered"
+    NARRATION_ATTACHED = "narration_attached"
+    TEXT_OUTPUTS_GENERATED = "text_outputs_generated"
+    DELIVERED = "delivered"
+    FAILED = "failed"
+
+
+WORKFLOW_STATES: tuple[ClipJobState, ...] = (
+    ClipJobState.CREATED,
+    ClipJobState.VIDEO_INGESTED,
+    ClipJobState.AUDIO_EXTRACTED,
+    ClipJobState.TRANSCRIBED,
+    ClipJobState.HIGHLIGHTS_SELECTED,
+    ClipJobState.CLIPS_RENDERED,
+    ClipJobState.NARRATION_ATTACHED,
+    ClipJobState.TEXT_OUTPUTS_GENERATED,
+    ClipJobState.DELIVERED,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Identifier:
+    value: str
+
+    def __post_init__(self) -> None:
+        if not self.value or not self.value.strip():
+            raise ValueError(f"{type(self).__name__} cannot be blank")
+
+    def __str__(self) -> str:
+        return self.value
+
+
+@dataclass(frozen=True, slots=True)
+class MediaAssetId(_Identifier):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class MediaSourceId(_Identifier):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class ClipJobId(_Identifier):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptSegmentId(_Identifier):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class HighlightId(_Identifier):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformId(_Identifier):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class TimestampRange:
+    start_ms: int
+    end_ms: int
+
+    def __post_init__(self) -> None:
+        if self.start_ms < 0:
+            raise ValueError("start_ms must be non-negative")
+        if self.end_ms <= self.start_ms:
+            raise ValueError("end_ms must be after start_ms")
+
+    @property
+    def duration_ms(self) -> int:
+        return self.end_ms - self.start_ms
+
+    def contains(self, other: "TimestampRange") -> bool:
+        return self.start_ms <= other.start_ms and other.end_ms <= self.end_ms
+
+
+@dataclass(frozen=True, slots=True)
+class MediaSource:
+    source_id: MediaSourceId
+    original_uri: str
+    filename: str
+    duration_ms: int
+    content_type: str
+
+    def __post_init__(self) -> None:
+        if self.duration_ms <= 0:
+            raise ValueError("duration_ms must be positive")
+        if not self.original_uri:
+            raise ValueError("original_uri is required")
+        if not self.filename:
+            raise ValueError("filename is required")
+
+    @property
+    def range(self) -> TimestampRange:
+        return TimestampRange(0, self.duration_ms)
+
+
+@dataclass(frozen=True, slots=True)
+class AudioBatch:
+    asset_id: MediaAssetId
+    source_range: TimestampRange
+    uri: str
+    sample_rate_hz: int
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptSegment:
+    segment_id: TranscriptSegmentId
+    source_range: TimestampRange
+    text: str
+    confidence: float
+
+    def __post_init__(self) -> None:
+        if not self.text.strip():
+            raise ValueError("transcript text cannot be blank")
+        if not 0 <= self.confidence <= 1:
+            raise ValueError("confidence must be between 0 and 1")
+
+
+@dataclass(frozen=True, slots=True)
+class HighlightRange:
+    highlight_id: HighlightId
+    source_range: TimestampRange
+    title: str
+    reason: str
+    source_segment_ids: tuple[TranscriptSegmentId, ...]
+
+    def __post_init__(self) -> None:
+        if not self.title.strip():
+            raise ValueError("highlight title cannot be blank")
+        if not self.reason.strip():
+            raise ValueError("highlight reason cannot be blank")
+        if not self.source_segment_ids:
+            raise ValueError("highlight must reference transcript segments")
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedClipAsset:
+    asset_id: MediaAssetId
+    highlight_id: HighlightId
+    source_range: TimestampRange
+    uri: str
+    filename: str
+    content_type: str
+    byte_size: int
+    video_codec: str
+    audio_codec: str
+    narration_asset_id: MediaAssetId | None = None
+
+    def __post_init__(self) -> None:
+        if self.byte_size <= 0:
+            raise ValueError("byte_size must be positive")
+        if not self.uri:
+            raise ValueError("rendered clip uri is required")
+        if not self.filename:
+            raise ValueError("rendered clip filename is required")
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformTextConfig:
+    platform_id: PlatformId
+    display_name: str
+    prompt_description: str
+    max_caption_chars: int
+    headline_required: bool
+    hashtag_style: str
+
+    def __post_init__(self) -> None:
+        if not self.display_name.strip():
+            raise ValueError("display_name cannot be blank")
+        if not self.prompt_description.strip():
+            raise ValueError("prompt_description cannot be blank")
+        if self.max_caption_chars <= 0:
+            raise ValueError("max_caption_chars must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class FullTextOutputArtifact:
+    asset_id: MediaAssetId
+    uri: str
+    transcript_text: str
+    summary: str
+    segment_count: int
+
+    def __post_init__(self) -> None:
+        if self.segment_count <= 0:
+            raise ValueError("segment_count must be positive")
+        if not self.transcript_text.strip():
+            raise ValueError("transcript_text cannot be blank")
+        if not self.summary.strip():
+            raise ValueError("summary cannot be blank")
+
+
+@dataclass(frozen=True, slots=True)
+class PlatformHighlightText:
+    platform_id: PlatformId
+    headline: str
+    caption: str
+    tags: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.caption.strip():
+            raise ValueError("caption cannot be blank")
+
+
+@dataclass(frozen=True, slots=True)
+class HighlightTextOutputArtifact:
+    highlight_id: HighlightId
+    by_platform: Mapping[PlatformId, PlatformHighlightText]
+
+    def __post_init__(self) -> None:
+        if not self.by_platform:
+            raise ValueError("highlight text must include at least one platform")
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveryManifest:
+    clip_assets: tuple[RenderedClipAsset, ...]
+    full_text_output: FullTextOutputArtifact
+    highlight_text_outputs: tuple[HighlightTextOutputArtifact, ...]
+
+    def __post_init__(self) -> None:
+        if not self.clip_assets:
+            raise ValueError("delivery requires rendered clip assets")
+        if not self.highlight_text_outputs:
+            raise ValueError("delivery requires highlight text outputs")
+
+
+@dataclass(frozen=True, slots=True)
+class JobStateEvent:
+    state: ClipJobState
+    step: int
+
+
+@dataclass(frozen=True, slots=True)
+class ClipJob:
+    job_id: ClipJobId
+    owner_id: str
+    source: MediaSource
+    state: ClipJobState = ClipJobState.CREATED
+    state_history: tuple[JobStateEvent, ...] = (JobStateEvent(ClipJobState.CREATED, 0),)
+    audio_batches: tuple[AudioBatch, ...] = ()
+    transcript_segments: tuple[TranscriptSegment, ...] = ()
+    highlights: tuple[HighlightRange, ...] = ()
+    rendered_clips: tuple[RenderedClipAsset, ...] = ()
+    full_text_output: FullTextOutputArtifact | None = None
+    highlight_text_outputs: tuple[HighlightTextOutputArtifact, ...] = ()
+    delivery: DeliveryManifest | None = None
+    failure_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.owner_id.strip():
+            raise ValueError("owner_id cannot be blank")
+        if self.state_history[-1].state != self.state:
+            raise ValueError("state_history must end at the current state")
+        if self.state is ClipJobState.FAILED and not self.failure_reason:
+            raise ValueError("failed jobs require failure_reason")
+
+    def transition(self, state: ClipJobState, **changes: object) -> "ClipJob":
+        if self.state is ClipJobState.FAILED:
+            raise ValueError("failed jobs cannot transition")
+        if self.state is ClipJobState.DELIVERED:
+            raise ValueError("delivered jobs cannot transition")
+        if state is not ClipJobState.FAILED:
+            current_index = WORKFLOW_STATES.index(self.state)
+            expected = WORKFLOW_STATES[current_index + 1]
+            if state is not expected:
+                raise ValueError(f"invalid transition {self.state.value} -> {state.value}; expected {expected.value}")
+        next_event = JobStateEvent(state, self.state_history[-1].step + 1)
+        return replace(self, state=state, state_history=(*self.state_history, next_event), **changes)
+
+    def fail(self, reason: str) -> "ClipJob":
+        if not reason.strip():
+            raise ValueError("failure reason cannot be blank")
+        next_event = JobStateEvent(ClipJobState.FAILED, self.state_history[-1].step + 1)
+        return replace(
+            self,
+            state=ClipJobState.FAILED,
+            state_history=(*self.state_history, next_event),
+            failure_reason=reason,
+        )

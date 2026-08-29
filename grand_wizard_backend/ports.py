@@ -1,0 +1,157 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Protocol
+
+from .domain import (
+    AudioBatch,
+    ClipJob,
+    ClipJobId,
+    DeliveryManifest,
+    FullTextOutputArtifact,
+    HighlightRange,
+    HighlightTextOutputArtifact,
+    MediaAssetId,
+    MediaSource,
+    PlatformTextConfig,
+    RenderedClipAsset,
+    TimestampRange,
+    TranscriptSegment,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class VideoIngestRequest:
+    owner_id: str
+    source_uri: str
+    filename: str
+    duration_ms: int
+    content_type: str = "video/mp4"
+
+
+@dataclass(frozen=True, slots=True)
+class AudioExtractionRequest:
+    job_id: ClipJobId
+    source: MediaSource
+    batch_duration_ms: int = 30_000
+
+
+@dataclass(frozen=True, slots=True)
+class AudioExtractionResult:
+    batches: tuple[AudioBatch, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptionRequest:
+    job_id: ClipJobId
+    audio_batches: tuple[AudioBatch, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TranscriptionResult:
+    segments: tuple[TranscriptSegment, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HighlightSelectionRequest:
+    job_id: ClipJobId
+    source: MediaSource
+    transcript_segments: tuple[TranscriptSegment, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HighlightSelectionResult:
+    highlights: tuple[HighlightRange, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ClipRenderRequest:
+    job_id: ClipJobId
+    source: MediaSource
+    highlight: HighlightRange
+
+
+@dataclass(frozen=True, slots=True)
+class NarrationRequest:
+    job_id: ClipJobId
+    highlight: HighlightRange
+    script: str
+
+
+@dataclass(frozen=True, slots=True)
+class NarrationResult:
+    asset_id: MediaAssetId
+    uri: str
+    source_range: TimestampRange
+    script: str
+
+
+@dataclass(frozen=True, slots=True)
+class AttachNarrationRequest:
+    job_id: ClipJobId
+    clip: RenderedClipAsset
+    narration: NarrationResult
+
+
+@dataclass(frozen=True, slots=True)
+class TextGenerationRequest:
+    job_id: ClipJobId
+    source: MediaSource
+    transcript_segments: tuple[TranscriptSegment, ...]
+    highlights: tuple[HighlightRange, ...]
+    platform_configs: tuple[PlatformTextConfig, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class TextGenerationResult:
+    full_text_output: FullTextOutputArtifact
+    highlight_text_outputs: tuple[HighlightTextOutputArtifact, ...]
+
+
+class JobStateStore(Protocol):
+    def save(self, job: ClipJob) -> None:
+        """Persist the complete job state."""
+
+    def get(self, job_id: ClipJobId) -> ClipJob:
+        """Load the latest complete job state."""
+
+
+class AssetStore(Protocol):
+    def put_bytes(self, asset_id: MediaAssetId, content_type: str, data: bytes) -> str:
+        """Persist asset bytes and return a delivery URI."""
+
+
+class MediaProcessor(Protocol):
+    def extract_audio(self, request: AudioExtractionRequest) -> AudioExtractionResult:
+        """Extract source audio into timestamp-preserving batches."""
+
+    def render_clip(self, request: ClipRenderRequest) -> RenderedClipAsset:
+        """Cut one highlight clip from the original media source."""
+
+    def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
+        """Attach narration while preserving source highlight metadata."""
+
+
+class TranscriptionService(Protocol):
+    def transcribe(self, request: TranscriptionRequest) -> TranscriptionResult:
+        """Transcribe audio batches and preserve source timestamps."""
+
+
+class HighlightSelector(Protocol):
+    def select(self, request: HighlightSelectionRequest) -> HighlightSelectionResult:
+        """Choose timestamped highlights from transcript/audio context."""
+
+
+class NarrationService(Protocol):
+    def synthesize(self, request: NarrationRequest) -> NarrationResult:
+        """Create narration audio for a highlight."""
+
+
+class TextGenerationService(Protocol):
+    def generate(self, request: TextGenerationRequest) -> TextGenerationResult:
+        """Generate full-text and platform-specific highlight text artifacts."""
+
+
+class DeliveryService(Protocol):
+    def deliver(self, job: ClipJob) -> DeliveryManifest:
+        """Expose rendered clips and text artifacts for the owner."""

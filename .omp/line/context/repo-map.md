@@ -3,4 +3,13 @@
 Entry points, key modules, where things live. Orchestrator: fill this on first run,
 refresh when structure shifts. Keep under ~150 lines.
 
-- (not mapped yet)
+- `Makefile` — root commands: `make dev` starts the local backend, `make test` runs focused deterministic tests, `make smoke` runs the local end-to-end pipeline once.
+- `pyproject.toml` — project metadata and discoverable command strings for dev/test/smoke.
+- `grand_wizard_backend/domain.py` — typed media/job/transcript/highlight/rendered-asset/platform-text/delivery contracts and workflow states.
+- `grand_wizard_backend/ports.py` — concrete request/response types plus ports for Firebase state/storage, media processing, transcription, narration, text generation, and delivery.
+- `grand_wizard_backend/adapters.py` — deterministic local adapters for development/tests plus injected-client Firebase Firestore/Storage and OpenAI Whisper/TTS boundary adapters.
+- `grand_wizard_backend/platforms.py` — config registry for platform-specific prompt/caption constraints; adding a platform is a config addition.
+- `grand_wizard_backend/pipeline.py` — orchestrates ingest → audio batches → transcription → highlights → clipping → narration → text outputs → delivery.
+- `grand_wizard_backend/server.py` and `grand_wizard_backend/__main__.py` — HTTP service entry point (`/health`, `/jobs/sample`) and CLI smoke path.
+- `tests/test_foundation.py` — focused deterministic foundation tests covering workflow transitions, platform config extension, Firebase/OpenAI boundaries, and local HTTP startup.
+- `clients/ios/` — reserved integration root for the future private iPhone/TestFlight client.

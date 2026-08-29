@@ -1,0 +1,13 @@
+[project]
+name = "grand-wizard"
+version = "0.1.0"
+description = "Private AI clipper backend foundation"
+requires-python = ">=3.11"
+
+[project.scripts]
+grand-wizard-backend = "grand_wizard_backend.__main__:main"
+
+[tool.grand-wizard.commands]
+dev = "python3 -m grand_wizard_backend --host 127.0.0.1 --port 8080"
+test = "python3 -m unittest discover -s tests"
+smoke = "python3 -m grand_wizard_backend --smoke"

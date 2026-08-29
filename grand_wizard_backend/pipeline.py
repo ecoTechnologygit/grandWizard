@@ -1,0 +1,198 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from .adapters import (
+    DeterministicHighlightSelector,
+    DeterministicMediaProcessor,
+    DeterministicNarrationService,
+    DeterministicTextGenerationService,
+    DeterministicTranscriptionService,
+    LocalAssetStore,
+    LocalDeliveryService,
+    LocalJobStateStore,
+)
+from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, RenderedClipAsset
+from .platforms import PlatformRegistry, default_platform_registry
+from .ports import (
+    AssetStore,
+    AttachNarrationRequest,
+    AudioExtractionRequest,
+    ClipRenderRequest,
+    DeliveryService,
+    HighlightSelectionRequest,
+    HighlightSelector,
+    JobStateStore,
+    MediaProcessor,
+    NarrationRequest,
+    NarrationService,
+    TextGenerationRequest,
+    TextGenerationService,
+    TranscriptionRequest,
+    TranscriptionService,
+    VideoIngestRequest,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PipelineComponents:
+    job_store: JobStateStore
+    asset_store: AssetStore
+    media_processor: MediaProcessor
+    transcriber: TranscriptionService
+    highlight_selector: HighlightSelector
+    narrator: NarrationService
+    text_generator: TextGenerationService
+    delivery: DeliveryService
+    platform_registry: PlatformRegistry
+
+
+class ClipPipeline:
+    def __init__(self, components: PipelineComponents) -> None:
+        self._components = components
+
+    @property
+    def job_store(self) -> JobStateStore:
+        return self._components.job_store
+
+    def run(self, request: VideoIngestRequest) -> ClipJob:
+        job = self._new_job(request)
+        self._components.job_store.save(job)
+        try:
+            job = job.transition(ClipJobState.VIDEO_INGESTED)
+            self._components.job_store.save(job)
+
+            audio_result = self._components.media_processor.extract_audio(
+                AudioExtractionRequest(job_id=job.job_id, source=job.source)
+            )
+            job = job.transition(ClipJobState.AUDIO_EXTRACTED, audio_batches=audio_result.batches)
+            self._components.job_store.save(job)
+
+            transcription_result = self._components.transcriber.transcribe(
+                TranscriptionRequest(job_id=job.job_id, audio_batches=job.audio_batches)
+            )
+            job = job.transition(
+                ClipJobState.TRANSCRIBED,
+                transcript_segments=transcription_result.segments,
+            )
+            self._components.job_store.save(job)
+
+            highlight_result = self._components.highlight_selector.select(
+                HighlightSelectionRequest(
+                    job_id=job.job_id,
+                    source=job.source,
+                    transcript_segments=job.transcript_segments,
+                )
+            )
+            job = job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlight_result.highlights)
+            self._components.job_store.save(job)
+
+            clips = tuple(
+                self._components.media_processor.render_clip(
+                    ClipRenderRequest(
+                        job_id=job.job_id,
+                        source=job.source,
+                        highlight=highlight,
+                    )
+                )
+                for highlight in job.highlights
+            )
+            job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=clips)
+            self._components.job_store.save(job)
+
+            narrated_clips = tuple(self._attach_narration(job, clip) for clip in job.rendered_clips)
+            job = job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=narrated_clips)
+            self._components.job_store.save(job)
+
+            text_result = self._components.text_generator.generate(
+                TextGenerationRequest(
+                    job_id=job.job_id,
+                    source=job.source,
+                    transcript_segments=job.transcript_segments,
+                    highlights=job.highlights,
+                    platform_configs=self._components.platform_registry.configs(),
+                )
+            )
+            job = job.transition(
+                ClipJobState.TEXT_OUTPUTS_GENERATED,
+                full_text_output=text_result.full_text_output,
+                highlight_text_outputs=text_result.highlight_text_outputs,
+            )
+            self._components.job_store.save(job)
+
+            delivery = self._components.delivery.deliver(job)
+            job = job.transition(ClipJobState.DELIVERED, delivery=delivery)
+            self._components.job_store.save(job)
+            return job
+        except Exception as exc:
+            failed_job = job.fail(str(exc))
+            self._components.job_store.save(failed_job)
+            raise
+
+    def _attach_narration(self, job: ClipJob, clip: RenderedClipAsset) -> RenderedClipAsset:
+        highlight = next(item for item in job.highlights if item.highlight_id == clip.highlight_id)
+        narration = self._components.narrator.synthesize(
+            NarrationRequest(
+                job_id=job.job_id,
+                highlight=highlight,
+                script=f"Narration for {highlight.title}: {highlight.reason}",
+            )
+        )
+        return self._components.media_processor.attach_narration(
+            AttachNarrationRequest(job_id=job.job_id, clip=clip, narration=narration)
+        )
+
+    @staticmethod
+    def _new_job(request: VideoIngestRequest) -> ClipJob:
+        source_id = MediaSourceId(_slug(f"{request.owner_id}-{request.filename}"))
+        source = MediaSource(
+            source_id=source_id,
+            original_uri=request.source_uri,
+            filename=request.filename,
+            duration_ms=request.duration_ms,
+            content_type=request.content_type,
+        )
+        return ClipJob(job_id=ClipJobId(f"job-{source_id.value}"), owner_id=request.owner_id, source=source)
+
+
+def build_pipeline(components: PipelineComponents) -> ClipPipeline:
+    return ClipPipeline(components)
+
+
+def build_local_pipeline(platform_registry: PlatformRegistry | None = None) -> ClipPipeline:
+    asset_store = LocalAssetStore()
+    return build_pipeline(
+        PipelineComponents(
+            job_store=LocalJobStateStore(),
+            asset_store=asset_store,
+            media_processor=DeterministicMediaProcessor(asset_store),
+            transcriber=DeterministicTranscriptionService(),
+            highlight_selector=DeterministicHighlightSelector(),
+            narrator=DeterministicNarrationService(asset_store),
+            text_generator=DeterministicTextGenerationService(),
+            delivery=LocalDeliveryService(),
+            platform_registry=platform_registry or default_platform_registry(),
+        )
+    )
+
+
+def sample_video_request() -> VideoIngestRequest:
+    return VideoIngestRequest(
+        owner_id="owner-local",
+        source_uri="file://local-dev/sample-footage.mp4",
+        filename="sample-footage.mp4",
+        duration_ms=75_000,
+    )
+
+
+def _slug(value: str) -> str:
+    cleaned = []
+    previous_dash = False
+    for char in value.lower():
+        if char.isalnum():
+            cleaned.append(char)
+            previous_dash = False
+        elif not previous_dash:
+            cleaned.append("-")
+            previous_dash = True
+    return "".join(cleaned).strip("-") or "media-source"
