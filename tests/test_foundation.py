@@ -311,6 +311,7 @@ class FoundationSmokeTests(unittest.TestCase):
 class FirebaseEntrypointTests(unittest.TestCase):
     def test_firebase_function_entrypoint_loads_and_uses_shared_router_auth(self) -> None:
         initialized = []
+        function_options = {}
 
         class FakeResponse:
             def __init__(self, body: bytes, status: int, headers: dict[str, str]) -> None:
@@ -325,12 +326,12 @@ class FirebaseEntrypointTests(unittest.TestCase):
 
         firebase_functions = types.ModuleType("firebase_functions")
         firebase_functions.options = types.SimpleNamespace(
-            MemoryOption=types.SimpleNamespace(MB_512="512MiB")
+            MemoryOption=types.SimpleNamespace(MB_512="512MiB", GB_1="1GiB")
         )
         firebase_functions.https_fn = types.SimpleNamespace(
             Request=object,
             Response=FakeResponse,
-            on_request=lambda **_: lambda handler: handler,
+            on_request=lambda **kwargs: function_options.update(kwargs) or (lambda handler: handler),
         )
 
         previous_main = sys.modules.pop("main", None)
@@ -342,6 +343,8 @@ class FirebaseEntrypointTests(unittest.TestCase):
             with patch.dict("os.environ", {"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"}, clear=True):
                 main_module = importlib.import_module("main")
 
+                self.assertEqual(function_options["timeout_sec"], 1800)
+                self.assertEqual(function_options["memory"], "1GiB")
                 rejected = main_module.api(types.SimpleNamespace(method="POST", path="/jobs/sample", headers={}))
                 accepted = main_module.api(
                     types.SimpleNamespace(
