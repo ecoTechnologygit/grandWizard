@@ -6,7 +6,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from threading import Thread
 
-from grand_wizard_backend.domain import ClipJobId, ClipJobState
+from grand_wizard_backend.domain import ClipJobId, ClipJobState, PlatformId
 from grand_wizard_backend.http_api import route
 from grand_wizard_backend.pipeline import (
     RuntimeConfigurationError,
@@ -318,6 +318,7 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
                 "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
                 "FIREBASE_PROJECT_ID": "grand-wizard-test",
                 "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+                "OPENAI_API_KEY": "test-openai-key",
             }
         )
 
@@ -383,6 +384,7 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
                 "GRAND_WIZARD_ENV": "production",
                 "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
                 "FIREBASE_PROJECT_ID": "grand-wizard-test",
+                "OPENAI_API_KEY": "test-openai-key",
                 "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
             }
         )
@@ -433,31 +435,49 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
                     self.assertNotIn(unsafe_secret, body_text)
                     self.assertNotIn("billing disabled", body_text)
 
-    def test_production_runtime_can_select_firestore_and_storage_adapters_with_injected_clients(self) -> None:
+    def test_production_runtime_can_run_real_component_graph_with_injected_fakes(self) -> None:
         settings = RuntimeSettings.from_env(
             {
                 "GRAND_WIZARD_ENV": "production",
                 "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
                 "FIREBASE_PROJECT_ID": "grand-wizard-test",
                 "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+                "OPENAI_API_KEY": "test-openai-key",
+                "OPENAI_TEXT_MODEL": "gpt-test-text",
             }
         )
         firestore_client = RecordingFirestoreClient()
         bucket = RecordingBucket("grand-wizard-test.appspot.com")
-        pipeline = build_runtime_pipeline(settings, firestore_client=firestore_client, storage_bucket=bucket)
+        source_path = "uploads/owner-browser/session/raw-gameplay.mp4"
+        bucket.blobs[source_path] = RecordingBlob(source_path, data=b"source-video")
+        openai_client = RecordingProductionOpenAIClient()
+        pipeline = build_runtime_pipeline(
+            settings,
+            firestore_client=firestore_client,
+            storage_bucket=bucket,
+            openai_client=openai_client,
+            ffmpeg_executable="ffmpeg-test",
+            ffmpeg_runner=recording_ffmpeg_runner,
+        )
 
         job = pipeline.run(
             build_local_create_request(
-                filename="firebase-backed.mp4",
-                source_uri="gs://grand-wizard-test.appspot.com/uploads/firebase-backed.mp4",
+                filename="raw-gameplay.mp4",
+                source_uri=f"gs://grand-wizard-test.appspot.com/{source_path}",
+                duration_ms=35_000,
+                platform_ids=["tiktok"],
             )
         )
         loaded = pipeline.job_store.get(ClipJobId(job.job_id.value))
 
         self.assertEqual(loaded, job)
+        self.assertEqual(job.state, ClipJobState.DELIVERED)
+        self.assertEqual(job.highlights[0].source_range, job.rendered_clips[0].source_range)
+        self.assertEqual(openai_client.transcription_requests[0]["timestamp_granularities"], ["segment"])
+        self.assertEqual(openai_client.response_requests[0]["model"], "gpt-test-text")
         self.assertIn(job.job_id.value, firestore_client.documents)
-        self.assertGreaterEqual(len(bucket.blobs), 4)
-        self.assertTrue(all(name.startswith("grand-wizard/") for name in bucket.blobs))
+        self.assertGreaterEqual(len(bucket.blobs), 5)
+        self.assertTrue(all(name.startswith(("grand-wizard/", "uploads/")) for name in bucket.blobs))
 
     def test_production_upload_session_uses_firebase_storage_resumable_boundary(self) -> None:
         settings = RuntimeSettings.from_env(
@@ -625,6 +645,7 @@ def build_local_create_request(**overrides: object):
         filename=str(payload["filename"]),
         duration_ms=int(payload["duration_ms"]),
         content_type=str(payload["content_type"]),
+        platform_ids=tuple(PlatformId(str(item)) for item in payload.get("platform_ids", ())),
     )
 
 
@@ -672,16 +693,18 @@ class RecordingBucket:
         self.blobs: dict[str, RecordingBlob] = {}
 
     def blob(self, name: str):
-        blob = RecordingBlob(name)
-        self.blobs[name] = blob
+        blob = self.blobs.get(name)
+        if blob is None:
+            blob = RecordingBlob(name)
+            self.blobs[name] = blob
         return blob
 
 
 class RecordingBlob:
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, data: bytes = b"") -> None:
         self.name = name
         self.content_type = ""
-        self.data = b""
+        self.data = data
         self.resumable_sessions: list[dict[str, object]] = []
 
     def create_resumable_upload_session(
@@ -698,6 +721,97 @@ class RecordingBlob:
             file_obj.seek(0)
         self.content_type = content_type
         self.data = file_obj.read()
+
+    def download_to_filename(self, filename: str) -> None:
+        with open(filename, "wb") as file_obj:
+            file_obj.write(self.data)
+
+
+class RecordingProductionOpenAIClient:
+    def __init__(self) -> None:
+        self.transcription_requests: list[dict] = []
+        self.response_requests: list[dict] = []
+        self.speech_requests: list[dict] = []
+        self.audio = RecordingProductionAudio(self)
+        self.responses = RecordingProductionResponses(self)
+
+
+class RecordingProductionAudio:
+    def __init__(self, client: RecordingProductionOpenAIClient) -> None:
+        self.transcriptions = RecordingProductionTranscriptions(client)
+        self.speech = RecordingProductionSpeech(client)
+
+
+class RecordingProductionTranscriptions:
+    def __init__(self, client: RecordingProductionOpenAIClient) -> None:
+        self._client = client
+
+    def create(self, **kwargs):
+        self._client.transcription_requests.append(kwargs)
+        return {"segments": [{"start": 2.0, "end": 4.0, "text": " Great moment ", "avg_logprob": -0.1}]}
+
+
+class RecordingProductionSpeech:
+    def __init__(self, client: RecordingProductionOpenAIClient) -> None:
+        self._client = client
+
+    def create(self, **kwargs):
+        self._client.speech_requests.append(kwargs)
+        return RecordingProductionSpeechResponse()
+
+
+class RecordingProductionSpeechResponse:
+    def read(self) -> bytes:
+        return b"speech-bytes"
+
+
+class RecordingProductionResponses:
+    def __init__(self, client: RecordingProductionOpenAIClient) -> None:
+        self._client = client
+
+    def create(self, **kwargs):
+        self._client.response_requests.append(kwargs)
+        if len(self._client.response_requests) == 1:
+            return {
+                "output_text": json.dumps(
+                    {
+                        "highlights": [
+                            {
+                                "id": "highlight-01",
+                                "start_ms": 2_000,
+                                "end_ms": 4_000,
+                                "title": "Great moment",
+                                "reason": "The transcript contains the hook.",
+                                "segment_ids": ["seg-00-00"],
+                            }
+                        ]
+                    }
+                )
+            }
+        return {
+            "output_text": json.dumps(
+                {
+                    "full_transcript_summary": "One strong hook from the uploaded source.",
+                    "highlights": [
+                        {
+                            "id": "highlight-01",
+                            "platforms": {
+                                "tiktok": {
+                                    "headline": "Great moment",
+                                    "caption": "Great moment lands fast.",
+                                    "tags": ["#GrandWizard"],
+                                }
+                            },
+                        }
+                    ],
+                }
+            )
+        }
+
+
+def recording_ffmpeg_runner(args: tuple[str, ...]) -> None:
+    with open(args[-1], "wb") as file_obj:
+        file_obj.write(f"ffmpeg:{' '.join(args)}".encode())
 
 
 if __name__ == "__main__":

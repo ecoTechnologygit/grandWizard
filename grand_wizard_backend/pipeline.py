@@ -12,10 +12,17 @@ from .adapters import (
     FirebaseAssetStore,
     FirebaseJobStateStore,
     FirebaseRawVideoUploadSessionCreator,
+    FirebaseStorageMediaSourceLoader,
+    FfmpegMediaProcessor,
     LocalAssetStore,
     LocalDeliveryService,
-    LocalRawVideoUploadSessionCreator,
     LocalJobStateStore,
+    LocalRawVideoUploadSessionCreator,
+    OpenAIResponsesHighlightSelector,
+    OpenAIResponsesTextGenerationService,
+    OpenAITtsNarrationService,
+    OpenAIWhisperTranscriptionService,
+    audio_batch_file_loader,
 )
 from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
 from .platforms import PlatformRegistry, default_platform_registry
@@ -62,6 +69,10 @@ _FIREBASE_CLIENT_CONSTRUCTION_ERROR = (
     "Firebase clients could not be constructed from production configuration; "
     "verify Firebase credentials, project, billing, and storage bucket configuration"
 )
+_OPENAI_CLIENT_CONSTRUCTION_ERROR = (
+    "OpenAI client could not be constructed from production configuration; "
+    "verify OPENAI_API_KEY and OpenAI SDK installation"
+)
 
 
 class ClipPipeline:
@@ -80,7 +91,7 @@ class ClipPipeline:
             self._components.job_store.save(job)
 
             audio_result = self._components.media_processor.extract_audio(
-                AudioExtractionRequest(job_id=job.job_id, source=job.source)
+                AudioExtractionRequest(job_id=job.job_id, owner_id=job.owner_id, source=job.source)
             )
             job = job.transition(ClipJobState.AUDIO_EXTRACTED, audio_batches=audio_result.batches)
             self._components.job_store.save(job)
@@ -108,6 +119,7 @@ class ClipPipeline:
                 self._components.media_processor.render_clip(
                     ClipRenderRequest(
                         job_id=job.job_id,
+                        owner_id=job.owner_id,
                         source=job.source,
                         highlight=highlight,
                     )
@@ -201,21 +213,58 @@ def build_runtime_pipeline(
     *,
     firestore_client: object | None = None,
     storage_bucket: object | None = None,
+    openai_client: object | None = None,
+    ffmpeg_runner: Callable[[tuple[str, ...]], None] | None = None,
+    ffmpeg_executable: str | None = None,
     platform_registry: PlatformRegistry | None = None,
 ) -> ClipPipeline:
     runtime_settings = settings or RuntimeSettings.from_env()
     if runtime_settings.grand_wizard_env == "local":
         return build_local_pipeline(platform_registry=platform_registry)
 
-    _validate_production_settings(runtime_settings)
+    _validate_production_job_settings(runtime_settings)
     if firestore_client is None or storage_bucket is None:
         raise RuntimeConfigurationError("Firebase Firestore and Storage clients are required in production")
 
     asset_store = FirebaseAssetStore(storage_bucket)
-    return _build_deterministic_pipeline(
-        job_store=FirebaseJobStateStore(firestore_client, decode_clip_job),
-        asset_store=asset_store,
-        platform_registry=platform_registry,
+    actual_openai_client = openai_client or _build_openai_client(runtime_settings.openai_api_key)
+    temp_dir = runtime_settings.runtime_temp_dir or None
+    source_loader = FirebaseStorageMediaSourceLoader(storage_bucket, runtime_settings.firebase_storage_bucket, temp_dir)
+    return build_pipeline(
+        PipelineComponents(
+            job_store=FirebaseJobStateStore(firestore_client, decode_clip_job),
+            asset_store=asset_store,
+            media_processor=FfmpegMediaProcessor(
+                asset_store,
+                source_loader,
+                temp_dir=temp_dir,
+                ffmpeg_executable=ffmpeg_executable or _ffmpeg_executable(),
+                runner=ffmpeg_runner,
+            ),
+            transcriber=OpenAIWhisperTranscriptionService(
+                actual_openai_client,
+                audio_batch_file_loader,
+                model=runtime_settings.openai_transcription_model,
+            ),
+            highlight_selector=OpenAIResponsesHighlightSelector(
+                actual_openai_client,
+                model=runtime_settings.openai_text_model,
+            ),
+            narrator=OpenAITtsNarrationService(
+                actual_openai_client,
+                asset_store,
+                model=runtime_settings.openai_tts_model,
+                voice=runtime_settings.openai_tts_voice,
+                temp_dir=temp_dir,
+            ),
+            text_generator=OpenAIResponsesTextGenerationService(
+                actual_openai_client,
+                asset_store,
+                model=runtime_settings.openai_text_model,
+            ),
+            delivery=LocalDeliveryService(),
+            platform_registry=platform_registry or default_platform_registry(),
+        )
     )
 
 
@@ -232,7 +281,7 @@ def runtime_pipeline_factory(
         return lambda: pipeline
 
     def make_pipeline() -> ClipPipeline:
-        _validate_production_settings(runtime_settings)
+        _validate_production_job_settings(runtime_settings)
         try:
             firestore_client = firestore_client_factory() if firestore_client_factory is not None else None
             storage_bucket = (
@@ -260,7 +309,7 @@ def build_upload_session_creator(
     if runtime_settings.grand_wizard_env == "local":
         return LocalRawVideoUploadSessionCreator()
 
-    _validate_production_settings(runtime_settings)
+    _validate_production_base_settings(runtime_settings)
     if storage_bucket is None:
         raise RuntimeConfigurationError("Firebase Storage bucket is required for upload sessions in production")
     return FirebaseRawVideoUploadSessionCreator(storage_bucket)
@@ -277,7 +326,7 @@ def upload_session_creator_factory(
         return lambda: creator
 
     def make_creator() -> RawVideoUploadSessionCreator:
-        _validate_production_settings(runtime_settings)
+        _validate_production_base_settings(runtime_settings)
         try:
             storage_bucket = (
                 storage_bucket_factory(runtime_settings.firebase_storage_bucket)
@@ -291,11 +340,42 @@ def upload_session_creator_factory(
     return make_creator
 
 
-def _validate_production_settings(runtime_settings: RuntimeSettings) -> None:
+def _validate_production_base_settings(runtime_settings: RuntimeSettings) -> None:
     if not runtime_settings.owner_auth_configured:
         raise RuntimeConfigurationError("owner authentication must be configured in production")
     if not runtime_settings.firebase_configured:
         raise RuntimeConfigurationError("Firebase project and storage bucket must be configured in production")
+
+
+def _validate_production_job_settings(runtime_settings: RuntimeSettings) -> None:
+    _validate_production_base_settings(runtime_settings)
+    if not runtime_settings.openai_api_key:
+        raise RuntimeConfigurationError("OPENAI_API_KEY must be configured in production for media jobs")
+    if not runtime_settings.openai_transcription_model:
+        raise RuntimeConfigurationError("OPENAI_TRANSCRIPTION_MODEL must be configured in production")
+    if not runtime_settings.openai_text_model:
+        raise RuntimeConfigurationError("OPENAI_TEXT_MODEL must be configured in production")
+    if not runtime_settings.openai_tts_model or not runtime_settings.openai_tts_voice:
+        raise RuntimeConfigurationError("OpenAI speech model and voice must be configured in production")
+
+
+def _build_openai_client(api_key: str) -> object:
+    try:
+        from openai import OpenAI
+    except Exception as exc:
+        raise RuntimeConfigurationError(_OPENAI_CLIENT_CONSTRUCTION_ERROR) from exc
+    try:
+        return OpenAI(api_key=api_key)
+    except Exception as exc:
+        raise RuntimeConfigurationError(_OPENAI_CLIENT_CONSTRUCTION_ERROR) from exc
+
+
+def _ffmpeg_executable() -> str:
+    try:
+        import imageio_ffmpeg
+    except Exception:
+        return "ffmpeg"
+    return str(imageio_ffmpeg.get_ffmpeg_exe())
 
 
 def sample_video_request() -> ClipJobCreateRequest:

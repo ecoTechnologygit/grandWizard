@@ -1,2 +1,4 @@
 firebase-functions>=0.4,<1
 firebase-admin>=6,<8
+openai>=1.40,<2
+imageio-ffmpeg>=0.5,<1

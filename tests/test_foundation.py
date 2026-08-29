@@ -49,6 +49,7 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertFalse(settings.firebase_configured)
         self.assertFalse(settings.openai_configured)
         self.assertEqual(settings.openai_transcription_model, "whisper-1")
+        self.assertEqual(settings.openai_text_model, "gpt-4.1-mini")
         self.assertEqual(settings.openai_tts_model, "tts-1")
         self.assertEqual(settings.openai_tts_voice, "alloy")
 
@@ -74,6 +75,8 @@ class RuntimeSettingsTests(unittest.TestCase):
                 "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
                 "OPENAI_API_KEY": "configured-openai-key",
                 "OPENAI_TRANSCRIPTION_MODEL": "gpt-4o-mini-transcribe",
+                "OPENAI_TEXT_MODEL": "gpt-4.1",
+                "GRAND_WIZARD_TEMP_DIR": "/tmp/grand-wizard-tests",
                 "OPENAI_TTS_MODEL": "gpt-4o-mini-tts",
                 "OPENAI_TTS_VOICE": "ash",
             }
@@ -88,8 +91,10 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(settings.firebase_project_id, "grand-wizard-test")
         self.assertEqual(settings.firebase_storage_bucket, "grand-wizard-test.appspot.com")
         self.assertEqual(settings.openai_transcription_model, "gpt-4o-mini-transcribe")
+        self.assertEqual(settings.openai_text_model, "gpt-4.1")
         self.assertEqual(settings.openai_tts_model, "gpt-4o-mini-tts")
         self.assertEqual(settings.openai_tts_voice, "ash")
+        self.assertEqual(settings.runtime_temp_dir, "/tmp/grand-wizard-tests")
 
     def test_grand_wizard_firebase_env_aliases_work_on_firebase_functions(self) -> None:
         settings = RuntimeSettings.from_env(

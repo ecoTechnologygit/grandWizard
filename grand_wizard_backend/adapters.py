@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import json
+import subprocess
+import tempfile
 from dataclasses import replace
 from io import BytesIO
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any, Callable, Mapping
 
 from .domain import (
     AudioBatch,
@@ -15,6 +19,9 @@ from .domain import (
     HighlightTextOutputArtifact,
     MediaAssetId,
     PlatformHighlightText,
+    MediaSource,
+    PlatformId,
+    PlatformTextConfig,
     RenderedClipAsset,
     TimestampRange,
     TranscriptSegment,
@@ -27,6 +34,9 @@ from .ports import (
     AudioExtractionResult,
     ClipRenderRequest,
     HighlightSelectionRequest,
+    LoadedMediaSource,
+    MediaSourceLoader,
+    MediaSourceLoadRequest,
     HighlightSelectionResult,
     NarrationRequest,
     RawVideoUploadInstructions,
@@ -66,6 +76,10 @@ class LocalAssetStore:
         self._assets[asset_id] = (content_type, bytes(data))
         return f"local://assets/{asset_id.value}"
 
+    def put_file(self, asset_id: MediaAssetId, content_type: str, path: str) -> str:
+        data = Path(path).read_bytes()
+        return self.put_bytes(asset_id, content_type, data)
+
     def get_bytes(self, asset_id: MediaAssetId) -> bytes:
         return self._assets[asset_id][1]
 
@@ -100,6 +114,15 @@ class FirebaseAssetStore:
             raise ValueError("asset data cannot be empty")
         blob = self._storage_bucket.blob(f"{self._prefix}/{asset_id.value}")
         blob.upload_from_file(BytesIO(data), content_type=content_type, rewind=True)
+        return f"gs://{self._storage_bucket.name}/{blob.name}"
+
+    def put_file(self, asset_id: MediaAssetId, content_type: str, path: str) -> str:
+        file_path = Path(path)
+        if not file_path.is_file() or file_path.stat().st_size <= 0:
+            raise ValueError("asset file cannot be empty")
+        blob = self._storage_bucket.blob(f"{self._prefix}/{asset_id.value}")
+        with file_path.open("rb") as file_obj:
+            blob.upload_from_file(file_obj, content_type=content_type, rewind=True)
         return f"gs://{self._storage_bucket.name}/{blob.name}"
 
 class LocalRawVideoUploadSessionCreator:
@@ -218,6 +241,232 @@ def _safe_path_segment(value: str, fallback: str) -> str:
     return "".join(cleaned).strip("-_") or fallback
 
 
+class LocalMediaSourceLoader:
+    """Deterministic local source loader; production uses Firebase Storage."""
+
+    def load_source(self, request: MediaSourceLoadRequest) -> LoadedMediaSource:
+        if not request.source.original_uri.strip():
+            raise ValueError("source uri is required")
+        path = request.source.original_uri.removeprefix("file://")
+        return LoadedMediaSource(source=request.source, local_path=path)
+
+
+class FirebaseStorageMediaSourceLoader:
+    """Validate owner-scoped Storage source URIs and materialize them under temp."""
+
+    def __init__(self, storage_bucket: Any, configured_bucket: str, temp_dir: str | None = None) -> None:
+        self._storage_bucket = storage_bucket
+        self._configured_bucket = configured_bucket.strip()
+        self._temp_dir = Path(temp_dir or tempfile.gettempdir())
+        self._loaded_paths: dict[tuple[str, str], str] = {}
+
+    def load_source(self, request: MediaSourceLoadRequest) -> LoadedMediaSource:
+        bucket_name, blob_name = self._validated_blob_name(request)
+        cache_key = (bucket_name, blob_name)
+        cached = self._loaded_paths.get(cache_key)
+        if cached and Path(cached).is_file():
+            return LoadedMediaSource(source=request.source, local_path=cached)
+
+        source_dir = self._temp_dir / "grand-wizard" / request.job_id.value / "source"
+        source_dir.mkdir(parents=True, exist_ok=True)
+        local_path = source_dir / _safe_filename(request.source.filename)
+        blob = self._storage_bucket.blob(blob_name)
+        download = getattr(blob, "download_to_filename", None)
+        if not callable(download):
+            raise ValueError("Firebase Storage blob does not support source downloads")
+        download(str(local_path))
+        if not local_path.is_file() or local_path.stat().st_size <= 0:
+            raise ValueError("downloaded source video is empty")
+        self._loaded_paths[cache_key] = str(local_path)
+        return LoadedMediaSource(source=request.source, local_path=str(local_path))
+
+    def _validated_blob_name(self, request: MediaSourceLoadRequest) -> tuple[str, str]:
+        source = request.source
+        if not source.content_type.lower().startswith("video/"):
+            raise ValueError("source content_type must be a video media type")
+        parsed = _parse_gs_uri(source.original_uri)
+        if parsed is None:
+            raise ValueError("source_uri must be a gs:// Firebase Storage URI in production")
+        bucket_name, blob_name = parsed
+        configured_bucket = self._configured_bucket or str(getattr(self._storage_bucket, "name", "")).strip()
+        runtime_bucket = str(getattr(self._storage_bucket, "name", "")).strip()
+        if not configured_bucket or bucket_name != configured_bucket or (runtime_bucket and bucket_name != runtime_bucket):
+            raise ValueError("source_uri bucket is not configured for this runtime")
+        if not blob_name or blob_name.startswith("/") or ".." in blob_name.split("/"):
+            raise ValueError("source_uri path is not a safe uploaded media path")
+        owner_prefix = f"uploads/{_safe_path_segment(request.owner_id, 'owner')}/"
+        if not blob_name.startswith(owner_prefix):
+            raise ValueError("source_uri is not owned by the requesting owner")
+        if "/" not in blob_name.removeprefix(owner_prefix):
+            raise ValueError("source_uri must reference an uploaded source object")
+        return bucket_name, blob_name
+
+
+class FfmpegMediaProcessor:
+    """ffmpeg-backed media work that keeps source/video bytes on disk."""
+
+    def __init__(
+        self,
+        asset_store: AssetStore,
+        source_loader: MediaSourceLoader,
+        *,
+        temp_dir: str | None = None,
+        ffmpeg_executable: str = "ffmpeg",
+        runner: Callable[[tuple[str, ...]], None] | None = None,
+        audio_sample_rate_hz: int = 16_000,
+    ) -> None:
+        self._asset_store = asset_store
+        self._source_loader = source_loader
+        self._temp_dir = Path(temp_dir or tempfile.gettempdir())
+        self._ffmpeg_executable = ffmpeg_executable
+        self._runner = runner or self._run_ffmpeg
+        self._audio_sample_rate_hz = audio_sample_rate_hz
+        self._rendered_paths: dict[MediaAssetId, str] = {}
+
+    def extract_audio(self, request: AudioExtractionRequest) -> AudioExtractionResult:
+        if request.batch_duration_ms <= 0:
+            raise ValueError("batch_duration_ms must be positive")
+        loaded = self._source_loader.load_source(
+            MediaSourceLoadRequest(job_id=request.job_id, owner_id=request.owner_id, source=request.source)
+        )
+        audio_dir = self._job_temp_dir(request.job_id, "audio")
+        batches: list[AudioBatch] = []
+        for batch_index, start_ms in enumerate(range(0, request.source.duration_ms, request.batch_duration_ms)):
+            end_ms = min(start_ms + request.batch_duration_ms, request.source.duration_ms)
+            asset_id = MediaAssetId(f"{request.job_id.value}-audio-{batch_index:02d}")
+            output_path = audio_dir / f"{asset_id.value}.wav"
+            args = (
+                self._ffmpeg_executable,
+                "-y",
+                "-ss",
+                _seconds(start_ms),
+                "-t",
+                _seconds(end_ms - start_ms),
+                "-i",
+                loaded.local_path,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                str(self._audio_sample_rate_hz),
+                "-f",
+                "wav",
+                str(output_path),
+            )
+            self._runner(args)
+            _require_non_empty_file(output_path, "extracted audio batch")
+            batches.append(
+                AudioBatch(
+                    asset_id=asset_id,
+                    source_range=TimestampRange(start_ms, end_ms),
+                    uri=f"file://{output_path}",
+                    sample_rate_hz=self._audio_sample_rate_hz,
+                )
+            )
+        return AudioExtractionResult(tuple(batches))
+
+    def render_clip(self, request: ClipRenderRequest) -> RenderedClipAsset:
+        if not request.source.range.contains(request.highlight.source_range):
+            raise ValueError("highlight range must stay within the source media")
+        loaded = self._source_loader.load_source(
+            MediaSourceLoadRequest(job_id=request.job_id, owner_id=request.owner_id, source=request.source)
+        )
+        clip_dir = self._job_temp_dir(request.job_id, "clips")
+        asset_id = MediaAssetId(f"{request.job_id.value}-{request.highlight.highlight_id.value}-clip")
+        output_path = clip_dir / f"{asset_id.value}.mp4"
+        source_range = request.highlight.source_range
+        args = (
+            self._ffmpeg_executable,
+            "-y",
+            "-ss",
+            _seconds(source_range.start_ms),
+            "-t",
+            _seconds(source_range.duration_ms),
+            "-i",
+            loaded.local_path,
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        )
+        self._runner(args)
+        _require_non_empty_file(output_path, "rendered clip")
+        uri = self._asset_store.put_file(asset_id, "video/mp4", str(output_path))
+        self._rendered_paths[asset_id] = str(output_path)
+        return RenderedClipAsset(
+            asset_id=asset_id,
+            highlight_id=request.highlight.highlight_id,
+            source_range=source_range,
+            uri=uri,
+            filename=f"{request.job_id.value}-{request.highlight.highlight_id.value}.mp4",
+            content_type="video/mp4",
+            byte_size=output_path.stat().st_size,
+            video_codec="h264",
+            audio_codec="aac",
+        )
+
+    def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
+        narration_path = _file_uri_path(request.narration.local_uri or request.narration.uri)
+        if narration_path is None:
+            raise ValueError("narration audio must be materialized locally before ffmpeg muxing")
+        _require_non_empty_file(Path(narration_path), "narration audio")
+        output_dir = self._job_temp_dir(request.job_id, "narrated")
+        asset_id = MediaAssetId(f"{request.clip.asset_id.value}-narrated")
+        output_path = output_dir / f"{asset_id.value}.mp4"
+        clip_path = self._rendered_paths.get(request.clip.asset_id) or _file_uri_path(request.clip.uri)
+        if clip_path is None:
+            raise ValueError("rendered clip must be materialized locally before narration muxing")
+        args = (
+            self._ffmpeg_executable,
+            "-y",
+            "-i",
+            clip_path,
+            "-i",
+            narration_path,
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-shortest",
+            str(output_path),
+        )
+        self._runner(args)
+        _require_non_empty_file(output_path, "narrated clip")
+        uri = self._asset_store.put_file(asset_id, request.clip.content_type, str(output_path))
+        self._rendered_paths[asset_id] = str(output_path)
+        return replace(
+            request.clip,
+            asset_id=asset_id,
+            uri=uri,
+            filename=request.clip.filename.replace(".mp4", "-narrated.mp4"),
+            byte_size=output_path.stat().st_size,
+            audio_codec="aac+narration",
+            narration_asset_id=request.narration.asset_id,
+        )
+
+    def _job_temp_dir(self, job_id: ClipJobId, stage: str) -> Path:
+        path = self._temp_dir / "grand-wizard" / job_id.value / stage
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @staticmethod
+    def _run_ffmpeg(args: tuple[str, ...]) -> None:
+        subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
 class OpenAIWhisperTranscriptionService:
     """Whisper-compatible boundary; local runtime never constructs this adapter."""
 
@@ -266,11 +515,13 @@ class OpenAITtsNarrationService:
         asset_store: AssetStore,
         model: str = "tts-1",
         voice: str = "alloy",
+        temp_dir: str | None = None,
     ) -> None:
         self._openai_client = openai_client
         self._asset_store = asset_store
         self._model = model
         self._voice = voice
+        self._temp_dir = Path(temp_dir or tempfile.gettempdir())
 
     def synthesize(self, request: NarrationRequest) -> NarrationResult:
         speech = self._openai_client.audio.speech.create(
@@ -279,13 +530,25 @@ class OpenAITtsNarrationService:
             input=request.script,
         )
         audio_bytes = speech.read() if hasattr(speech, "read") else bytes(speech)
+        if not audio_bytes:
+            raise ValueError("OpenAI speech returned empty narration audio")
         asset_id = MediaAssetId(f"{request.job_id.value}-{request.highlight.highlight_id.value}-tts")
-        uri = self._asset_store.put_bytes(asset_id, "audio/mpeg", audio_bytes)
+        local_uri = None
+        if self._temp_dir is not None:
+            narration_dir = self._temp_dir / "grand-wizard" / request.job_id.value / "narration"
+            narration_dir.mkdir(parents=True, exist_ok=True)
+            local_path = narration_dir / f"{asset_id.value}.mp3"
+            local_path.write_bytes(audio_bytes)
+            local_uri = f"file://{local_path}"
+            uri = self._asset_store.put_file(asset_id, "audio/mpeg", str(local_path))
+        else:
+            uri = self._asset_store.put_bytes(asset_id, "audio/mpeg", audio_bytes)
         return NarrationResult(
             asset_id=asset_id,
             uri=uri,
             source_range=request.highlight.source_range,
             script=request.script,
+            local_uri=local_uri,
         )
 
 
@@ -301,6 +564,404 @@ def _confidence_from_logprob(avg_logprob: Any) -> float:
     score = 1.0 + float(avg_logprob)
     return min(1.0, max(0.0, score))
 
+
+class OpenAIResponsesHighlightSelector:
+    """Select source-bounded highlights with OpenAI structured output."""
+
+    def __init__(self, openai_client: Any, model: str) -> None:
+        self._openai_client = openai_client
+        self._model = model
+
+    def select(self, request: HighlightSelectionRequest) -> HighlightSelectionResult:
+        if not request.transcript_segments:
+            raise ValueError("transcript segments are required for highlight selection")
+        response = self._openai_client.responses.create(
+            model=self._model,
+            input=_highlight_prompt(request),
+            text={"format": _highlight_json_schema()},
+        )
+        payload = _json_response_payload(response)
+        raw_highlights = payload.get("highlights")
+        if not isinstance(raw_highlights, list) or not raw_highlights:
+            raise ValueError("OpenAI highlight output must include highlights")
+        known_segments = {segment.segment_id.value: segment for segment in request.transcript_segments}
+        highlights: list[HighlightRange] = []
+        seen_ids: set[str] = set()
+        for index, raw in enumerate(raw_highlights, start=1):
+            item = _require_mapping(raw, "highlight")
+            highlight_id_value = _required_payload_text(item, "id")
+            if highlight_id_value in seen_ids:
+                raise ValueError("OpenAI highlight output contains duplicate highlight ids")
+            seen_ids.add(highlight_id_value)
+            source_range = TimestampRange(_required_payload_int(item, "start_ms"), _required_payload_int(item, "end_ms"))
+            if not request.source.range.contains(source_range):
+                raise ValueError("OpenAI highlight range falls outside the source media")
+            segment_ids = _validated_segment_ids(item.get("segment_ids"), known_segments)
+            highlights.append(
+                HighlightRange(
+                    highlight_id=HighlightId(highlight_id_value or f"highlight-{index:02d}"),
+                    source_range=source_range,
+                    title=_required_payload_text(item, "title"),
+                    reason=_required_payload_text(item, "reason"),
+                    source_segment_ids=segment_ids,
+                )
+            )
+        return HighlightSelectionResult(tuple(highlights))
+
+
+class OpenAIResponsesTextGenerationService:
+    """Generate full transcript summary and platform copy from structured output."""
+
+    def __init__(self, openai_client: Any, asset_store: AssetStore, model: str) -> None:
+        self._openai_client = openai_client
+        self._asset_store = asset_store
+        self._model = model
+
+    def generate(self, request: TextGenerationRequest) -> TextGenerationResult:
+        if not request.highlights:
+            raise ValueError("highlights are required for text generation")
+        if not request.platform_configs:
+            raise ValueError("platform configs are required")
+        response = self._openai_client.responses.create(
+            model=self._model,
+            input=_text_generation_prompt(request),
+            text={"format": _text_output_json_schema(request.platform_configs)},
+        )
+        payload = _json_response_payload(response)
+        summary = _required_payload_text(payload, "full_transcript_summary")
+        raw_highlights = payload.get("highlights")
+        if not isinstance(raw_highlights, list):
+            raise ValueError("OpenAI text output must include highlight copy")
+
+        configs_by_id = {config.platform_id.value: config for config in request.platform_configs}
+        highlight_ids = {highlight.highlight_id.value for highlight in request.highlights}
+        outputs_by_id: dict[str, HighlightTextOutputArtifact] = {}
+        for raw in raw_highlights:
+            item = _require_mapping(raw, "highlight text")
+            highlight_id = _required_payload_text(item, "id")
+            if highlight_id not in highlight_ids:
+                raise ValueError("OpenAI text output referenced an unknown highlight id")
+            platforms = _require_mapping(item.get("platforms"), "platform copy")
+            by_platform: dict[PlatformId, PlatformHighlightText] = {}
+            unknown_platforms = sorted(str(platform_id) for platform_id in platforms if str(platform_id) not in configs_by_id)
+            if unknown_platforms:
+                raise ValueError("OpenAI text output referenced an unknown platform id")
+            for platform_id_value, config in configs_by_id.items():
+                platform_payload = _require_mapping(platforms.get(platform_id_value), "platform copy")
+                caption = _required_payload_text(platform_payload, "caption")
+                if len(caption) > config.max_caption_chars:
+                    raise ValueError("OpenAI platform caption exceeds configured limit")
+                headline = str(platform_payload.get("headline", "")).strip()
+                if config.headline_required and not headline:
+                    raise ValueError("OpenAI platform headline is required by platform config")
+                by_platform[config.platform_id] = PlatformHighlightText(
+                    platform_id=config.platform_id,
+                    headline=headline,
+                    caption=caption,
+                    tags=_validated_tags(platform_payload.get("tags")),
+                )
+            outputs_by_id[highlight_id] = HighlightTextOutputArtifact(
+                highlight_id=HighlightId(highlight_id),
+                by_platform=by_platform,
+            )
+
+        if set(outputs_by_id) != highlight_ids:
+            raise ValueError("OpenAI text output must include copy for every highlight")
+        transcript_text = " ".join(segment.text for segment in request.transcript_segments)
+        artifact_payload = {
+            "source_uri": request.source.original_uri,
+            "summary": summary,
+            "transcript_text": transcript_text,
+            "segments": [_segment_payload(segment) for segment in request.transcript_segments],
+            "highlights": [
+                {
+                    "id": highlight.highlight_id.value,
+                    "start_ms": highlight.source_range.start_ms,
+                    "end_ms": highlight.source_range.end_ms,
+                    "title": highlight.title,
+                    "reason": highlight.reason,
+                    "segment_ids": [segment_id.value for segment_id in highlight.source_segment_ids],
+                }
+                for highlight in request.highlights
+            ],
+            "platform_copy": {
+                highlight_id: {
+                    platform_id.value: to_primitive(platform_text)
+                    for platform_id, platform_text in output.by_platform.items()
+                }
+                for highlight_id, output in outputs_by_id.items()
+            },
+        }
+        asset_id = MediaAssetId(f"{request.job_id.value}-full-text")
+        uri = self._asset_store.put_bytes(
+            asset_id,
+            "application/json",
+            json.dumps(artifact_payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+        )
+        full_output = FullTextOutputArtifact(
+            asset_id=asset_id,
+            uri=uri,
+            transcript_text=transcript_text,
+            summary=summary,
+            segment_count=len(request.transcript_segments),
+        )
+        ordered_outputs = tuple(outputs_by_id[highlight.highlight_id.value] for highlight in request.highlights)
+        return TextGenerationResult(full_output, ordered_outputs)
+
+
+
+def audio_batch_file_loader(batch: AudioBatch) -> bytes:
+    path = _file_uri_path(batch.uri)
+    if path is None:
+        raise ValueError("audio batch URI must be a local file for OpenAI transcription")
+    return Path(path).read_bytes()
+
+
+def _highlight_prompt(request: HighlightSelectionRequest) -> str:
+    payload = {
+        "task": "Select concise posting highlights from transcript segments.",
+        "source": {
+            "uri": request.source.original_uri,
+            "filename": request.source.filename,
+            "duration_ms": request.source.duration_ms,
+        },
+        "segments": [_segment_payload(segment) for segment in request.transcript_segments],
+        "rules": [
+            "Return ranges in source milliseconds.",
+            "Ranges must stay inside 0..duration_ms.",
+            "Every highlight must reference existing segment ids.",
+        ],
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
+def _text_generation_prompt(request: TextGenerationRequest) -> str:
+    payload = {
+        "task": "Generate a transcript summary and platform-specific copy for configured platforms.",
+        "source": {
+            "uri": request.source.original_uri,
+            "filename": request.source.filename,
+            "duration_ms": request.source.duration_ms,
+        },
+        "segments": [_segment_payload(segment) for segment in request.transcript_segments],
+        "highlights": [
+            {
+                "id": highlight.highlight_id.value,
+                "start_ms": highlight.source_range.start_ms,
+                "end_ms": highlight.source_range.end_ms,
+                "title": highlight.title,
+                "reason": highlight.reason,
+                "segment_ids": [segment_id.value for segment_id in highlight.source_segment_ids],
+            }
+            for highlight in request.highlights
+        ],
+        "platforms": [
+            {
+                "id": config.platform_id.value,
+                "display_name": config.display_name,
+                "prompt": config.prompt_description,
+                "max_caption_chars": config.max_caption_chars,
+                "headline_required": config.headline_required,
+                "hashtag_style": config.hashtag_style,
+            }
+            for config in request.platform_configs
+        ],
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
+def _highlight_json_schema() -> dict[str, object]:
+    return {
+        "type": "json_schema",
+        "name": "grand_wizard_highlight_selection",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["highlights"],
+            "properties": {
+                "highlights": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["id", "start_ms", "end_ms", "title", "reason", "segment_ids"],
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1},
+                            "start_ms": {"type": "integer", "minimum": 0},
+                            "end_ms": {"type": "integer", "minimum": 1},
+                            "title": {"type": "string", "minLength": 1},
+                            "reason": {"type": "string", "minLength": 1},
+                            "segment_ids": {
+                                "type": "array",
+                                "minItems": 1,
+                                "items": {"type": "string", "minLength": 1},
+                            },
+                        },
+                    },
+                }
+            },
+        },
+    }
+
+
+def _text_output_json_schema(platform_configs: tuple[PlatformTextConfig, ...]) -> dict[str, object]:
+    platform_properties = {
+        config.platform_id.value: {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["headline", "caption", "tags"],
+            "properties": {
+                "headline": {"type": "string"},
+                "caption": {"type": "string", "minLength": 1, "maxLength": config.max_caption_chars},
+                "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
+            },
+        }
+        for config in platform_configs
+    }
+    return {
+        "type": "json_schema",
+        "name": "grand_wizard_text_outputs",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["full_transcript_summary", "highlights"],
+            "properties": {
+                "full_transcript_summary": {"type": "string", "minLength": 1},
+                "highlights": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["id", "platforms"],
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1},
+                            "platforms": {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": [config.platform_id.value for config in platform_configs],
+                                "properties": platform_properties,
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def _json_response_payload(response: Any) -> Mapping[str, Any]:
+    text = _response_text(response)
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError("OpenAI structured output was not valid JSON") from exc
+    return _require_mapping(payload, "OpenAI structured output")
+
+
+def _response_text(response: Any) -> str:
+    if isinstance(response, Mapping):
+        output_text = response.get("output_text")
+    else:
+        output_text = getattr(response, "output_text", None)
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text
+
+    output = response.get("output") if isinstance(response, Mapping) else getattr(response, "output", None)
+    if isinstance(output, list):
+        chunks: list[str] = []
+        for item in output:
+            content = item.get("content") if isinstance(item, Mapping) else getattr(item, "content", None)
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                text = part.get("text") if isinstance(part, Mapping) else getattr(part, "text", None)
+                if isinstance(text, str):
+                    chunks.append(text)
+        if chunks:
+            return "".join(chunks)
+    raise ValueError("OpenAI structured output did not include response text")
+
+
+def _segment_payload(segment: TranscriptSegment) -> dict[str, object]:
+    return {
+        "id": segment.segment_id.value,
+        "start_ms": segment.source_range.start_ms,
+        "end_ms": segment.source_range.end_ms,
+        "text": segment.text,
+        "confidence": segment.confidence,
+    }
+
+
+def _validated_segment_ids(value: object, known_segments: Mapping[str, TranscriptSegment]) -> tuple[TranscriptSegmentId, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("OpenAI highlight output must reference transcript segments")
+    segment_ids: list[TranscriptSegmentId] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip() or item.strip() not in known_segments:
+            raise ValueError("OpenAI highlight output referenced an unknown transcript segment")
+        segment_ids.append(TranscriptSegmentId(item.strip()))
+    return tuple(segment_ids)
+
+
+def _validated_tags(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise ValueError("OpenAI platform tags must be a list")
+    tags: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError("OpenAI platform tags must be strings")
+        tag = item.strip()
+        if tag:
+            tags.append(tag)
+    return tuple(tags)
+
+
+def _require_mapping(value: object, label: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be an object")
+    return value
+
+
+def _required_payload_text(payload: Mapping[str, Any], key: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"OpenAI output field {key} must be a non-empty string")
+    return value.strip()
+
+
+def _required_payload_int(payload: Mapping[str, Any], key: str) -> int:
+    value = payload.get(key)
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"OpenAI output field {key} must be an integer")
+    return value
+
+
+def _parse_gs_uri(uri: str) -> tuple[str, str] | None:
+    if not uri.startswith("gs://"):
+        return None
+    without_scheme = uri[5:]
+    bucket, separator, blob = without_scheme.partition("/")
+    if not separator or not bucket.strip() or not blob.strip():
+        return None
+    return bucket.strip(), blob.strip()
+
+
+def _file_uri_path(uri: str | None) -> str | None:
+    if uri is None or not uri.startswith("file://"):
+        return None
+    return uri[7:]
+
+
+def _seconds(milliseconds: int) -> str:
+    return f"{milliseconds / 1000:.3f}"
+
+
+def _require_non_empty_file(path: Path, label: str) -> None:
+    if not path.is_file() or path.stat().st_size <= 0:
+        raise ValueError(f"{label} was not written")
 
 class DeterministicMediaProcessor:
     def __init__(self, asset_store: AssetStore) -> None:

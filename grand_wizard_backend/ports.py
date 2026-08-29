@@ -116,6 +116,7 @@ class RawVideoUploadSessionCreator(Protocol):
 @dataclass(frozen=True, slots=True)
 class AudioExtractionRequest:
     job_id: ClipJobId
+    owner_id: str
     source: MediaSource
     batch_duration_ms: int = 30_000
 
@@ -151,6 +152,7 @@ class HighlightSelectionResult:
 @dataclass(frozen=True, slots=True)
 class ClipRenderRequest:
     job_id: ClipJobId
+    owner_id: str
     source: MediaSource
     highlight: HighlightRange
 
@@ -168,6 +170,7 @@ class NarrationResult:
     uri: str
     source_range: TimestampRange
     script: str
+    local_uri: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +207,27 @@ class AssetStore(Protocol):
     def put_bytes(self, asset_id: MediaAssetId, content_type: str, data: bytes) -> str:
         """Persist asset bytes and return a delivery URI."""
 
+
+    def put_file(self, asset_id: MediaAssetId, content_type: str, path: str) -> str:
+        """Persist an asset from a local file path and return a delivery URI."""
+
+
+@dataclass(frozen=True, slots=True)
+class MediaSourceLoadRequest:
+    job_id: ClipJobId
+    owner_id: str
+    source: MediaSource
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedMediaSource:
+    source: MediaSource
+    local_path: str
+
+
+class MediaSourceLoader(Protocol):
+    def load_source(self, request: MediaSourceLoadRequest) -> LoadedMediaSource:
+        """Validate and materialize an uploaded media source for processing."""
 
 class MediaProcessor(Protocol):
     def extract_audio(self, request: AudioExtractionRequest) -> AudioExtractionResult:

@@ -11,6 +11,8 @@ DEFAULT_PORT = 8080
 DEFAULT_TRANSCRIPTION_MODEL = "whisper-1"
 DEFAULT_TTS_MODEL = "tts-1"
 DEFAULT_TTS_VOICE = "alloy"
+DEFAULT_TEXT_MODEL = "gpt-4.1-mini"
+DEFAULT_RUNTIME_TEMP_DIR = ""
 
 
 
@@ -24,8 +26,10 @@ class RuntimeSettings:
     firebase_storage_bucket: str = ""
     openai_api_key: str = field(default="", repr=False)
     openai_transcription_model: str = DEFAULT_TRANSCRIPTION_MODEL
+    openai_text_model: str = DEFAULT_TEXT_MODEL
     openai_tts_model: str = DEFAULT_TTS_MODEL
     openai_tts_voice: str = DEFAULT_TTS_VOICE
+    runtime_temp_dir: str = DEFAULT_RUNTIME_TEMP_DIR
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "RuntimeSettings":
@@ -43,8 +47,10 @@ class RuntimeSettings:
             firebase_storage_bucket=_read_text_any(source, ("GRAND_WIZARD_FIREBASE_STORAGE_BUCKET", "FIREBASE_STORAGE_BUCKET"), ""),
             openai_api_key=_read_text(source, "OPENAI_API_KEY", ""),
             openai_transcription_model=_read_text(source, "OPENAI_TRANSCRIPTION_MODEL", DEFAULT_TRANSCRIPTION_MODEL),
+            openai_text_model=_read_text(source, "OPENAI_TEXT_MODEL", DEFAULT_TEXT_MODEL),
             openai_tts_model=_read_text(source, "OPENAI_TTS_MODEL", DEFAULT_TTS_MODEL),
             openai_tts_voice=_read_text(source, "OPENAI_TTS_VOICE", DEFAULT_TTS_VOICE),
+            runtime_temp_dir=_read_text(source, "GRAND_WIZARD_TEMP_DIR", DEFAULT_RUNTIME_TEMP_DIR),
         )
 
     def with_server_overrides(self, host: str | None = None, port: int | None = None) -> "RuntimeSettings":
@@ -100,6 +106,7 @@ class RuntimeSettings:
             "api_key_configured": self.openai_configured,
             "transcription_model_configured": bool(self.openai_transcription_model),
             "tts_model_configured": bool(self.openai_tts_model),
+            "text_model_configured": bool(self.openai_text_model),
             "tts_voice_configured": bool(self.openai_tts_voice),
             "ready": self.openai_configured,
         }
@@ -110,15 +117,6 @@ def _read_text(env: Mapping[str, str], name: str, default: str) -> str:
     if value is None:
         return default
     return value.strip()
-
-def _read_text_any(env: Mapping[str, str], names: tuple[str, ...], default: str) -> str:
-    for name in names:
-        value = env.get(name)
-        if value is not None and value.strip() != "":
-            return value.strip()
-    return default
-
-
 
 def _read_text_any(env: Mapping[str, str], names: tuple[str, ...], default: str) -> str:
     for name in names:
