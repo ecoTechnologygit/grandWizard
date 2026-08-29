@@ -5,7 +5,14 @@ from typing import Callable
 
 from .domain import ClipJob
 from .http_api import route
-from .pipeline import ClipPipeline, build_local_pipeline, runtime_pipeline_factory, sample_video_request
+from .pipeline import (
+    ClipPipeline,
+    build_local_pipeline,
+    runtime_pipeline_factory,
+    sample_video_request,
+    upload_session_creator_factory,
+)
+from .ports import RawVideoUploadSessionCreator
 from .settings import RuntimeSettings
 
 
@@ -17,10 +24,11 @@ def run_local_smoke(pipeline: ClipPipeline | None = None) -> ClipJob:
 def make_handler(
     pipeline_factory: Callable[[], ClipPipeline] | None = None,
     settings: RuntimeSettings | None = None,
+    upload_session_factory: Callable[[], RawVideoUploadSessionCreator] | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     runtime_settings = settings or RuntimeSettings.from_env()
     make_pipeline = pipeline_factory or runtime_pipeline_factory(runtime_settings)
-
+    make_upload_session = upload_session_factory or upload_session_creator_factory(runtime_settings)
     class GrandWizardHandler(BaseHTTPRequestHandler):
         server_version = "GrandWizardBackend/0.1"
 
@@ -29,7 +37,17 @@ def make_handler(
 
         def do_POST(self) -> None:
             body = self.rfile.read(_content_length(self.headers))
-            self._write_response(route("POST", self.path, make_pipeline, self.headers, runtime_settings, body=body))
+            self._write_response(
+                route(
+                    "POST",
+                    self.path,
+                    make_pipeline,
+                    self.headers,
+                    runtime_settings,
+                    body=body,
+                    upload_session_factory=make_upload_session,
+                )
+            )
 
         def do_OPTIONS(self) -> None:
             self._write_response(route("OPTIONS", self.path, make_pipeline, self.headers, runtime_settings))

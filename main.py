@@ -4,7 +4,7 @@ from firebase_admin import firestore, initialize_app, storage
 from firebase_functions import https_fn, options
 
 from grand_wizard_backend.http_api import route
-from grand_wizard_backend.pipeline import runtime_pipeline_factory
+from grand_wizard_backend.pipeline import runtime_pipeline_factory, upload_session_creator_factory
 from grand_wizard_backend.settings import RuntimeSettings
 initialize_app()
 
@@ -28,6 +28,10 @@ def api(req: https_fn.Request) -> https_fn.Response:
         headers=req.headers,
         settings=settings,
         body=_request_body(req),
+        upload_session_factory=upload_session_creator_factory(
+            settings,
+            storage_bucket_factory=lambda bucket_name: storage.bucket(bucket_name),
+        ),
     )
     return https_fn.Response(
         response.body,

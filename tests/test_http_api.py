@@ -13,6 +13,7 @@ from grand_wizard_backend.pipeline import (
     build_local_pipeline,
     build_runtime_pipeline,
     runtime_pipeline_factory,
+    upload_session_creator_factory,
 )
 from grand_wizard_backend.settings import RuntimeSettings
 from grand_wizard_backend.server import make_handler
@@ -33,6 +34,18 @@ def create_payload(**overrides: object) -> dict[str, object]:
         "filename": "raw-gameplay.mp4",
         "duration_ms": 90_000,
         "content_type": "video/mp4",
+    }
+    payload.update(overrides)
+    return payload
+
+
+def upload_payload(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "owner_id": "owner-browser",
+        "filename": "raw-gameplay.mp4",
+        "content_type": "video/mp4",
+        "byte_size": 524_288_000,
+        "duration_ms": 90_000,
     }
     payload.update(overrides)
     return payload
@@ -76,6 +89,58 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertEqual(manifest, created["delivery"])
         self.assertEqual(manifest["clip_assets"][0]["source_range"], created["highlights"][0]["source_range"])
 
+    def test_create_upload_session_returns_local_instructions_and_job_source_uri(self) -> None:
+        upload = route(
+            "POST",
+            "/uploads",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(upload_payload(filename="../raw gameplay.mov", content_type="video/quicktime")),
+        )
+
+        self.assertEqual(upload.status.value, 201)
+        session = json.loads(upload.body)
+        self.assertEqual(session["owner_id"], "owner-browser")
+        self.assertEqual(session["filename"], "../raw gameplay.mov")
+        self.assertEqual(session["content_type"], "video/quicktime")
+        self.assertEqual(session["byte_size"], 524_288_000)
+        self.assertEqual(session["duration_ms"], 90_000)
+        self.assertTrue(session["source_uri"].startswith("local://uploads/owner-browser/"))
+        self.assertTrue(session["source_uri"].endswith("/raw-gameplay.mov"))
+        self.assertNotIn("..", session["source_uri"])
+        self.assertEqual(
+            session["upload"],
+            {
+                "headers": {"Content-Type": "video/quicktime"},
+                "method": "PUT",
+                "mode": "local-direct",
+                "storage_path": session["source_uri"].removeprefix("local://"),
+                "url": session["source_uri"],
+            },
+        )
+
+        create = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                create_payload(
+                    source_uri=session["source_uri"],
+                    filename=session["filename"],
+                    duration_ms=session["duration_ms"],
+                    content_type=session["content_type"],
+                )
+            ),
+        )
+        created = json.loads(create.body)
+
+        self.assertEqual(create.status.value, 201)
+        self.assertEqual(created["source"]["original_uri"], session["source_uri"])
+        self.assertEqual(created["source"]["content_type"], "video/quicktime")
+
     def test_bad_json_and_validation_failures_return_safe_400_payloads(self) -> None:
         bad_json = route("POST", "/jobs", self.pipeline_factory, AUTH_HEADERS, self.settings, body="{")
         invalid = route(
@@ -96,6 +161,35 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertNotIn("Traceback", invalid.body.decode())
         self.assertNotIn(OWNER_TOKEN, invalid.body.decode())
 
+
+    def test_invalid_upload_sessions_return_safe_400_payloads(self) -> None:
+        bad_json = route("POST", "/uploads", self.pipeline_factory, AUTH_HEADERS, self.settings, body="{")
+        invalid_size = route(
+            "POST",
+            "/uploads",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(upload_payload(byte_size=0)),
+        )
+        full_bytes_attempt = route(
+            "POST",
+            "/uploads",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(upload_payload(data="not accepted through functions")),
+        )
+
+        self.assertEqual(bad_json.status.value, 400)
+        self.assertEqual(json.loads(bad_json.body), {"error": "invalid json"})
+        for response in (invalid_size, full_bytes_attempt):
+            self.assertEqual(response.status.value, 400)
+            payload = json.loads(response.body)
+            self.assertEqual(payload["error"], "invalid request")
+            self.assertNotIn("Traceback", response.body.decode())
+            self.assertNotIn(OWNER_TOKEN, response.body.decode())
+
     def test_missing_job_routes_return_404_without_identifier_or_internal_detail(self) -> None:
         missing_state = route("GET", "/jobs/job-does-not-exist", self.pipeline_factory, AUTH_HEADERS, self.settings)
         missing_delivery = route(
@@ -114,13 +208,14 @@ class JobHttpApiTests(unittest.TestCase):
 
     def test_owner_auth_is_required_for_every_non_health_job_endpoint_when_configured(self) -> None:
         health = route("GET", "/health", self.pipeline_factory, settings=self.settings)
+        upload = route("POST", "/uploads", self.pipeline_factory, settings=self.settings, body=json.dumps(upload_payload()))
         create = route("POST", "/jobs", self.pipeline_factory, settings=self.settings, body=json.dumps(create_payload()))
         state = route("GET", "/jobs/job-any", self.pipeline_factory, settings=self.settings)
         delivery = route("GET", "/jobs/job-any/delivery", self.pipeline_factory, settings=self.settings)
         sample = route("POST", "/jobs/sample", self.pipeline_factory, settings=self.settings)
 
         self.assertEqual(health.status.value, 200)
-        for response in (create, state, delivery, sample):
+        for response in (upload, create, state, delivery, sample):
             self.assertEqual(response.status.value, 401)
             self.assertEqual(json.loads(response.body), {"error": "owner authentication required"})
             self.assertNotIn(OWNER_TOKEN, response.body.decode())
@@ -331,6 +426,114 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
         self.assertGreaterEqual(len(bucket.blobs), 4)
         self.assertTrue(all(name.startswith("grand-wizard/") for name in bucket.blobs))
 
+    def test_production_upload_session_uses_firebase_storage_resumable_boundary(self) -> None:
+        settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_ENV": "production",
+                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                "FIREBASE_PROJECT_ID": "grand-wizard-test",
+                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+            }
+        )
+        bucket = RecordingBucket("grand-wizard-test.appspot.com")
+        upload_factory = upload_session_creator_factory(settings, storage_bucket_factory=lambda bucket_name: bucket)
+
+        response = route(
+            "POST",
+            "/api/uploads",
+            headers=AUTH_HEADERS,
+            settings=settings,
+            body=json.dumps(upload_payload(filename="../../Final Match.MOV", content_type="video/quicktime")),
+            upload_session_factory=upload_factory,
+        )
+        session = json.loads(response.body)
+        storage_path = session["upload"]["storage_path"]
+        blob = bucket.blobs[storage_path]
+
+        self.assertEqual(response.status.value, 201)
+        self.assertTrue(storage_path.startswith("uploads/owner-browser/"))
+        self.assertTrue(storage_path.endswith("/Final-Match.MOV"))
+        self.assertNotIn("..", storage_path)
+        self.assertEqual(session["source_uri"], f"gs://grand-wizard-test.appspot.com/{storage_path}")
+        self.assertEqual(session["upload"]["mode"], "firebase-resumable")
+        self.assertEqual(session["upload"]["method"], "PUT")
+        self.assertEqual(session["upload"]["url"], f"https://upload.test/{storage_path}")
+        self.assertEqual(session["upload"]["headers"], {"Content-Type": "video/quicktime"})
+        self.assertEqual(blob.resumable_sessions, [{"content_type": "video/quicktime", "size": 524_288_000}])
+        self.assertEqual(blob.data, b"")
+
+    def test_production_upload_session_configuration_failures_are_safe_503s(self) -> None:
+        missing_bucket_settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_ENV": "production",
+                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                "FIREBASE_PROJECT_ID": "grand-wizard-test",
+            }
+        )
+        factory_calls: list[str] = []
+
+        def storage_bucket_factory(bucket_name: str) -> object:
+            factory_calls.append(bucket_name)
+            raise AssertionError("Storage factory should not run with invalid production settings")
+
+        response = route(
+            "POST",
+            "/uploads",
+            headers=AUTH_HEADERS,
+            settings=missing_bucket_settings,
+            body=json.dumps(upload_payload()),
+            upload_session_factory=upload_session_creator_factory(
+                missing_bucket_settings,
+                storage_bucket_factory=storage_bucket_factory,
+            ),
+        )
+
+        self.assertEqual(response.status.value, 503)
+        self.assertEqual(
+            json.loads(response.body),
+            {
+                "error": "runtime configuration error",
+                "message": "Firebase project and storage bucket must be configured in production",
+            },
+        )
+        self.assertEqual(factory_calls, [])
+
+        unsafe_secret = "firebase-service-account-secret"
+
+        def broken_storage_bucket(bucket_name: str) -> object:
+            raise RuntimeError(f"Traceback: credential {unsafe_secret} failed for {bucket_name}")
+
+        configured_settings = RuntimeSettings.from_env(
+            {
+                "GRAND_WIZARD_ENV": "production",
+                "GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN,
+                "FIREBASE_PROJECT_ID": "grand-wizard-test",
+                "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
+            }
+        )
+        broken = route(
+            "POST",
+            "/uploads",
+            headers=AUTH_HEADERS,
+            settings=configured_settings,
+            body=json.dumps(upload_payload()),
+            upload_session_factory=upload_session_creator_factory(
+                configured_settings,
+                storage_bucket_factory=broken_storage_bucket,
+            ),
+        )
+
+        self.assertEqual(broken.status.value, 503)
+        self.assertEqual(
+            json.loads(broken.body),
+            {
+                "error": "runtime configuration error",
+                "message": SAFE_FIREBASE_CONSTRUCTION_MESSAGE,
+            },
+        )
+        self.assertNotIn("Traceback", broken.body.decode())
+        self.assertNotIn(unsafe_secret, broken.body.decode())
+
 
 def build_local_create_request(**overrides: object):
     from grand_wizard_backend.ports import ClipJobCreateRequest
@@ -399,6 +602,11 @@ class RecordingBlob:
         self.name = name
         self.content_type = ""
         self.data = b""
+        self.resumable_sessions: list[dict[str, object]] = []
+
+    def create_resumable_upload_session(self, content_type: str, size: int | None = None) -> str:
+        self.resumable_sessions.append({"content_type": content_type, "size": size})
+        return f"https://upload.test/{self.name}"
 
     def upload_from_file(self, file_obj, content_type: str, rewind: bool) -> None:
         if rewind:

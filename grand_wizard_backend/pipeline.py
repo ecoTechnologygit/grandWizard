@@ -11,8 +11,10 @@ from .adapters import (
     DeterministicTranscriptionService,
     FirebaseAssetStore,
     FirebaseJobStateStore,
+    FirebaseRawVideoUploadSessionCreator,
     LocalAssetStore,
     LocalDeliveryService,
+    LocalRawVideoUploadSessionCreator,
     LocalJobStateStore,
 )
 from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
@@ -29,6 +31,7 @@ from .ports import (
     JobStateStore,
     MediaProcessor,
     NarrationRequest,
+    RawVideoUploadSessionCreator,
     NarrationService,
     TextGenerationRequest,
     TextGenerationService,
@@ -247,6 +250,45 @@ def runtime_pipeline_factory(
         )
 
     return make_pipeline
+
+def build_upload_session_creator(
+    settings: RuntimeSettings | None = None,
+    *,
+    storage_bucket: object | None = None,
+) -> RawVideoUploadSessionCreator:
+    runtime_settings = settings or RuntimeSettings.from_env()
+    if runtime_settings.grand_wizard_env == "local":
+        return LocalRawVideoUploadSessionCreator()
+
+    _validate_production_settings(runtime_settings)
+    if storage_bucket is None:
+        raise RuntimeConfigurationError("Firebase Storage bucket is required for upload sessions in production")
+    return FirebaseRawVideoUploadSessionCreator(storage_bucket)
+
+
+def upload_session_creator_factory(
+    settings: RuntimeSettings | None = None,
+    *,
+    storage_bucket_factory: Callable[[str], object] | None = None,
+) -> Callable[[], RawVideoUploadSessionCreator]:
+    runtime_settings = settings or RuntimeSettings.from_env()
+    if runtime_settings.grand_wizard_env == "local":
+        creator = LocalRawVideoUploadSessionCreator()
+        return lambda: creator
+
+    def make_creator() -> RawVideoUploadSessionCreator:
+        _validate_production_settings(runtime_settings)
+        try:
+            storage_bucket = (
+                storage_bucket_factory(runtime_settings.firebase_storage_bucket)
+                if storage_bucket_factory is not None
+                else None
+            )
+        except Exception as exc:
+            raise RuntimeConfigurationError(_FIREBASE_CLIENT_CONSTRUCTION_ERROR) from exc
+        return build_upload_session_creator(runtime_settings, storage_bucket=storage_bucket)
+
+    return make_creator
 
 
 def _validate_production_settings(runtime_settings: RuntimeSettings) -> None:

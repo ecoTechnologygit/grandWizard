@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Mapping, Protocol
 
 from .domain import (
     AudioBatch,
@@ -60,6 +60,57 @@ class ClipJobStateResponse:
 class ClipJobDeliveryResponse:
     delivery: DeliveryManifest
 
+
+@dataclass(frozen=True, slots=True)
+class RawVideoUploadSessionRequest:
+    owner_id: str
+    filename: str
+    content_type: str
+    byte_size: int | None = None
+    duration_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.owner_id.strip():
+            raise ValueError("owner_id is required")
+        if not self.filename.strip():
+            raise ValueError("filename is required")
+        if not self.content_type.strip():
+            raise ValueError("content_type is required")
+        if not self.content_type.strip().lower().startswith("video/"):
+            raise ValueError("content_type must be a video media type")
+        if self.byte_size is not None and self.byte_size <= 0:
+            raise ValueError("byte_size must be positive when provided")
+        if self.duration_ms is not None and self.duration_ms <= 0:
+            raise ValueError("duration_ms must be positive when provided")
+
+
+@dataclass(frozen=True, slots=True)
+class RawVideoUploadInstructions:
+    mode: str
+    method: str
+    url: str
+    headers: Mapping[str, str]
+    storage_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class RawVideoUploadSessionResponse:
+    owner_id: str
+    filename: str
+    content_type: str
+    byte_size: int | None
+    duration_ms: int | None
+    source_uri: str
+    upload: RawVideoUploadInstructions
+
+
+class UploadSessionConfigurationError(RuntimeError):
+    """Raised when upload session instructions cannot be created safely."""
+
+
+class RawVideoUploadSessionCreator(Protocol):
+    def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
+        """Create direct-to-storage upload instructions for a raw video."""
 
 @dataclass(frozen=True, slots=True)
 class AudioExtractionRequest:

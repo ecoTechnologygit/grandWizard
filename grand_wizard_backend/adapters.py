@@ -29,11 +29,15 @@ from .ports import (
     HighlightSelectionRequest,
     HighlightSelectionResult,
     NarrationRequest,
+    RawVideoUploadInstructions,
+    RawVideoUploadSessionRequest,
+    RawVideoUploadSessionResponse,
     NarrationResult,
     TextGenerationRequest,
     TextGenerationResult,
     TranscriptionRequest,
     TranscriptionResult,
+    UploadSessionConfigurationError,
 )
 from .serialization import to_primitive
 
@@ -97,6 +101,115 @@ class FirebaseAssetStore:
         blob = self._storage_bucket.blob(f"{self._prefix}/{asset_id.value}")
         blob.upload_from_file(BytesIO(data), content_type=content_type, rewind=True)
         return f"gs://{self._storage_bucket.name}/{blob.name}"
+
+class LocalRawVideoUploadSessionCreator:
+    """Deterministic upload-session adapter for local tests and development."""
+
+    def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
+        storage_path = raw_video_upload_path(request)
+        source_uri = f"local://{storage_path}"
+        return RawVideoUploadSessionResponse(
+            owner_id=request.owner_id,
+            filename=request.filename,
+            content_type=request.content_type,
+            byte_size=request.byte_size,
+            duration_ms=request.duration_ms,
+            source_uri=source_uri,
+            upload=RawVideoUploadInstructions(
+                mode="local-direct",
+                method="PUT",
+                url=source_uri,
+                headers={"Content-Type": request.content_type},
+                storage_path=storage_path,
+            ),
+        )
+
+
+class FirebaseRawVideoUploadSessionCreator:
+    """Creates Firebase Storage resumable upload sessions without receiving media bytes."""
+
+    _CONFIGURATION_ERROR = "Firebase Storage upload sessions could not be created from production configuration"
+
+    def __init__(self, storage_bucket: Any) -> None:
+        self._storage_bucket = storage_bucket
+
+    def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
+        storage_path = raw_video_upload_path(request)
+        bucket_name = str(getattr(self._storage_bucket, "name", "")).strip()
+        if not bucket_name:
+            raise UploadSessionConfigurationError("Firebase Storage bucket name is required for upload sessions")
+        try:
+            blob = self._storage_bucket.blob(storage_path)
+            create_session = getattr(blob, "create_resumable_upload_session", None)
+            if not callable(create_session):
+                raise UploadSessionConfigurationError(
+                    "Firebase Storage bucket does not support resumable upload sessions"
+                )
+            try:
+                upload_url = create_session(content_type=request.content_type, size=request.byte_size)
+            except TypeError:
+                upload_url = create_session(content_type=request.content_type)
+        except UploadSessionConfigurationError:
+            raise
+        except Exception as exc:
+            raise UploadSessionConfigurationError(self._CONFIGURATION_ERROR) from exc
+        return RawVideoUploadSessionResponse(
+            owner_id=request.owner_id,
+            filename=request.filename,
+            content_type=request.content_type,
+            byte_size=request.byte_size,
+            duration_ms=request.duration_ms,
+            source_uri=f"gs://{bucket_name}/{storage_path}",
+            upload=RawVideoUploadInstructions(
+                mode="firebase-resumable",
+                method="PUT",
+                url=str(upload_url),
+                headers={"Content-Type": request.content_type},
+                storage_path=storage_path,
+            ),
+        )
+
+
+def raw_video_upload_path(request: RawVideoUploadSessionRequest) -> str:
+    owner_segment = _safe_path_segment(request.owner_id, "owner")
+    filename = _safe_filename(request.filename)
+    size_token = request.byte_size if request.byte_size is not None else "unknown-size"
+    duration_token = request.duration_ms if request.duration_ms is not None else "unknown-duration"
+    session_segment = _safe_path_segment(
+        f"{request.owner_id}-{request.filename}-{size_token}-{duration_token}",
+        "raw-video",
+    )
+    return f"uploads/{owner_segment}/{session_segment}/{filename}"
+
+
+def _safe_filename(filename: str) -> str:
+    leaf = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    if leaf in ("", ".", ".."):
+        return "video-upload"
+    cleaned = []
+    previous_dash = False
+    for char in leaf:
+        if char.isalnum() or char in ("-", "_", "."):
+            cleaned.append(char)
+            previous_dash = False
+        elif not previous_dash:
+            cleaned.append("-")
+            previous_dash = True
+    safe = "".join(cleaned).strip(".-")
+    return safe or "video-upload"
+
+
+def _safe_path_segment(value: str, fallback: str) -> str:
+    cleaned = []
+    previous_dash = False
+    for char in value.lower():
+        if char.isalnum() or char == "_":
+            cleaned.append(char)
+            previous_dash = False
+        elif not previous_dash:
+            cleaned.append("-")
+            previous_dash = True
+    return "".join(cleaned).strip("-_") or fallback
 
 
 class OpenAIWhisperTranscriptionService:

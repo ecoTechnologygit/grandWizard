@@ -6,8 +6,22 @@ from http import HTTPStatus
 from typing import Callable, Mapping
 
 from .domain import ClipJobId, ClipJobState, PlatformId
-from .pipeline import ClipPipeline, RuntimeConfigurationError, runtime_pipeline_factory, sample_video_request
-from .ports import ClipJobCreateRequest, ClipJobCreateResponse, ClipJobDeliveryResponse, ClipJobStateResponse
+from .pipeline import (
+    ClipPipeline,
+    RuntimeConfigurationError,
+    runtime_pipeline_factory,
+    sample_video_request,
+    upload_session_creator_factory,
+)
+from .ports import (
+    ClipJobCreateRequest,
+    ClipJobCreateResponse,
+    ClipJobDeliveryResponse,
+    ClipJobStateResponse,
+    RawVideoUploadSessionCreator,
+    RawVideoUploadSessionRequest,
+    UploadSessionConfigurationError,
+)
 from .settings import RuntimeSettings
 from .serialization import to_primitive
 
@@ -46,6 +60,7 @@ def route(
     headers: Mapping[str, str] | None = None,
     settings: RuntimeSettings | None = None,
     body: bytes | str | None = None,
+    upload_session_factory: Callable[[], RawVideoUploadSessionCreator] | None = None,
 ) -> HttpJsonResponse:
     runtime_settings = settings or RuntimeSettings.from_env()
     normalized_method = method.upper()
@@ -57,6 +72,10 @@ def route(
         return HttpJsonResponse(HTTPStatus.OK, runtime_settings.health_payload())
     if not is_owner_request(headers, runtime_settings):
         return HttpJsonResponse(HTTPStatus.UNAUTHORIZED, {"error": "owner authentication required"})
+
+    if normalized_method == "POST" and normalized_path == "/uploads":
+        make_upload_session = upload_session_factory or _default_upload_session_factory(runtime_settings)
+        return _create_upload_session(make_upload_session, body)
 
     make_pipeline = pipeline_factory or _default_pipeline_factory(runtime_settings)
     if normalized_method == "POST" and normalized_path == "/jobs":
@@ -84,6 +103,25 @@ def is_owner_request(headers: Mapping[str, str] | None, settings: RuntimeSetting
             return True
 
     return _header_value(headers, "x-grand-wizard-owner-token") == settings.owner_token
+
+
+def _create_upload_session(
+    upload_session_factory: Callable[[], RawVideoUploadSessionCreator],
+    body: bytes | str | None,
+) -> HttpJsonResponse:
+    request_payload = _json_payload(body)
+    if isinstance(request_payload, HttpJsonResponse):
+        return request_payload
+    try:
+        request = _upload_request_from_payload(request_payload)
+        session = upload_session_factory().create_upload_session(request)
+    except (RuntimeConfigurationError, UploadSessionConfigurationError) as exc:
+        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+    except (KeyError, TypeError, ValueError) as exc:
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": _safe_message(exc)})
+    except Exception:
+        return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "upload session creation failed"})
+    return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(session))
 
 
 def _create_job(pipeline_factory: Callable[[], ClipPipeline], body: bytes | str | None) -> HttpJsonResponse:
@@ -158,6 +196,20 @@ def _create_request_from_payload(payload: Mapping[str, object]) -> ClipJobCreate
         platform_config_selection=_optional_text(payload, "platform_config_selection"),
     )
 
+def _upload_request_from_payload(payload: Mapping[str, object]) -> RawVideoUploadSessionRequest:
+    allowed_fields = {"owner_id", "filename", "content_type", "byte_size", "duration_ms"}
+    unknown_fields = sorted(str(key) for key in payload if key not in allowed_fields)
+    if unknown_fields:
+        raise ValueError(f"unsupported upload request field {unknown_fields[0]}")
+    return RawVideoUploadSessionRequest(
+        owner_id=_required_text(payload, "owner_id"),
+        filename=_required_text(payload, "filename"),
+        content_type=_required_text(payload, "content_type"),
+        byte_size=_optional_int(payload, "byte_size"),
+        duration_ms=_optional_int(payload, "duration_ms"),
+    )
+
+
 
 def _required_text(payload: Mapping[str, object], key: str) -> str:
     value = payload.get(key)
@@ -181,6 +233,15 @@ def _required_int(payload: Mapping[str, object], key: str) -> int:
         raise ValueError(f"{key} is required")
     return value
 
+def _optional_int(payload: Mapping[str, object], key: str) -> int | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"{key} must be an integer when provided")
+    return value
+
+
 
 def _platform_ids(value: object) -> tuple[PlatformId, ...]:
     if value in (None, ()):
@@ -202,6 +263,9 @@ def _default_pipeline_factory(settings: RuntimeSettings) -> Callable[[], ClipPip
             _LOCAL_PIPELINE = runtime_pipeline_factory(settings)()
         return lambda: _LOCAL_PIPELINE  # type: ignore[return-value]
     return runtime_pipeline_factory(settings)
+
+def _default_upload_session_factory(settings: RuntimeSettings) -> Callable[[], RawVideoUploadSessionCreator]:
+    return upload_session_creator_factory(settings)
 
 
 def _match_job_route(path: str) -> tuple[str | None, bool]:
