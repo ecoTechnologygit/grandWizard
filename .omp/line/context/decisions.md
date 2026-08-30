@@ -11,3 +11,4 @@ T6 — Bind Firebase Storage resumable sessions to the HTTP Origin header — Go
 T7 — Production media jobs use Firebase Storage downloads, OpenAI transcription/responses/speech, and ffmpeg temp-file rendering behind explicit production config — deployed non-sample jobs must fail closed without credentials while local dev/tests stay deterministic.
 T8 — Clamp only narrow Whisper batch-boundary drift at the transcription adapter — preserves persisted source-range invariants while tolerating encoder/model timestamp rounding.
 T9 — Default clips keep original video and audio without generated narration — owner wants short-form source clips plus platform captions, so TTS/mux narration is no longer on the production path.
+T9 — Reuse persisted clip_jobs for owner-scoped delivered-results library — avoids duplicating delivery payloads while binding every result/read/advance path to the authenticated owner scope.
