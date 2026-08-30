@@ -95,11 +95,11 @@ def route(
     if normalized_method == "POST" and job_id and job_action == "advance":
         return _advance_job(make_pipeline, job_id, body)
     if normalized_method == "GET" and job_id and job_action == "delivery":
-        return _get_job_delivery(make_pipeline, job_id, _optional_owner_id_from_query(query_params))
+        return _get_job_delivery(make_pipeline, job_id, runtime_settings.owner_id, query_params)
     if normalized_method == "GET" and job_id and job_action == "result":
         return _get_job_result(make_pipeline, job_id, runtime_settings.owner_id, query_params)
     if normalized_method == "GET" and job_id and job_action is None:
-        return _get_job(make_pipeline, job_id, _optional_owner_id_from_query(query_params))
+        return _get_job(make_pipeline, job_id, runtime_settings.owner_id, query_params)
 
     return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -201,16 +201,22 @@ def _list_delivered_jobs(
     return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobLibraryResponse(items)))
 
 
-def _get_job(pipeline_factory: Callable[[], ClipPipeline], job_id: str, owner_id: str | None = None) -> HttpJsonResponse:
-    if owner_id is not None and not owner_id:
-        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "owner_id is required"})
+def _get_job(
+    pipeline_factory: Callable[[], ClipPipeline],
+    job_id: str,
+    authenticated_owner_id: str,
+    query_params: Mapping[str, tuple[str, ...]],
+) -> HttpJsonResponse:
+    owner_id = _authenticated_owner_scope_from_optional_query(query_params, authenticated_owner_id)
+    if isinstance(owner_id, HttpJsonResponse):
+        return owner_id
     try:
         job = pipeline_factory().job_store.get(ClipJobId(job_id))
     except RuntimeConfigurationError as exc:
         return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
     except KeyError:
         return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
-    if owner_id is not None and job.owner_id != owner_id:
+    if job.owner_id != owner_id:
         return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
     return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobStateResponse(job).job))
 
@@ -218,19 +224,19 @@ def _get_job(pipeline_factory: Callable[[], ClipPipeline], job_id: str, owner_id
 def _get_job_delivery(
     pipeline_factory: Callable[[], ClipPipeline],
     job_id: str,
-    owner_id: str | None = None,
+    authenticated_owner_id: str,
+    query_params: Mapping[str, tuple[str, ...]],
 ) -> HttpJsonResponse:
-    if owner_id is not None and not owner_id:
-        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "owner_id is required"})
+    owner_id = _authenticated_owner_scope_from_optional_query(query_params, authenticated_owner_id)
+    if isinstance(owner_id, HttpJsonResponse):
+        return owner_id
     try:
         job = pipeline_factory().job_store.get(ClipJobId(job_id))
     except RuntimeConfigurationError as exc:
         return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
     except KeyError:
         return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
-    if owner_id is not None and job.owner_id != owner_id:
-        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
-    if job.state is not ClipJobState.DELIVERED or job.delivery is None:
+    if job.owner_id != owner_id or job.state is not ClipJobState.DELIVERED or job.delivery is None:
         return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
     return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobDeliveryResponse(job.delivery).delivery))
 
@@ -412,6 +418,24 @@ def _authenticated_owner_scope_from_query(
             {"error": "runtime configuration error", "message": "authenticated owner id is not configured"},
         )
     if requested_owner_id != owner_id:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+    return owner_id
+
+
+def _authenticated_owner_scope_from_optional_query(
+    params: Mapping[str, tuple[str, ...]],
+    authenticated_owner_id: str,
+) -> str | HttpJsonResponse:
+    owner_id = authenticated_owner_id.strip()
+    if not owner_id:
+        return HttpJsonResponse(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            {"error": "runtime configuration error", "message": "authenticated owner id is not configured"},
+        )
+    requested_owner_id = _optional_owner_id_from_query(params)
+    if "owner_id" in params and requested_owner_id is None:
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "owner_id is required"})
+    if requested_owner_id is not None and requested_owner_id != owner_id:
         return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
     return owner_id
 

@@ -183,6 +183,58 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertEqual(rival_result.status.value, 404)
         self.assertEqual(json.loads(rival_result.body), {"error": "not found"})
 
+    def test_legacy_job_state_and_delivery_reads_are_bound_to_authenticated_owner(self) -> None:
+        rival = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                create_payload(
+                    owner_id="other-owner",
+                    filename="rival-legacy-read.mp4",
+                    source_uri="local://uploads/other-owner/rival-legacy-read.mp4",
+                )
+            ),
+        )
+        self.assertEqual(rival.status.value, 201)
+        rival_job_id = json.loads(rival.body)["job_id"]
+        self.advance_to_delivered(rival_job_id)
+
+        state_without_owner = route("GET", f"/jobs/{rival_job_id}", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        delivery_without_owner = route(
+            "GET",
+            f"/jobs/{rival_job_id}/delivery",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+        )
+        state_with_spoofed_owner = route(
+            "GET",
+            f"/jobs/{rival_job_id}?owner_id=other-owner",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+        )
+        delivery_with_spoofed_owner = route(
+            "GET",
+            f"/jobs/{rival_job_id}/delivery?owner_id=other-owner",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+        )
+
+        for response in (
+            state_without_owner,
+            delivery_without_owner,
+            state_with_spoofed_owner,
+            delivery_with_spoofed_owner,
+        ):
+            self.assertEqual(response.status.value, 404)
+            self.assertEqual(json.loads(response.body), {"error": "not found"})
+            self.assertNotIn("rival-legacy-read.mp4", response.body.decode())
+
     def test_reopened_result_returns_delivery_detail_and_source_video_link_when_available(self) -> None:
         create = route(
             "POST",

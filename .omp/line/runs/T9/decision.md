@@ -9,10 +9,10 @@
 ## Tradeoffs
 - The library/result endpoints still accept `owner_id` so the existing private console can keep one URL shape, but it is now an assertion that must match `GRAND_WIZARD_OWNER_ID`; it is not treated as the trust boundary.
 - Local listing uses job-store save order as completion recency because persisted jobs do not yet carry timestamps. The response includes `completed_at: null` until a timestamp-bearing persistence schema exists; the UI labels that honestly.
-- Existing legacy `GET /jobs/{job_id}` and `/delivery` behavior remains available, with optional owner filtering when `owner_id` is supplied, to avoid a wider API cutover outside this task.
+- Existing legacy `GET /jobs/{job_id}` and `/delivery` reads also resolve against `GRAND_WIZARD_OWNER_ID`; an omitted `owner_id` no longer bypasses owner enforcement, and a supplied mismatched assertion returns `404`.
 
 ## Alternatives rejected
 - A separate library collection/table was rejected because it would duplicate delivery data and add consistency problems before the existing `clip_jobs` model is exhausted.
 - Manual trim handles or any editor surface were rejected as explicitly out of scope for this task.
 - Search, filters, pagination, retry/delete/rename controls, and failed-job recovery actions were rejected as out of scope for the first delivered-results library.
-- Trusting the query-string `owner_id` as the authenticated owner boundary was rejected because any valid owner token could otherwise enumerate or reopen another persisted owner’s delivered results by changing only the URL.
+- Trusting the query-string `owner_id` as the authenticated owner boundary was rejected because any valid owner token could otherwise read, enumerate, or reopen another persisted owner’s delivered results by changing only the URL.
