@@ -87,7 +87,7 @@ def route(
     if normalized_method == "POST" and normalized_path == "/jobs":
         return _create_job(make_pipeline, body)
     if normalized_method == "GET" and normalized_path == "/jobs":
-        return _list_delivered_jobs(make_pipeline, query_params)
+        return _list_delivered_jobs(make_pipeline, runtime_settings.owner_id, query_params)
     if normalized_method == "POST" and normalized_path == "/jobs/sample":
         return _run_sample_job(make_pipeline)
 
@@ -97,7 +97,7 @@ def route(
     if normalized_method == "GET" and job_id and job_action == "delivery":
         return _get_job_delivery(make_pipeline, job_id, _optional_owner_id_from_query(query_params))
     if normalized_method == "GET" and job_id and job_action == "result":
-        return _get_job_result(make_pipeline, job_id, query_params)
+        return _get_job_result(make_pipeline, job_id, runtime_settings.owner_id, query_params)
     if normalized_method == "GET" and job_id and job_action is None:
         return _get_job(make_pipeline, job_id, _optional_owner_id_from_query(query_params))
 
@@ -187,9 +187,10 @@ def _run_sample_job(pipeline_factory: Callable[[], ClipPipeline]) -> HttpJsonRes
 
 def _list_delivered_jobs(
     pipeline_factory: Callable[[], ClipPipeline],
+    authenticated_owner_id: str,
     query_params: Mapping[str, tuple[str, ...]],
 ) -> HttpJsonResponse:
-    owner_id = _required_owner_id_from_query(query_params)
+    owner_id = _authenticated_owner_scope_from_query(query_params, authenticated_owner_id)
     if isinstance(owner_id, HttpJsonResponse):
         return owner_id
     try:
@@ -237,9 +238,10 @@ def _get_job_delivery(
 def _get_job_result(
     pipeline_factory: Callable[[], ClipPipeline],
     job_id: str,
+    authenticated_owner_id: str,
     query_params: Mapping[str, tuple[str, ...]],
 ) -> HttpJsonResponse:
-    owner_id = _required_owner_id_from_query(query_params)
+    owner_id = _authenticated_owner_scope_from_query(query_params, authenticated_owner_id)
     if isinstance(owner_id, HttpJsonResponse):
         return owner_id
     try:
@@ -393,6 +395,24 @@ def _required_owner_id_from_query(params: Mapping[str, tuple[str, ...]]) -> str 
     owner_id = _optional_owner_id_from_query(params)
     if owner_id is None:
         return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "owner_id is required"})
+    return owner_id
+
+
+def _authenticated_owner_scope_from_query(
+    params: Mapping[str, tuple[str, ...]],
+    authenticated_owner_id: str,
+) -> str | HttpJsonResponse:
+    requested_owner_id = _required_owner_id_from_query(params)
+    if isinstance(requested_owner_id, HttpJsonResponse):
+        return requested_owner_id
+    owner_id = authenticated_owner_id.strip()
+    if not owner_id:
+        return HttpJsonResponse(
+            HTTPStatus.SERVICE_UNAVAILABLE,
+            {"error": "runtime configuration error", "message": "authenticated owner id is not configured"},
+        )
+    if requested_owner_id != owner_id:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
     return owner_id
 
 

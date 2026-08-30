@@ -1,22 +1,21 @@
 # T9 plan
 
-## Approach
-- Reuse persisted `clip_jobs`/job store data to add an owner-scoped delivered-job library endpoint instead of introducing a second results store.
-- Extend backend ports/adapters/serialization only as needed to list delivered jobs newest-first and expose an original-source open/download link when storage can still provide one.
-- Preserve existing owner token semantics for every new route and keep incomplete/cross-owner jobs hidden.
-- Add static console library navigation that lists delivered jobs and reuses the existing delivery-detail renderer for reopened jobs, including source-video unavailable state.
+## Rework approach
+- Add a server-side authenticated owner id to runtime settings, sourced from `GRAND_WIZARD_OWNER_ID` with the existing private-console owner id as the local default.
+- Treat `owner_id` on delivered library/result requests as a client-selected scope that must match the authenticated owner context before any job-store query or job load.
+- Keep successful owner-browser library/result behavior unchanged, including delivered-only filtering, newest-first ordering, recognizable filenames, source-video link status, and reused delivery detail rendering.
+- Adjust the focused backend tests so the same valid owner token cannot list or reopen a delivered job whose persisted owner is `other-owner`, even when the request supplies `owner_id=other-owner`.
 
 ## Files expected to touch
-- `grand_wizard_backend/ports.py`
-- `grand_wizard_backend/adapters.py`
-- `grand_wizard_backend/serialization.py`
+- `grand_wizard_backend/settings.py`
 - `grand_wizard_backend/http_api.py`
-- `web/index.html`
-- `web/app.js`
-- `web/styles.css`
 - `tests/test_http_api.py`
-- `web/app.test.js`
+- `tests/test_foundation.py`
+- `.env.example`
+- `.omp/line/runs/T9/plan.md`
+- `.omp/line/runs/T9/decision.md`
+- `.omp/line/runs/T9/handoff.md`
 
 ## Focused test plan
-- Backend focused tests for delivered-only, newest-first, owner-scoped library listing and original source link availability/unavailability.
-- Frontend focused tests for loading the previous-results view, selecting a delivered job, rendering existing delivery detail, and showing source-video unavailable without hiding other artifacts.
+- Run only targeted HTTP API unit tests for the delivered library and reopened-result behavior.
+- Include one settings parsing check if the new authenticated owner setting needs direct coverage.

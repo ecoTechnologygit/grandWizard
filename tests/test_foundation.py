@@ -45,6 +45,7 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(settings.grand_wizard_env, "local")
         self.assertEqual(settings.host, "127.0.0.1")
         self.assertEqual(settings.port, 8080)
+        self.assertEqual(settings.owner_id, "owner-browser")
         self.assertFalse(settings.owner_auth_configured)
         self.assertFalse(settings.firebase_configured)
         self.assertFalse(settings.openai_configured)
@@ -71,6 +72,7 @@ class RuntimeSettingsTests(unittest.TestCase):
                 "GRAND_WIZARD_HOST": "0.0.0.0",
                 "GRAND_WIZARD_PORT": "9090",
                 "GRAND_WIZARD_OWNER_TOKEN": "configured-test-token",
+                "GRAND_WIZARD_OWNER_ID": "configured-owner",
                 "FIREBASE_PROJECT_ID": "grand-wizard-test",
                 "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
                 "OPENAI_API_KEY": "configured-openai-key",
@@ -86,6 +88,7 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(settings.host, "0.0.0.0")
         self.assertEqual(settings.port, 9090)
         self.assertTrue(settings.owner_auth_configured)
+        self.assertEqual(settings.owner_id, "configured-owner")
         self.assertTrue(settings.firebase_configured)
         self.assertTrue(settings.openai_configured)
         self.assertEqual(settings.firebase_project_id, "grand-wizard-test")

@@ -53,7 +53,7 @@ def upload_payload(**overrides: object) -> dict[str, object]:
 
 class JobHttpApiTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN})
+        self.settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN, "GRAND_WIZARD_OWNER_ID": "owner-browser"})
         self.pipeline = build_local_pipeline()
         self.pipeline_factory = lambda: self.pipeline
 
@@ -163,6 +163,13 @@ class JobHttpApiTests(unittest.TestCase):
 
         response = route("GET", "/jobs?owner_id=owner-browser", self.pipeline_factory, AUTH_HEADERS, self.settings)
         other_owner_response = route("GET", "/jobs?owner_id=other-owner", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        rival_result = route(
+            "GET",
+            f"/jobs/{rival_job_id}/result?owner_id=other-owner",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+        )
 
         self.assertEqual(response.status.value, 200)
         jobs = json.loads(response.body)["jobs"]
@@ -171,7 +178,10 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertTrue(all(item["clip_count"] > 0 for item in jobs))
         self.assertNotIn("failed.mp4", [item["filename"] for item in jobs])
         self.assertNotIn("created.mp4", [item["filename"] for item in jobs])
-        self.assertEqual([item["job_id"] for item in json.loads(other_owner_response.body)["jobs"]], [rival_job_id])
+        self.assertEqual(other_owner_response.status.value, 404)
+        self.assertEqual(json.loads(other_owner_response.body), {"error": "not found"})
+        self.assertEqual(rival_result.status.value, 404)
+        self.assertEqual(json.loads(rival_result.body), {"error": "not found"})
 
     def test_reopened_result_returns_delivery_detail_and_source_video_link_when_available(self) -> None:
         create = route(

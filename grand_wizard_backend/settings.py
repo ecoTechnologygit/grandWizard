@@ -14,6 +14,7 @@ DEFAULT_TTS_VOICE = "alloy"
 DEFAULT_TEXT_MODEL = "gpt-4.1-mini"
 DEFAULT_RUNTIME_TEMP_DIR = ""
 
+DEFAULT_OWNER_ID = "owner-browser"
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +22,7 @@ class RuntimeSettings:
     grand_wizard_env: str = DEFAULT_ENVIRONMENT
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
+    owner_id: str = DEFAULT_OWNER_ID
     owner_token: str = field(default="", repr=False)
     firebase_project_id: str = ""
     firebase_storage_bucket: str = ""
@@ -42,6 +44,7 @@ class RuntimeSettings:
             grand_wizard_env=grand_wizard_env,
             host=_read_text(source, "GRAND_WIZARD_HOST", DEFAULT_HOST),
             port=_read_port(source),
+            owner_id=_read_text(source, "GRAND_WIZARD_OWNER_ID", DEFAULT_OWNER_ID),
             owner_token=_read_text(source, "GRAND_WIZARD_OWNER_TOKEN", ""),
             firebase_project_id=_read_text_any(source, ("GRAND_WIZARD_FIREBASE_PROJECT_ID", "FIREBASE_PROJECT_ID"), ""),
             firebase_storage_bucket=_read_text_any(source, ("GRAND_WIZARD_FIREBASE_STORAGE_BUCKET", "FIREBASE_STORAGE_BUCKET"), ""),
