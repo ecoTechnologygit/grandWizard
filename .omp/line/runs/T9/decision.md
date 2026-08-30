@@ -5,6 +5,7 @@
 - Expose `GET /jobs?owner_id=...` for delivered-job library items and `GET /jobs/{job_id}/result?owner_id=...` for reopening a delivered result, but bind that requested owner scope to the server-side authenticated owner id before listing/loading persisted jobs.
 - Keep the existing delivery manifest serialization intact and wrap it only for reopened/full result navigation, so clip downloads, transcript, summary, source ranges, and platform copy stay sourced from the same delivery data used after processing.
 - Generate original source links through the existing asset-store download URL boundary. Firebase storage sources without existing download-token metadata get a token patched onto the blob when the source exists; missing/unlinkable sources return an unavailable state while preserving all other artifacts.
+- Firebase `main.py:api` now passes the shared router a full path containing `req.query_string`; the router remains the only place that parses and enforces query `owner_id` assertions.
 
 ## Tradeoffs
 - The library/result endpoints still accept `owner_id` so the existing private console can keep one URL shape, but it is now an assertion that must match `GRAND_WIZARD_OWNER_ID`; it is not treated as the trust boundary.
@@ -18,3 +19,4 @@
 - Search, filters, pagination, retry/delete/rename controls, and failed-job recovery actions were rejected as out of scope for the first delivered-results library.
 - Trusting the query-string `owner_id` as the authenticated owner boundary was rejected because any valid owner token could otherwise read, enumerate, or reopen another persisted owner’s delivered results by changing only the URL.
 - Trusting advance-route job ids after bearer-token auth alone was rejected because already-delivered jobs would otherwise echo rival delivery data before any owner check.
+- Parsing query parameters in `main.py` before calling the router was rejected because it would duplicate route-owned request semantics and risk another owner-scope convention.

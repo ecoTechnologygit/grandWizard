@@ -21,7 +21,7 @@ def api(req: https_fn.Request) -> https_fn.Response:
     settings = RuntimeSettings.from_env()
     response = route(
         req.method,
-        req.path,
+        _request_path(req),
         pipeline_factory=runtime_pipeline_factory(
             settings,
             firestore_client_factory=firestore.client,
@@ -40,6 +40,18 @@ def api(req: https_fn.Request) -> https_fn.Response:
         status=response.status.value,
         headers=response.headers,
     )
+
+
+def _request_path(req: https_fn.Request) -> str:
+    path = getattr(req, "path", "/") or "/"
+    if "?" in path:
+        return path
+    query_string = getattr(req, "query_string", b"")
+    if not query_string:
+        return path
+    if isinstance(query_string, bytes):
+        query_string = query_string.decode("utf-8")
+    return f"{path}?{query_string}"
 
 def _request_body(req: https_fn.Request) -> bytes:
     get_data = getattr(req, "get_data", None)

@@ -19,6 +19,7 @@ from grand_wizard_backend.adapters import (
 )
 from grand_wizard_backend.domain import (
     AudioBatch,
+    ClipJobId,
     ClipJobState,
     HighlightId,
     HighlightRange,
@@ -492,6 +493,132 @@ class FirebaseEntrypointTests(unittest.TestCase):
             self.assertEqual(rejected.status, 401)
             self.assertEqual(accepted.status, 201)
             self.assertEqual(json.loads(accepted.body)["state"], ClipJobState.DELIVERED.value)
+        finally:
+            sys.modules.pop("main", None)
+            if previous_main is not None:
+                sys.modules["main"] = previous_main
+            for name, module in previous_modules.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+
+    def test_firebase_function_entrypoint_preserves_query_strings_for_owner_scoped_routes(self) -> None:
+        initialized = []
+        function_options = {}
+
+        class FakeResponse:
+            def __init__(self, body: bytes, status: int, headers: dict[str, str]) -> None:
+                self.body = body
+                self.status = status
+                self.headers = headers
+
+        class FakeRequest:
+            def __init__(
+                self,
+                method: str,
+                path: str,
+                *,
+                query_string: bytes = b"",
+                headers: dict[str, str] | None = None,
+                body: bytes = b"",
+            ) -> None:
+                self.method = method
+                self.path = path
+                self.query_string = query_string
+                self.headers = headers or {}
+                self.data = body
+
+        firebase_admin = types.ModuleType("firebase_admin")
+        firebase_admin.initialize_app = lambda: initialized.append(True)
+        firebase_admin.firestore = types.SimpleNamespace(client=lambda: object())
+        firebase_admin.storage = types.SimpleNamespace(bucket=lambda bucket_name: object())
+
+        firebase_functions = types.ModuleType("firebase_functions")
+        firebase_functions.options = types.SimpleNamespace(
+            MemoryOption=types.SimpleNamespace(MB_512="512MiB", GB_1="1GiB", GB_2="2GiB")
+        )
+        firebase_functions.https_fn = types.SimpleNamespace(
+            Request=object,
+            Response=FakeResponse,
+            on_request=lambda **kwargs: function_options.update(kwargs) or (lambda handler: handler),
+        )
+
+        previous_main = sys.modules.pop("main", None)
+        module_names = ("firebase_admin", "firebase_functions")
+        previous_modules = {name: sys.modules.get(name) for name in module_names}
+        try:
+            sys.modules["firebase_admin"] = firebase_admin
+            sys.modules["firebase_functions"] = firebase_functions
+            env = {"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token", "GRAND_WIZARD_OWNER_ID": "owner-browser"}
+            with patch.dict("os.environ", env, clear=True):
+                main_module = importlib.import_module("main")
+                pipeline = build_local_pipeline()
+                main_module.runtime_pipeline_factory = lambda settings, **kwargs: lambda: pipeline
+                auth_headers = {"Authorization": "Bearer configured-test-token"}
+                create_body = json.dumps(
+                    {
+                        "owner_id": "owner-browser",
+                        "source_uri": "local://uploads/owner-browser/cloud-query.mp4",
+                        "filename": "cloud-query.mp4",
+                        "duration_ms": 90_000,
+                        "content_type": "video/mp4",
+                    }
+                ).encode("utf-8")
+
+                created = main_module.api(FakeRequest("POST", "/jobs", headers=auth_headers, body=create_body))
+                self.assertEqual(created.status, 201)
+                job_id = json.loads(created.body)["job_id"]
+                job = pipeline.job_store.get(ClipJobId(job_id))
+                while job.state is not ClipJobState.DELIVERED:
+                    job = pipeline.advance(ClipJobId(job_id), platform_ids=(PlatformId("tiktok"),))
+
+                library = main_module.api(
+                    FakeRequest("GET", "/jobs", query_string=b"owner_id=owner-browser", headers=auth_headers)
+                )
+                result = main_module.api(
+                    FakeRequest(
+                        "GET",
+                        f"/jobs/{job_id}/result",
+                        query_string=b"owner_id=owner-browser",
+                        headers=auth_headers,
+                    )
+                )
+                state_spoofed = main_module.api(
+                    FakeRequest("GET", f"/jobs/{job_id}", query_string=b"owner_id=other-owner", headers=auth_headers)
+                )
+                delivery_spoofed = main_module.api(
+                    FakeRequest(
+                        "GET",
+                        f"/jobs/{job_id}/delivery",
+                        query_string=b"owner_id=other-owner",
+                        headers=auth_headers,
+                    )
+                )
+                advance_spoofed = main_module.api(
+                    FakeRequest(
+                        "POST",
+                        f"/jobs/{job_id}/advance",
+                        query_string=b"owner_id=other-owner",
+                        headers=auth_headers,
+                        body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}).encode("utf-8"),
+                    )
+                )
+
+            self.assertTrue(initialized)
+            self.assertEqual(library.status, 200)
+            library_payload = json.loads(library.body)
+            self.assertEqual([item["job_id"] for item in library_payload["jobs"]], [job_id])
+            self.assertEqual(library_payload["jobs"][0]["filename"], "cloud-query.mp4")
+            self.assertEqual(result.status, 200)
+            result_payload = json.loads(result.body)
+            self.assertEqual(result_payload["job"]["job_id"], job_id)
+            self.assertEqual(result_payload["delivery"], result_payload["job"]["delivery"])
+            self.assertEqual(result_payload["source_video"]["download_url"], "local://uploads/owner-browser/cloud-query.mp4")
+            for response in (state_spoofed, delivery_spoofed, advance_spoofed):
+                self.assertEqual(response.status, 404)
+                self.assertEqual(json.loads(response.body), {"error": "not found"})
+                self.assertNotIn("cloud-query.mp4", response.body.decode())
         finally:
             sys.modules.pop("main", None)
             if previous_main is not None:
