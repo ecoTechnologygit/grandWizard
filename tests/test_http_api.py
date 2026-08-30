@@ -106,6 +106,120 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertEqual(manifest, delivered["delivery"])
         self.assertEqual(manifest["clip_assets"][0]["source_range"], delivered["highlights"][0]["source_range"])
 
+
+    def test_delivered_job_library_is_owner_scoped_delivered_only_and_newest_first(self) -> None:
+        older = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(filename="older-delivered.mp4", source_uri="local://uploads/owner-browser/older-delivered.mp4")),
+        )
+        older_job_id = json.loads(older.body)["job_id"]
+        self.advance_to_delivered(older_job_id)
+
+        failed = self.pipeline.create(
+            build_local_create_request(filename="failed.mp4", source_uri="local://uploads/owner-browser/failed.mp4")
+        )
+        self.pipeline.job_store.save(failed.fail("deterministic failure after create"))
+        created = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(filename="created.mp4", source_uri="local://uploads/owner-browser/created.mp4")),
+        )
+        self.assertEqual(created.status.value, 201)
+
+        rival = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                create_payload(
+                    owner_id="other-owner",
+                    filename="rival-delivered.mp4",
+                    source_uri="local://uploads/other-owner/rival-delivered.mp4",
+                )
+            ),
+        )
+        rival_job_id = json.loads(rival.body)["job_id"]
+        self.advance_to_delivered(rival_job_id)
+
+        newer = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(filename="newer-delivered.mp4", source_uri="local://uploads/owner-browser/newer-delivered.mp4")),
+        )
+        newer_job_id = json.loads(newer.body)["job_id"]
+        self.advance_to_delivered(newer_job_id)
+
+        response = route("GET", "/jobs?owner_id=owner-browser", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        other_owner_response = route("GET", "/jobs?owner_id=other-owner", self.pipeline_factory, AUTH_HEADERS, self.settings)
+
+        self.assertEqual(response.status.value, 200)
+        jobs = json.loads(response.body)["jobs"]
+        self.assertEqual([item["job_id"] for item in jobs], [newer_job_id, older_job_id])
+        self.assertEqual([item["filename"] for item in jobs], ["newer-delivered.mp4", "older-delivered.mp4"])
+        self.assertTrue(all(item["clip_count"] > 0 for item in jobs))
+        self.assertNotIn("failed.mp4", [item["filename"] for item in jobs])
+        self.assertNotIn("created.mp4", [item["filename"] for item in jobs])
+        self.assertEqual([item["job_id"] for item in json.loads(other_owner_response.body)["jobs"]], [rival_job_id])
+
+    def test_reopened_result_returns_delivery_detail_and_source_video_link_when_available(self) -> None:
+        create = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(filename="source-available.mp4", source_uri="local://uploads/owner-browser/source-available.mp4")),
+        )
+        job_id = json.loads(create.body)["job_id"]
+        delivered = self.advance_to_delivered(job_id)
+
+        response = route("GET", f"/jobs/{job_id}/result?owner_id=owner-browser", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        cross_owner = route("GET", f"/jobs/{job_id}/result?owner_id=other-owner", self.pipeline_factory, AUTH_HEADERS, self.settings)
+
+        self.assertEqual(response.status.value, 200)
+        result = json.loads(response.body)
+        self.assertEqual(result["job"], delivered)
+        self.assertEqual(result["delivery"], delivered["delivery"])
+        self.assertEqual(result["source_video"]["filename"], "source-available.mp4")
+        self.assertEqual(result["source_video"]["download_url"], "local://uploads/owner-browser/source-available.mp4")
+        self.assertIsNone(result["source_video"]["unavailable_reason"])
+        self.assertEqual(cross_owner.status.value, 404)
+        self.assertEqual(json.loads(cross_owner.body), {"error": "not found"})
+
+    def test_reopened_result_keeps_artifacts_when_original_source_link_is_unavailable(self) -> None:
+        create = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(filename="source-gone.mp4", source_uri="gs://missing-source-bucket/source-gone.mp4")),
+        )
+        job_id = json.loads(create.body)["job_id"]
+        delivered = self.advance_to_delivered(job_id)
+
+        response = route("GET", f"/jobs/{job_id}/result?owner_id=owner-browser", self.pipeline_factory, AUTH_HEADERS, self.settings)
+
+        self.assertEqual(response.status.value, 200)
+        result = json.loads(response.body)
+        self.assertIsNone(result["source_video"]["download_url"])
+        self.assertEqual(result["source_video"]["unavailable_reason"], "Original source video access is unavailable.")
+        self.assertEqual(result["delivery"]["clip_assets"], delivered["delivery"]["clip_assets"])
+        self.assertEqual(result["delivery"]["full_text_output"], delivered["delivery"]["full_text_output"])
+        self.assertEqual(result["delivery"]["highlight_text_outputs"], delivered["delivery"]["highlight_text_outputs"])
+
     def test_create_upload_session_returns_local_instructions_and_job_source_uri(self) -> None:
         upload = route(
             "POST",
@@ -516,6 +630,19 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
         self.assertGreaterEqual(len(bucket.blobs), 3)
         self.assertTrue(all(name.startswith(("grand-wizard/", "uploads/")) for name in bucket.blobs))
 
+        result_response = route(
+            "GET",
+            f"/jobs/{job.job_id.value}/result?owner_id=owner-browser",
+            lambda: pipeline,
+            AUTH_HEADERS,
+            settings,
+        )
+        source_video = json.loads(result_response.body)["source_video"]
+        self.assertEqual(result_response.status.value, 200)
+        self.assertTrue(source_video["download_url"].startswith("https://firebasestorage.googleapis.com/"))
+        self.assertIn("uploads%2Fowner-browser%2Fsession%2Fraw-gameplay.mp4", source_video["download_url"])
+        self.assertIsNone(source_video["unavailable_reason"])
+
     def test_production_upload_session_uses_firebase_storage_resumable_boundary(self) -> None:
         settings = RuntimeSettings.from_env(
             {
@@ -703,6 +830,25 @@ class RecordingCollection:
     def document(self, document_id: str):
         return RecordingDocument(self.documents, document_id)
 
+    def where(self, field: str, operator: str, value: object):
+        return RecordingQuery(self.documents, ((field, operator, value),))
+
+
+class RecordingQuery:
+    def __init__(self, documents: dict[str, dict], filters: tuple[tuple[str, str, object], ...]) -> None:
+        self.documents = documents
+        self.filters = filters
+
+    def where(self, field: str, operator: str, value: object):
+        return RecordingQuery(self.documents, (*self.filters, (field, operator, value)))
+
+    def stream(self):
+        snapshots = []
+        for payload in self.documents.values():
+            if all(operator == "==" and payload.get(field) == value for field, operator, value in self.filters):
+                snapshots.append(RecordingSnapshot(payload))
+        return tuple(snapshots)
+
 
 class RecordingDocument:
     def __init__(self, documents: dict[str, dict], document_id: str) -> None:
@@ -742,6 +888,8 @@ class RecordingBlob:
         self.name = name
         self.content_type = ""
         self.data = data
+        self.metadata: dict[str, str] | None = None
+        self.patch_count = 0
         self.resumable_sessions: list[dict[str, object]] = []
 
     def create_resumable_upload_session(
@@ -758,6 +906,15 @@ class RecordingBlob:
             file_obj.seek(0)
         self.content_type = content_type
         self.data = file_obj.read()
+
+    def exists(self) -> bool:
+        return bool(self.data)
+
+    def reload(self) -> None:
+        return None
+
+    def patch(self) -> None:
+        self.patch_count += 1
 
     def download_to_filename(self, filename: str) -> None:
         with open(filename, "wb") as file_obj:

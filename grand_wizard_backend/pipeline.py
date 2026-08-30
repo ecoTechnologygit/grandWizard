@@ -79,6 +79,10 @@ class ClipPipeline:
     def job_store(self) -> JobStateStore:
         return self._components.job_store
 
+    @property
+    def asset_store(self) -> AssetStore:
+        return self._components.asset_store
+
     def create(self, request: ClipJobCreateRequest) -> ClipJob:
         job = self._new_job(request)
         self._components.job_store.save(job)

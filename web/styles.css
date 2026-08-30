@@ -212,7 +212,8 @@ h3 {
 
 .panel--config,
 .panel--source,
-.panel--timeline {
+.panel--timeline,
+.panel--library {
   min-height: 380px;
   padding: 24px;
 }
@@ -478,6 +479,36 @@ input:focus-visible {
   background: rgba(76, 14, 10, 0.38);
 }
 
+.library-empty {
+  display: grid;
+  min-height: 170px;
+  place-content: center;
+  color: var(--dim);
+  text-align: center;
+}
+
+.library-list {
+  display: grid;
+  gap: 12px;
+}
+
+.library-job {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 15px;
+  border: 1px solid rgba(245, 240, 223, 0.11);
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.library-job p {
+  margin: 7px 0 0;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
 .empty-results {
   display: grid;
   min-height: 180px;
@@ -657,7 +688,8 @@ input:focus-visible {
   .field-grid,
   .metric-row,
   .clip-row,
-  .copy-head {
+  .copy-head,
+  .library-job {
     display: grid;
     grid-template-columns: 1fr;
   }

@@ -16,6 +16,7 @@ from .domain import (
     AudioBatch,
     ClipJob,
     ClipJobId,
+    ClipJobState,
     DeliveryManifest,
     FullTextOutputArtifact,
     HighlightId,
@@ -59,15 +60,29 @@ from .serialization import to_primitive
 class LocalJobStateStore:
     def __init__(self) -> None:
         self._jobs: dict[ClipJobId, ClipJob] = {}
+        self._save_order: dict[ClipJobId, int] = {}
+        self._next_save_order = 0
 
     def save(self, job: ClipJob) -> None:
+        self._next_save_order += 1
         self._jobs[job.job_id] = job
+        self._save_order[job.job_id] = self._next_save_order
 
     def get(self, job_id: ClipJobId) -> ClipJob:
         try:
             return self._jobs[job_id]
         except KeyError as exc:
             raise KeyError(f"unknown clip job {job_id.value}") from exc
+
+    def list_delivered(self, owner_id: str) -> tuple[ClipJob, ...]:
+        owner = owner_id.strip()
+        jobs = (
+            job
+            for job in self._jobs.values()
+            if job.owner_id == owner and job.state is ClipJobState.DELIVERED and job.delivery is not None
+        )
+        return tuple(sorted(jobs, key=lambda job: self._save_order.get(job.job_id, 0), reverse=True))
+
 
 
 class LocalAssetStore:
@@ -108,6 +123,34 @@ class FirebaseJobStateStore:
             raise KeyError(f"unknown clip job {job_id.value}")
         return self._decode_job(data)
 
+    def list_delivered(self, owner_id: str) -> tuple[ClipJob, ...]:
+        query = (
+            self._firestore_client.collection("clip_jobs")
+            .where("owner_id", "==", owner_id.strip())
+            .where("state", "==", ClipJobState.DELIVERED.value)
+        )
+        snapshots = tuple(query.stream())
+        ordered = sorted(snapshots, key=_snapshot_updated_at, reverse=True)
+        jobs = []
+        for snapshot in ordered:
+            data = snapshot.to_dict()
+            if data is not None:
+                job = self._decode_job(data)
+                if job.delivery is not None:
+                    jobs.append(job)
+        return tuple(jobs)
+
+
+
+def _snapshot_updated_at(snapshot: Any) -> object:
+    update_time = getattr(snapshot, "update_time", None)
+    if update_time is not None:
+        return update_time
+    read_time = getattr(snapshot, "read_time", None)
+    if read_time is not None:
+        return read_time
+    return ""
+
 
 class FirebaseAssetStore:
     """Cloud Storage-shaped boundary for rendered clips and text artifacts."""
@@ -144,6 +187,9 @@ class FirebaseAssetStore:
         if bucket_name != self._storage_bucket.name:
             return uri
         blob = self._storage_bucket.blob(blob_name)
+        exists = getattr(blob, "exists", None)
+        if callable(exists) and not exists():
+            return uri
         metadata = getattr(blob, "metadata", None)
         if not metadata:
             reload_blob = getattr(blob, "reload", None)
@@ -151,6 +197,12 @@ class FirebaseAssetStore:
                 reload_blob()
             metadata = getattr(blob, "metadata", None)
         token = self._download_token(metadata)
+        if not token:
+            self._attach_download_token(blob)
+            patch = getattr(blob, "patch", None)
+            if callable(patch):
+                patch()
+            token = self._download_token(getattr(blob, "metadata", None))
         if not token:
             return uri
         return "https://firebasestorage.googleapis.com/v0/b/{bucket}/o/{blob}?alt=media&token={token}".format(

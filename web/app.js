@@ -112,6 +112,15 @@
     };
   }
 
+  function libraryUrl(backendUrl, ownerId) {
+    return normalizeBackendUrl(backendUrl) + "/jobs?owner_id=" + encodeURIComponent(sanitizeText(ownerId));
+  }
+
+  function jobResultUrl(backendUrl, jobId, ownerId) {
+    return normalizeBackendUrl(backendUrl) + "/jobs/" + encodeURIComponent(sanitizeText(jobId)) + "/result?owner_id=" + encodeURIComponent(sanitizeText(ownerId));
+  }
+
+
   function stageFromStatus(stage, status) {
     if (status === 401 || status === 403) {
       return "auth";
@@ -127,7 +136,8 @@
       "upload-session": "Upload session creation failed.",
       "job-create": "Clip job creation failed.",
       "job-process": "Clip job processing failed.",
-      "delivery-fetch": "Delivery fetch failed."
+      "delivery-fetch": "Delivery fetch failed.",
+      "library-fetch": "Library fetch failed."
     };
     return safeApiMessage(payload, defaults[stage] || "Request failed.");
   }
@@ -252,15 +262,38 @@
         job = payload;
         progress("job-process", "done");
         progress("delivery-fetch", "active");
-        return callJson(fetchImpl, backendUrl + "/jobs/" + encodeURIComponent(job.job_id) + "/delivery", {
+        return callJson(fetchImpl, jobResultUrl(backendUrl, job.job_id, options.ownerId), {
           method: "GET",
           headers: headers
         }, "delivery-fetch");
       })
-      .then(function (delivery) {
+      .then(function (result) {
         progress("delivery-fetch", "done");
-        return { session: session, job: job, delivery: delivery };
+        return {
+          session: session,
+          job: result && result.job ? result.job : job,
+          delivery: result && result.delivery ? result.delivery : result,
+          source_video: result && result.source_video ? result.source_video : null
+        };
       });
+  }
+
+  function fetchLibrary(options) {
+    assertConfigured(options);
+    var fetchImpl = options.fetchImpl || root.fetch;
+    return callJson(fetchImpl, libraryUrl(options.backendUrl, options.ownerId), {
+      method: "GET",
+      headers: authHeaders(options.ownerToken)
+    }, "library-fetch");
+  }
+
+  function fetchJobResult(options) {
+    assertConfigured(options);
+    var fetchImpl = options.fetchImpl || root.fetch;
+    return callJson(fetchImpl, jobResultUrl(options.backendUrl, options.jobId, options.ownerId), {
+      method: "GET",
+      headers: authHeaders(options.ownerToken)
+    }, "delivery-fetch");
   }
 
   function humanStage(stage) {
@@ -271,7 +304,8 @@
       "direct-upload": "direct Storage upload",
       "job-create": "clip job creation",
       "job-process": "clip job processing",
-      "delivery-fetch": "delivery fetch"
+      "delivery-fetch": "delivery fetch",
+      "library-fetch": "previous results fetch"
     };
     return labels[stage] || "request";
   }
@@ -324,6 +358,8 @@
     var clips = Array.isArray(delivery.clip_assets) ? delivery.clip_assets : [];
     var fullText = delivery.full_text_output || job.full_text_output || {};
     var highlightText = Array.isArray(delivery.highlight_text_outputs) ? delivery.highlight_text_outputs : [];
+    var sourceVideo = payload.source_video || null;
+
 
     target.className = "results-grid";
     target.innerHTML = [
@@ -334,6 +370,7 @@
       renderMetric("Duration", formatMs(source.duration_ms)),
       renderMetric("Content type", source.content_type || "unknown"),
       "</article>",
+      renderSourceVideo(sourceVideo, source),
       "<article class=\"result-card\"><h3>Clip metadata</h3>",
       renderClips(clips, highlights),
       "</article>",
@@ -346,6 +383,43 @@
       "</article>"
     ].join("");
     bindCopyButtons(target);
+  }
+
+  function renderSourceVideo(sourceVideo, source) {
+    var filename = (sourceVideo && sourceVideo.filename) || source.filename || "original source";
+    var contentType = (sourceVideo && sourceVideo.content_type) || source.content_type || "unknown";
+    var downloadUrl = sourceVideo && sourceVideo.download_url;
+    var access = downloadUrl
+      ? "<a class=\"download-link\" href=\"" + escapeHtml(downloadUrl) + "\" download=\"" + escapeHtml(filename) + "\" target=\"_blank\" rel=\"noopener\">Open source video</a>"
+      : "<span class=\"download-link download-link--disabled\">" + escapeHtml((sourceVideo && sourceVideo.unavailable_reason) || "Original source video access is unavailable.") + "</span>";
+    return "<article class=\"result-card\"><h3>Original source</h3>" +
+      renderMetric("Filename", filename) +
+      renderMetric("Content type", contentType) +
+      access +
+      "</article>";
+  }
+
+  function renderLibrary(target, payload, onSelect) {
+    var jobs = payload && Array.isArray(payload.jobs) ? payload.jobs : [];
+    target.className = jobs.length ? "library-list" : "library-empty";
+    if (!jobs.length) {
+      target.innerHTML = "<p>No delivered jobs for this owner id yet.</p>";
+      return;
+    }
+    target.innerHTML = jobs.map(function (job) {
+      var completedAt = job.completed_at || "Completion time unavailable";
+      return "<article class=\"library-job\"><div><h3>" + escapeHtml(job.filename || job.job_id || "Delivered job") + "</h3>" +
+        "<p>" + escapeHtml(completedAt) + " · " + escapeHtml(formatMs(job.duration_ms)) + " · " +
+        escapeHtml(String(job.clip_count || 0)) + " clip(s)</p></div>" +
+        "<button class=\"ghost-button\" type=\"button\" data-job-id=\"" + escapeHtml(job.job_id) + "\">Open results</button></article>";
+    }).join("");
+    Array.prototype.forEach.call(target.querySelectorAll("[data-job-id]"), function (button) {
+      button.addEventListener("click", function () {
+        if (typeof onSelect === "function") {
+          onSelect(button.getAttribute("data-job-id"));
+        }
+      });
+    });
   }
 
   function renderClips(clips, highlights) {
@@ -448,6 +522,8 @@
       metadataState: document.getElementById("metadata-state"),
       runSteps: document.getElementById("run-steps"),
       errorCard: document.getElementById("error-card"),
+      loadLibrary: document.getElementById("load-library"),
+      library: document.getElementById("library"),
       results: document.getElementById("results"),
       submit: document.querySelector(".submit-button")
     };
@@ -461,6 +537,35 @@
       saveSettings(storage, readSettings(els));
       els.saveSettings.textContent = "Saved";
       root.setTimeout(function () { els.saveSettings.textContent = "Save locally"; }, 1200);
+    });
+
+    els.loadLibrary.addEventListener("click", function () {
+      els.errorCard.hidden = true;
+      els.errorCard.textContent = "";
+      saveSettings(storage, readSettings(els));
+      els.loadLibrary.disabled = true;
+      fetchLibrary({
+        backendUrl: els.backendUrl.value,
+        ownerToken: els.ownerToken.value,
+        ownerId: els.ownerId.value
+      }).then(function (payload) {
+        renderLibrary(els.library, payload, function (jobId) {
+          fetchJobResult({
+            backendUrl: els.backendUrl.value,
+            ownerToken: els.ownerToken.value,
+            ownerId: els.ownerId.value,
+            jobId: jobId
+          }).then(function (result) {
+            renderResults(els.results, result);
+          }).catch(function (err) {
+            showError(els, err);
+          });
+        });
+      }).catch(function (err) {
+        showError(els, err);
+      }).finally(function () {
+        els.loadLibrary.disabled = false;
+      });
     });
 
     els.file.addEventListener("change", function () {
@@ -587,10 +692,15 @@
     buildUploadPayload: buildUploadPayload,
     contentTypeFor: contentTypeFor,
     durationMsFromSeconds: durationMsFromSeconds,
+    fetchJobResult: fetchJobResult,
+    fetchLibrary: fetchLibrary,
     formatMs: formatMs,
+    jobResultUrl: jobResultUrl,
+    libraryUrl: libraryUrl,
     loadSettings: loadSettings,
     normalizeBackendUrl: normalizeBackendUrl,
     runWorkflow: runWorkflow,
+    renderLibrary: renderLibrary,
     renderResults: renderResults,
     safeApiMessage: safeApiMessage,
     saveSettings: saveSettings,

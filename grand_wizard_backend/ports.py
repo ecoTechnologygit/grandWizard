@@ -66,6 +66,37 @@ class ClipJobDeliveryResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class ClipJobLibraryItem:
+    job_id: ClipJobId
+    owner_id: str
+    filename: str
+    duration_ms: int
+    content_type: str
+    clip_count: int
+    completed_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClipJobLibraryResponse:
+    jobs: tuple[ClipJobLibraryItem, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class SourceVideoAccess:
+    filename: str
+    content_type: str
+    download_url: str | None
+    unavailable_reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ClipJobResultResponse:
+    job: ClipJob
+    delivery: DeliveryManifest
+    source_video: SourceVideoAccess
+
+
+@dataclass(frozen=True, slots=True)
 class RawVideoUploadSessionRequest:
     owner_id: str
     filename: str
@@ -206,6 +237,8 @@ class JobStateStore(Protocol):
     def get(self, job_id: ClipJobId) -> ClipJob:
         """Load the latest complete job state."""
 
+    def list_delivered(self, owner_id: str) -> tuple[ClipJob, ...]:
+        """List delivered jobs for one owner, newest completed first."""
 
 class AssetStore(Protocol):
     def put_bytes(self, asset_id: MediaAssetId, content_type: str, data: bytes) -> str:

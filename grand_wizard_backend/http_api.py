@@ -4,9 +4,9 @@ from dataclasses import dataclass
 import json
 from http import HTTPStatus
 from typing import Callable, Mapping
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
-from .domain import ClipJobId, ClipJobState, PlatformId
+from .domain import ClipJob, ClipJobId, ClipJobState, PlatformId
 from .pipeline import (
     ClipPipeline,
     RuntimeConfigurationError,
@@ -18,9 +18,13 @@ from .ports import (
     ClipJobCreateRequest,
     ClipJobCreateResponse,
     ClipJobDeliveryResponse,
+    ClipJobLibraryItem,
+    ClipJobLibraryResponse,
+    ClipJobResultResponse,
     ClipJobStateResponse,
     RawVideoUploadSessionCreator,
     RawVideoUploadSessionRequest,
+    SourceVideoAccess,
     UploadSessionConfigurationError,
 )
 from .settings import RuntimeSettings
@@ -66,6 +70,7 @@ def route(
     runtime_settings = settings or RuntimeSettings.from_env()
     normalized_method = method.upper()
     normalized_path = _normalize_path(path)
+    query_params = _query_params(path)
 
     if normalized_method == "OPTIONS":
         return HttpJsonResponse(HTTPStatus.NO_CONTENT, {})
@@ -81,6 +86,8 @@ def route(
     make_pipeline = pipeline_factory or _default_pipeline_factory(runtime_settings)
     if normalized_method == "POST" and normalized_path == "/jobs":
         return _create_job(make_pipeline, body)
+    if normalized_method == "GET" and normalized_path == "/jobs":
+        return _list_delivered_jobs(make_pipeline, query_params)
     if normalized_method == "POST" and normalized_path == "/jobs/sample":
         return _run_sample_job(make_pipeline)
 
@@ -88,9 +95,11 @@ def route(
     if normalized_method == "POST" and job_id and job_action == "advance":
         return _advance_job(make_pipeline, job_id, body)
     if normalized_method == "GET" and job_id and job_action == "delivery":
-        return _get_job_delivery(make_pipeline, job_id)
+        return _get_job_delivery(make_pipeline, job_id, _optional_owner_id_from_query(query_params))
+    if normalized_method == "GET" and job_id and job_action == "result":
+        return _get_job_result(make_pipeline, job_id, query_params)
     if normalized_method == "GET" and job_id and job_action is None:
-        return _get_job(make_pipeline, job_id)
+        return _get_job(make_pipeline, job_id, _optional_owner_id_from_query(query_params))
 
     return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
 
@@ -176,26 +185,115 @@ def _run_sample_job(pipeline_factory: Callable[[], ClipPipeline]) -> HttpJsonRes
     return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(ClipJobCreateResponse(job).job))
 
 
-def _get_job(pipeline_factory: Callable[[], ClipPipeline], job_id: str) -> HttpJsonResponse:
+def _list_delivered_jobs(
+    pipeline_factory: Callable[[], ClipPipeline],
+    query_params: Mapping[str, tuple[str, ...]],
+) -> HttpJsonResponse:
+    owner_id = _required_owner_id_from_query(query_params)
+    if isinstance(owner_id, HttpJsonResponse):
+        return owner_id
+    try:
+        jobs = pipeline_factory().job_store.list_delivered(owner_id)
+    except RuntimeConfigurationError as exc:
+        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+    items = tuple(_library_item(job) for job in jobs)
+    return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobLibraryResponse(items)))
+
+
+def _get_job(pipeline_factory: Callable[[], ClipPipeline], job_id: str, owner_id: str | None = None) -> HttpJsonResponse:
+    if owner_id is not None and not owner_id:
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "owner_id is required"})
     try:
         job = pipeline_factory().job_store.get(ClipJobId(job_id))
     except RuntimeConfigurationError as exc:
         return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
     except KeyError:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+    if owner_id is not None and job.owner_id != owner_id:
         return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
     return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobStateResponse(job).job))
 
 
-def _get_job_delivery(pipeline_factory: Callable[[], ClipPipeline], job_id: str) -> HttpJsonResponse:
+def _get_job_delivery(
+    pipeline_factory: Callable[[], ClipPipeline],
+    job_id: str,
+    owner_id: str | None = None,
+) -> HttpJsonResponse:
+    if owner_id is not None and not owner_id:
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "owner_id is required"})
     try:
         job = pipeline_factory().job_store.get(ClipJobId(job_id))
     except RuntimeConfigurationError as exc:
         return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
     except KeyError:
         return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+    if owner_id is not None and job.owner_id != owner_id:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
     if job.state is not ClipJobState.DELIVERED or job.delivery is None:
         return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
     return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobDeliveryResponse(job.delivery).delivery))
+
+
+def _get_job_result(
+    pipeline_factory: Callable[[], ClipPipeline],
+    job_id: str,
+    query_params: Mapping[str, tuple[str, ...]],
+) -> HttpJsonResponse:
+    owner_id = _required_owner_id_from_query(query_params)
+    if isinstance(owner_id, HttpJsonResponse):
+        return owner_id
+    try:
+        pipeline = pipeline_factory()
+        job = pipeline.job_store.get(ClipJobId(job_id))
+    except RuntimeConfigurationError as exc:
+        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+    except KeyError:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+    if job.owner_id != owner_id or job.state is not ClipJobState.DELIVERED or job.delivery is None:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+    response = ClipJobResultResponse(
+        job=job,
+        delivery=job.delivery,
+        source_video=_source_video_access(job, pipeline.asset_store),
+    )
+    return HttpJsonResponse(HTTPStatus.OK, to_primitive(response))
+
+
+def _library_item(job: ClipJob) -> ClipJobLibraryItem:
+    return ClipJobLibraryItem(
+        job_id=job.job_id,
+        owner_id=job.owner_id,
+        filename=job.source.filename,
+        duration_ms=job.source.duration_ms,
+        content_type=job.source.content_type,
+        clip_count=len(job.delivery.clip_assets if job.delivery else job.rendered_clips),
+        completed_at=None,
+    )
+
+
+def _source_video_access(job: ClipJob, asset_store: object) -> SourceVideoAccess:
+    download_url: str | None = None
+    unavailable_reason: str | None = "Original source video access is unavailable."
+    try:
+        raw_url = asset_store.download_url(job.source.original_uri)  # type: ignore[attr-defined]
+    except Exception:
+        raw_url = None
+    if _browser_openable_url(raw_url):
+        download_url = raw_url
+        unavailable_reason = None
+    return SourceVideoAccess(
+        filename=job.source.filename,
+        content_type=job.source.content_type,
+        download_url=download_url,
+        unavailable_reason=unavailable_reason,
+    )
+
+
+def _browser_openable_url(value: object) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    return value.startswith(("https://", "http://", "file://", "local://"))
+
 
 
 def _json_payload(body: bytes | str | None) -> Mapping[str, object] | HttpJsonResponse:
@@ -285,6 +383,27 @@ def _platform_ids(value: object) -> tuple[PlatformId, ...]:
         platform_ids.append(PlatformId(item.strip()))
     return tuple(platform_ids)
 
+def _query_params(path: str) -> Mapping[str, tuple[str, ...]]:
+    query = (path or "").split("?", 1)[1] if "?" in (path or "") else ""
+    parsed = parse_qs(query, keep_blank_values=True)
+    return {key: tuple(values) for key, values in parsed.items()}
+
+
+def _required_owner_id_from_query(params: Mapping[str, tuple[str, ...]]) -> str | HttpJsonResponse:
+    owner_id = _optional_owner_id_from_query(params)
+    if owner_id is None:
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "owner_id is required"})
+    return owner_id
+
+
+def _optional_owner_id_from_query(params: Mapping[str, tuple[str, ...]]) -> str | None:
+    values = params.get("owner_id", ())
+    if not values:
+        return None
+    owner_id = values[0].strip()
+    return owner_id or None
+
+
 
 def _default_pipeline_factory(settings: RuntimeSettings) -> Callable[[], ClipPipeline]:
     global _LOCAL_PIPELINE
@@ -304,6 +423,8 @@ def _match_job_route(path: str) -> tuple[str | None, str | None]:
         return parts[1], None
     if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "delivery":
         return parts[1], "delivery"
+    if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "result":
+        return parts[1], "result"
     if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "advance":
         return parts[1], "advance"
     return None, None
