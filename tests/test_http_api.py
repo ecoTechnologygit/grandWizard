@@ -72,6 +72,11 @@ class JobHttpApiTests(unittest.TestCase):
             job = json.loads(response.body)
         return job
 
+    def advance_persisted_job_to_delivered(self, job_id: str) -> None:
+        job = self.pipeline.job_store.get(ClipJobId(job_id))
+        while job.state is not ClipJobState.DELIVERED:
+            job = self.pipeline.advance(ClipJobId(job_id), platform_ids=(PlatformId("tiktok"),))
+
     def test_create_get_and_delivery_routes_share_local_job_state(self) -> None:
         create = route(
             "POST",
@@ -148,7 +153,7 @@ class JobHttpApiTests(unittest.TestCase):
             ),
         )
         rival_job_id = json.loads(rival.body)["job_id"]
-        self.advance_to_delivered(rival_job_id)
+        self.advance_persisted_job_to_delivered(rival_job_id)
 
         newer = route(
             "POST",
@@ -200,7 +205,7 @@ class JobHttpApiTests(unittest.TestCase):
         )
         self.assertEqual(rival.status.value, 201)
         rival_job_id = json.loads(rival.body)["job_id"]
-        self.advance_to_delivered(rival_job_id)
+        self.advance_persisted_job_to_delivered(rival_job_id)
 
         state_without_owner = route("GET", f"/jobs/{rival_job_id}", self.pipeline_factory, AUTH_HEADERS, self.settings)
         delivery_without_owner = route(
@@ -234,6 +239,59 @@ class JobHttpApiTests(unittest.TestCase):
             self.assertEqual(response.status.value, 404)
             self.assertEqual(json.loads(response.body), {"error": "not found"})
             self.assertNotIn("rival-legacy-read.mp4", response.body.decode())
+
+
+    def test_advance_route_is_bound_to_authenticated_owner(self) -> None:
+        rival = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                create_payload(
+                    owner_id="other-owner",
+                    filename="rival-advance-read.mp4",
+                    source_uri="local://uploads/other-owner/rival-advance-read.mp4",
+                )
+            ),
+        )
+        self.assertEqual(rival.status.value, 201)
+        rival_job_id = json.loads(rival.body)["job_id"]
+        self.advance_persisted_job_to_delivered(rival_job_id)
+
+        without_owner = route(
+            "POST",
+            f"/jobs/{rival_job_id}/advance",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}),
+        )
+        with_spoofed_query_owner = route(
+            "POST",
+            f"/jobs/{rival_job_id}/advance?owner_id=other-owner",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}),
+        )
+        with_spoofed_body_owner = route(
+            "POST",
+            f"/jobs/{rival_job_id}/advance",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps({"owner_id": "other-owner", "platform_ids": ["tiktok"], "platform_config_selection": "default"}),
+        )
+
+        for response in (without_owner, with_spoofed_query_owner, with_spoofed_body_owner):
+            self.assertEqual(response.status.value, 404)
+            self.assertEqual(json.loads(response.body), {"error": "not found"})
+            body_text = response.body.decode()
+            self.assertNotIn(rival_job_id, body_text)
+            self.assertNotIn("other-owner", body_text)
+            self.assertNotIn("rival-advance-read.mp4", body_text)
 
     def test_reopened_result_returns_delivery_detail_and_source_video_link_when_available(self) -> None:
         create = route(

@@ -93,7 +93,7 @@ def route(
 
     job_id, job_action = _match_job_route(normalized_path)
     if normalized_method == "POST" and job_id and job_action == "advance":
-        return _advance_job(make_pipeline, job_id, body)
+        return _advance_job(make_pipeline, job_id, runtime_settings.owner_id, query_params, body)
     if normalized_method == "GET" and job_id and job_action == "delivery":
         return _get_job_delivery(make_pipeline, job_id, runtime_settings.owner_id, query_params)
     if normalized_method == "GET" and job_id and job_action == "result":
@@ -152,23 +152,43 @@ def _create_job(pipeline_factory: Callable[[], ClipPipeline], body: bytes | str 
         return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job processing failed"})
     return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(ClipJobCreateResponse(job).job))
 
-def _advance_job(pipeline_factory: Callable[[], ClipPipeline], job_id: str, body: bytes | str | None) -> HttpJsonResponse:
+def _advance_job(
+    pipeline_factory: Callable[[], ClipPipeline],
+    job_id: str,
+    authenticated_owner_id: str,
+    query_params: Mapping[str, tuple[str, ...]],
+    body: bytes | str | None,
+) -> HttpJsonResponse:
+    owner_id = _authenticated_owner_scope_from_optional_query(query_params, authenticated_owner_id)
+    if isinstance(owner_id, HttpJsonResponse):
+        return owner_id
     request_payload: Mapping[str, object] = {}
     if body not in (None, b"", ""):
         parsed_payload = _json_payload(body)
         if isinstance(parsed_payload, HttpJsonResponse):
             return parsed_payload
         request_payload = parsed_payload
-    unknown_fields = sorted(str(key) for key in request_payload if key not in {"platform_ids", "platform_config_selection"})
-    if unknown_fields:
-        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": f"unsupported advance request field {unknown_fields[0]}"})
-    if request_payload.get("platform_config_selection") not in (None, "default"):
-        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "platform_config_selection must be default when provided"})
+    asserted_owner_id = _optional_owner_id_from_payload(request_payload)
+    if isinstance(asserted_owner_id, HttpJsonResponse):
+        return asserted_owner_id
+    if asserted_owner_id is not None and asserted_owner_id != owner_id:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
     try:
-        job = pipeline_factory().advance(ClipJobId(job_id), platform_ids=_platform_ids(request_payload.get("platform_ids", ())))
+        pipeline = pipeline_factory()
+        job = pipeline.job_store.get(ClipJobId(job_id))
+        if job.owner_id != owner_id:
+            return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+        unknown_fields = sorted(str(key) for key in request_payload if key not in {"owner_id", "platform_ids", "platform_config_selection"})
+        if unknown_fields:
+            return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": f"unsupported advance request field {unknown_fields[0]}"})
+        if request_payload.get("platform_config_selection") not in (None, "default"):
+            return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "platform_config_selection must be default when provided"})
+        job = pipeline.advance(ClipJobId(job_id), platform_ids=_platform_ids(request_payload.get("platform_ids", ())))
     except RuntimeConfigurationError as exc:
         return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
-    except (KeyError, TypeError, ValueError) as exc:
+    except KeyError:
+        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+    except (TypeError, ValueError) as exc:
         return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": _safe_message(exc)})
     except Exception:
         return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job processing failed"})
@@ -446,6 +466,14 @@ def _optional_owner_id_from_query(params: Mapping[str, tuple[str, ...]]) -> str 
         return None
     owner_id = values[0].strip()
     return owner_id or None
+
+def _optional_owner_id_from_payload(payload: Mapping[str, object]) -> str | HttpJsonResponse | None:
+    if "owner_id" not in payload:
+        return None
+    value = payload.get("owner_id")
+    if not isinstance(value, str) or not value.strip():
+        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "owner_id is required"})
+    return value.strip()
 
 
 
