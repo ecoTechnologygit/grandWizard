@@ -74,6 +74,9 @@ class JobHttpApiTests(unittest.TestCase):
         self.pipeline = build_local_pipeline()
         self.pipeline_factory = lambda: self.pipeline
 
+    def settings_for_owner(self, owner_id: str) -> RuntimeSettings:
+        return RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN, "GRAND_WIZARD_OWNER_ID": owner_id})
+
     def advance_to_delivered(self, job_id: str, prefix: str = "") -> dict[str, object]:
         job: dict[str, object] = {"state": None}
         while job["state"] != ClipJobState.DELIVERED.value:
@@ -171,7 +174,7 @@ class JobHttpApiTests(unittest.TestCase):
             "/jobs",
             self.pipeline_factory,
             AUTH_HEADERS,
-            self.settings,
+            self.settings_for_owner("other-owner"),
             body=json.dumps(
                 create_payload(
                     owner_id="other-owner",
@@ -222,7 +225,7 @@ class JobHttpApiTests(unittest.TestCase):
             "/jobs",
             self.pipeline_factory,
             AUTH_HEADERS,
-            self.settings,
+            self.settings_for_owner("other-owner"),
             body=json.dumps(
                 create_payload(
                     owner_id="other-owner",
@@ -275,7 +278,7 @@ class JobHttpApiTests(unittest.TestCase):
             "/jobs",
             self.pipeline_factory,
             AUTH_HEADERS,
-            self.settings,
+            self.settings_for_owner("other-owner"),
             body=json.dumps(
                 create_payload(
                     owner_id="other-owner",
