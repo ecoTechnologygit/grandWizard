@@ -96,15 +96,15 @@ class LocalAssetStore:
         self._assets[asset_id] = (content_type, bytes(data))
         return f"local://assets/{asset_id.value}"
 
+    def get_bytes(self, asset_id: MediaAssetId) -> bytes:
+        return self._assets[asset_id][1]
+
     def put_file(self, asset_id: MediaAssetId, content_type: str, path: str) -> str:
         data = Path(path).read_bytes()
         return self.put_bytes(asset_id, content_type, data)
 
     def download_url(self, uri: str) -> str:
         return uri
-
-    def get_bytes(self, asset_id: MediaAssetId) -> bytes:
-        return self._assets[asset_id][1]
 
 
 class FirebaseJobStateStore:
@@ -169,6 +169,16 @@ class FirebaseAssetStore:
         self._attach_download_token(blob)
         blob.upload_from_file(BytesIO(data), content_type=content_type, rewind=True)
         return f"gs://{self._storage_bucket.name}/{blob.name}"
+
+    def get_bytes(self, asset_id: MediaAssetId) -> bytes:
+        blob = self._storage_bucket.blob(f"{self._prefix}/{asset_id.value}")
+        download_as_bytes = getattr(blob, "download_as_bytes", None)
+        if callable(download_as_bytes):
+            return bytes(download_as_bytes())
+        with tempfile.NamedTemporaryFile() as file_obj:
+            download_to_filename = getattr(blob, "download_to_filename")
+            download_to_filename(file_obj.name)
+            return Path(file_obj.name).read_bytes()
 
     def put_file(self, asset_id: MediaAssetId, content_type: str, path: str) -> str:
         file_path = Path(path)
@@ -487,11 +497,12 @@ class FfmpegMediaProcessor:
             )
             self._runner(args)
             _require_non_empty_file(output_path, "extracted audio batch")
+            uri = self._asset_store.put_file(asset_id, "audio/wav", str(output_path))
             batches.append(
                 AudioBatch(
                     asset_id=asset_id,
                     source_range=TimestampRange(start_ms, end_ms),
-                    uri=f"file://{output_path}",
+                    uri=uri,
                     sample_rate_hz=self._audio_sample_rate_hz,
                 )
             )
@@ -900,6 +911,16 @@ class OpenAIResponsesTextGenerationService:
         ordered_outputs = tuple(outputs_by_id[highlight.highlight_id.value] for highlight in request.highlights)
         return TextGenerationResult(full_output, ordered_outputs)
 
+
+
+def audio_batch_asset_loader(asset_store: AssetStore) -> Callable[[AudioBatch], bytes]:
+    def load(batch: AudioBatch) -> bytes:
+        try:
+            return asset_store.get_bytes(batch.asset_id)
+        except KeyError:
+            return audio_batch_file_loader(batch)
+
+    return load
 
 
 def audio_batch_file_loader(batch: AudioBatch) -> bytes:

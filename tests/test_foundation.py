@@ -4,7 +4,7 @@ import json
 import importlib
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
-from threading import Thread
+from threading import Lock, Thread
 import sys
 import unittest
 from unittest.mock import patch
@@ -19,23 +19,43 @@ from grand_wizard_backend.adapters import (
 )
 from grand_wizard_backend.domain import (
     AudioBatch,
+    ClipJob,
     ClipJobId,
     ClipJobState,
+    DeliveryManifest,
+    FullTextOutputArtifact,
+    HighlightTextOutputArtifact,
     HighlightId,
     HighlightRange,
+    MediaSource,
+    MediaSourceId,
     MediaAssetId,
     PlatformId,
     PlatformTextConfig,
+    PlatformHighlightText,
+    RenderedClipAsset,
     TimestampRange,
+    TranscriptSegment,
     TranscriptSegmentId,
     WORKFLOW_STATES,
 )
-from grand_wizard_backend.pipeline import build_local_pipeline, sample_video_request
+from grand_wizard_backend.pipeline import ClipPipeline, PipelineComponents, build_local_pipeline, sample_video_request
 from grand_wizard_backend.platforms import PlatformRegistry
-from grand_wizard_backend.ports import NarrationRequest, TranscriptionRequest
+from grand_wizard_backend.ports import (
+    AudioExtractionRequest,
+    AudioExtractionResult,
+    ClipRenderRequest,
+    HighlightSelectionRequest,
+    HighlightSelectionResult,
+    NarrationRequest,
+    TextGenerationRequest,
+    TextGenerationResult,
+    TranscriptionRequest,
+    TranscriptionResult,
+)
 from grand_wizard_backend.http_api import route
 from grand_wizard_backend.server import make_handler
-from grand_wizard_backend.serialization import to_primitive
+from grand_wizard_backend.serialization import decode_clip_job, to_primitive
 from grand_wizard_backend.settings import RuntimeSettings
 
 
@@ -245,11 +265,13 @@ class FoundationSmokeTests(unittest.TestCase):
             def __init__(self) -> None:
                 self.render_barrier = Barrier(3, timeout=1)
                 self.attach_calls = 0
+                self.render_calls = 0
 
             def extract_audio(self, request):
                 raise AssertionError("extract_audio is not used by this test")
 
             def render_clip(self, request: ClipRenderRequest) -> RenderedClipAsset:
+                self.render_calls += 1
                 self.render_barrier.wait()
                 return RenderedClipAsset(
                     asset_id=MediaAssetId(f"{request.highlight.highlight_id.value}-clip"),
@@ -303,7 +325,7 @@ class FoundationSmokeTests(unittest.TestCase):
 
         result = pipeline._render_original_clips(job)
 
-        self.assertEqual(result.state, ClipJobState.NARRATION_ATTACHED)
+        self.assertEqual(result.state, ClipJobState.CLIPS_RENDERED)
         self.assertEqual(len(result.rendered_clips), 3)
         self.assertEqual(
             tuple(clip.highlight_id.value for clip in result.rendered_clips),
@@ -313,10 +335,8 @@ class FoundationSmokeTests(unittest.TestCase):
         self.assertTrue(all(clip.audio_codec == "source" for clip in result.rendered_clips))
         self.assertEqual(media_processor.attach_calls, 0)
 
-        clips_rendered = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=())
-        resumed = pipeline._render_original_clips(clips_rendered, record_clips_rendered=False)
-        self.assertEqual(resumed.state, ClipJobState.NARRATION_ATTACHED)
-        self.assertEqual(len(resumed.rendered_clips), 3)
+        clips_rendered = result
+        self.assertEqual(media_processor.render_calls, 3)
 
         class MemoryJobStore:
             def __init__(self, stored_job: ClipJob) -> None:
@@ -345,7 +365,167 @@ class FoundationSmokeTests(unittest.TestCase):
         )
         advanced = pipeline_with_store.advance(clips_rendered.job_id)
         self.assertEqual(advanced.state, ClipJobState.NARRATION_ATTACHED)
+        self.assertEqual(advanced.rendered_clips, clips_rendered.rendered_clips)
+        self.assertEqual(media_processor.render_calls, 3)
         self.assertEqual([event.state for event in advanced.state_history].count(ClipJobState.CLIPS_RENDERED), 1)
+
+    def test_pipeline_saves_each_checkpoint_before_next_expensive_stage(self) -> None:
+        recorder = CheckpointRecorder()
+        asset_store = LocalAssetStore()
+        store = RecordingCheckpointJobStore(recorder)
+        services = RecordingCheckpointServices(asset_store, recorder, highlight_count=2)
+        pipeline = checkpoint_pipeline(store, asset_store, services)
+
+        job = pipeline.run(sample_video_request())
+
+        self.assertEqual(job.state, ClipJobState.DELIVERED)
+        self.assertEqual(store.saved_jobs[-1], job)
+        events = recorder.events
+        self.assertLess(events.index("save:audio_extracted"), events.index("call:transcribe"))
+        self.assertLess(events.index("save:transcribed"), events.index("call:select_highlights"))
+        self.assertLess(events.index("save:highlights_selected"), events.index("call:render_clip:highlight-01"))
+        self.assertLess(events.index("save:highlights_selected"), events.index("call:render_clip:highlight-02"))
+        self.assertLess(events.index("call:render_clip:highlight-01"), events.index("save:clips_rendered"))
+        self.assertLess(events.index("call:render_clip:highlight-02"), events.index("save:clips_rendered"))
+        self.assertLess(events.index("save:clips_rendered"), events.index("save:narration_attached"))
+        self.assertLess(events.index("save:clips_rendered"), events.index("call:generate_text"))
+        self.assertLess(events.index("save:text_outputs_generated"), events.index("call:deliver"))
+        self.assertLess(events.index("call:deliver"), events.index("save:delivered"))
+
+        saved = store.last_saved_by_state()
+        audio_job = saved[ClipJobState.AUDIO_EXTRACTED]
+        self.assertGreaterEqual(len(audio_job.audio_batches), 1)
+        self.assertTrue(all(batch.uri.startswith("local://assets/") for batch in audio_job.audio_batches))
+        for batch in audio_job.audio_batches:
+            self.assertTrue(asset_store.get_bytes(batch.asset_id))
+        self.assertEqual(saved[ClipJobState.TRANSCRIBED].transcript_segments, services.transcript_segments)
+        self.assertEqual(saved[ClipJobState.HIGHLIGHTS_SELECTED].highlights, services.highlights)
+        self.assertEqual(
+            tuple(clip.highlight_id for clip in saved[ClipJobState.CLIPS_RENDERED].rendered_clips),
+            tuple(highlight.highlight_id for highlight in services.highlights),
+        )
+        self.assertEqual(len(saved[ClipJobState.CLIPS_RENDERED].rendered_clips), 2)
+        text_job = saved[ClipJobState.TEXT_OUTPUTS_GENERATED]
+        self.assertIsNotNone(text_job.full_text_output)
+        self.assertEqual(text_job.highlight_text_outputs, services.highlight_text_outputs)
+        delivered_job = saved[ClipJobState.DELIVERED]
+        self.assertIsNotNone(delivered_job.delivery)
+        self.assertEqual(delivered_job.delivery, services.delivery_manifest)
+
+    def test_retry_from_saved_checkpoints_skips_completed_processors(self) -> None:
+        recorder = CheckpointRecorder()
+        asset_store = LocalAssetStore()
+        store = RecordingCheckpointJobStore(recorder)
+        services = RecordingCheckpointServices(asset_store, recorder)
+        pipeline = checkpoint_pipeline(store, asset_store, services)
+        job = pipeline.create(sample_video_request())
+        while job.state is not ClipJobState.CLIPS_RENDERED:
+            job = pipeline.advance(job.job_id, platform_ids=(PlatformId("tiktok"),))
+        persisted_clips = job.rendered_clips
+        self.assertTrue(persisted_clips)
+        self.assertEqual(services.call_counts["render_clip"], 1)
+
+        retry_recorder = CheckpointRecorder()
+        retry_services = RecordingCheckpointServices(asset_store, retry_recorder)
+        retry_pipeline = checkpoint_pipeline(store, asset_store, retry_services)
+        while job.state is not ClipJobState.DELIVERED:
+            job = retry_pipeline.advance(job.job_id, platform_ids=(PlatformId("tiktok"),))
+
+        self.assertEqual(job.rendered_clips, persisted_clips)
+        self.assertEqual(job.delivery.clip_assets, persisted_clips)
+        self.assertEqual(retry_services.call_counts["extract_audio"], 0)
+        self.assertEqual(retry_services.call_counts["transcribe"], 0)
+        self.assertEqual(retry_services.call_counts["select_highlights"], 0)
+        self.assertEqual(retry_services.call_counts["render_clip"], 0)
+        self.assertEqual(retry_services.call_counts["generate_text"], 1)
+        self.assertEqual(retry_services.call_counts["deliver"], 1)
+
+    def test_stage_failures_resume_from_last_successful_checkpoint(self) -> None:
+        expectations = {
+            "audio extraction": {"extract_audio": 2, "transcribe": 1, "select_highlights": 1, "render_clip": 1, "generate_text": 1, "deliver": 1},
+            "transcription": {"extract_audio": 1, "transcribe": 2, "select_highlights": 1, "render_clip": 1, "generate_text": 1, "deliver": 1},
+            "highlight selection": {"extract_audio": 1, "transcribe": 1, "select_highlights": 2, "render_clip": 1, "generate_text": 1, "deliver": 1},
+            "clip rendering": {"extract_audio": 1, "transcribe": 1, "select_highlights": 1, "render_clip": 2, "generate_text": 1, "deliver": 1},
+            "text generation": {"extract_audio": 1, "transcribe": 1, "select_highlights": 1, "render_clip": 1, "generate_text": 2, "deliver": 1},
+            "delivery": {"extract_audio": 1, "transcribe": 1, "select_highlights": 1, "render_clip": 1, "generate_text": 1, "deliver": 2},
+        }
+        checkpoint_before_failure = {
+            "audio extraction": ClipJobState.VIDEO_INGESTED,
+            "transcription": ClipJobState.AUDIO_EXTRACTED,
+            "highlight selection": ClipJobState.TRANSCRIBED,
+            "clip rendering": ClipJobState.HIGHLIGHTS_SELECTED,
+            "text generation": ClipJobState.NARRATION_ATTACHED,
+            "delivery": ClipJobState.TEXT_OUTPUTS_GENERATED,
+        }
+
+        for failing_stage, expected_counts in expectations.items():
+            with self.subTest(stage=failing_stage):
+                recorder = CheckpointRecorder()
+                asset_store = LocalAssetStore()
+                store = RecordingCheckpointJobStore(recorder)
+                services = RecordingCheckpointServices(asset_store, recorder, fail_once_at=failing_stage)
+                pipeline = checkpoint_pipeline(store, asset_store, services)
+                job = pipeline.create(sample_video_request())
+
+                with self.assertRaisesRegex(RuntimeError, f"{failing_stage} failed once"):
+                    while job.state is not ClipJobState.DELIVERED:
+                        job = pipeline.advance(job.job_id, platform_ids=(PlatformId("tiktok"),))
+
+                failed_job = store.get(job.job_id)
+                self.assertEqual(failed_job.state, ClipJobState.FAILED)
+                self.assertEqual(failed_job.failure_reason, f"{failing_stage} failed once")
+                self.assertEqual(
+                    next(event.state for event in reversed(failed_job.state_history[:-1]) if event.state in WORKFLOW_STATES),
+                    checkpoint_before_failure[failing_stage],
+                )
+
+                retry_pipeline = checkpoint_pipeline(store, asset_store, services)
+                job = retry_pipeline.advance(job.job_id, platform_ids=(PlatformId("tiktok"),))
+                while job.state is not ClipJobState.DELIVERED:
+                    job = retry_pipeline.advance(job.job_id, platform_ids=(PlatformId("tiktok"),))
+
+                self.assertEqual(job.state, ClipJobState.DELIVERED)
+                self.assertEqual(job.failure_reason, f"{failing_stage} failed once")
+                self.assertEqual(dict(services.call_counts), expected_counts)
+                if failing_stage == "delivery":
+                    self.assertEqual(services.call_counts["generate_text"], 1)
+
+    def test_serialized_checkpoints_reload_with_durable_assets(self) -> None:
+        recorder = CheckpointRecorder()
+        asset_store = LocalAssetStore()
+        client = RecordingFirestoreClient()
+        store = FirebaseJobStateStore(client, decode_clip_job)
+        services = RecordingCheckpointServices(asset_store, recorder)
+        pipeline = checkpoint_pipeline(store, asset_store, services)
+        job = pipeline.create(sample_video_request())
+        while job.state is not ClipJobState.AUDIO_EXTRACTED:
+            job = pipeline.advance(job.job_id, platform_ids=(PlatformId("tiktok"),))
+
+        persisted_payload = client.documents[job.job_id.value]
+        self.assertEqual(persisted_payload["state"], ClipJobState.AUDIO_EXTRACTED.value)
+        self.assertTrue(persisted_payload["audio_batches"])
+        self.assertTrue(all(item["uri"].startswith("local://assets/") for item in persisted_payload["audio_batches"]))
+        reloaded = store.get(job.job_id)
+        self.assertEqual(reloaded.audio_batches, job.audio_batches)
+        for batch in reloaded.audio_batches:
+            self.assertEqual(asset_store.get_bytes(batch.asset_id), f"audio:{batch.asset_id.value}".encode())
+
+        fresh_recorder = CheckpointRecorder()
+        fresh_services = RecordingCheckpointServices(asset_store, fresh_recorder)
+        fresh_pipeline = checkpoint_pipeline(store, asset_store, fresh_services)
+        while reloaded.state is not ClipJobState.DELIVERED:
+            reloaded = fresh_pipeline.advance(reloaded.job_id, platform_ids=(PlatformId("tiktok"),))
+
+        self.assertEqual(reloaded.state, ClipJobState.DELIVERED)
+        self.assertEqual(reloaded.delivery.clip_assets, reloaded.rendered_clips)
+        for clip in reloaded.rendered_clips:
+            self.assertEqual(asset_store.get_bytes(clip.asset_id), f"clip:{clip.asset_id.value}".encode())
+        legacy_payload = dict(client.documents[reloaded.job_id.value])
+        legacy_payload.pop("failure_reason", None)
+        decoded = decode_clip_job(legacy_payload)
+        self.assertEqual(decoded.state, ClipJobState.DELIVERED)
+        self.assertEqual(decoded.delivery.clip_assets, reloaded.delivery.clip_assets)
+
 
     def test_domain_rejects_invalid_timestamp_ranges_and_state_skips(self) -> None:
         with self.assertRaises(ValueError):
@@ -690,6 +870,185 @@ class OpenAIBoundaryTests(unittest.TestCase):
         self.assertEqual(client.speech_request["input"], "Read this")
         self.assertEqual(result.asset_id.value, f"{job.job_id.value}-highlight-tts-tts")
         self.assertEqual(asset_store.get_bytes(result.asset_id), b"speech")
+
+
+def checkpoint_pipeline(job_store, asset_store: LocalAssetStore, services: "RecordingCheckpointServices") -> ClipPipeline:
+    return ClipPipeline(
+        PipelineComponents(
+            job_store=job_store,
+            asset_store=asset_store,
+            media_processor=services,
+            transcriber=services,
+            highlight_selector=services,
+            text_generator=services,
+            delivery=services,
+            platform_registry=PlatformRegistry.from_configs(
+                (PlatformTextConfig(PlatformId("tiktok"), "TikTok", "Write short copy.", 120, True, "1 tag"),)
+            ),
+        )
+    )
+
+
+class CheckpointRecorder:
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+
+class RecordingCheckpointJobStore:
+    def __init__(self, recorder: CheckpointRecorder) -> None:
+        self._recorder = recorder
+        self._jobs: dict[ClipJobId, ClipJob] = {}
+        self.saved_jobs: list[ClipJob] = []
+
+    def save(self, job: ClipJob) -> None:
+        self._recorder.events.append(f"save:{job.state.value}")
+        self._jobs[job.job_id] = job
+        self.saved_jobs.append(job)
+
+    def get(self, job_id: ClipJobId) -> ClipJob:
+        return self._jobs[job_id]
+
+    def list_delivered(self, owner_id: str) -> tuple[ClipJob, ...]:
+        return tuple(job for job in self._jobs.values() if job.owner_id == owner_id and job.state is ClipJobState.DELIVERED)
+
+    def last_saved_by_state(self) -> dict[ClipJobState, ClipJob]:
+        return {job.state: job for job in self.saved_jobs}
+
+
+class RecordingCheckpointServices:
+    def __init__(
+        self,
+        asset_store: LocalAssetStore,
+        recorder: CheckpointRecorder,
+        *,
+        fail_once_at: str | None = None,
+        highlight_count: int = 1,
+    ) -> None:
+        self._asset_store = asset_store
+        self._recorder = recorder
+        self._fail_once_at = fail_once_at
+        self._failed = False
+        self._highlight_count = highlight_count
+        self._rendered_clips_lock = Lock()
+        self.call_counts = {
+            "extract_audio": 0,
+            "transcribe": 0,
+            "select_highlights": 0,
+            "render_clip": 0,
+            "generate_text": 0,
+            "deliver": 0,
+        }
+        self.transcript_segments: tuple[TranscriptSegment, ...] = ()
+        self.highlights: tuple[HighlightRange, ...] = ()
+        self.rendered_clips: tuple[RenderedClipAsset, ...] = ()
+        self.full_text_output: FullTextOutputArtifact | None = None
+        self.highlight_text_outputs: tuple[HighlightTextOutputArtifact, ...] = ()
+        self.delivery_manifest: DeliveryManifest | None = None
+
+    def extract_audio(self, request: AudioExtractionRequest) -> AudioExtractionResult:
+        self._record("extract_audio", "call:extract_audio")
+        self._fail_once("audio extraction")
+        asset_id = MediaAssetId(f"{request.job_id.value}-audio-00")
+        uri = self._asset_store.put_bytes(asset_id, "audio/wav", f"audio:{asset_id.value}".encode())
+        return AudioExtractionResult((AudioBatch(asset_id, request.source.range, uri, 16_000),))
+
+    def transcribe(self, request: TranscriptionRequest) -> TranscriptionResult:
+        self._record("transcribe", "call:transcribe")
+        self._fail_once("transcription")
+        self.transcript_segments = (
+            TranscriptSegment(
+                TranscriptSegmentId("seg-01"),
+                request.audio_batches[0].source_range,
+                "Milestone moment lands cleanly.",
+                0.98,
+            ),
+        )
+        return TranscriptionResult(self.transcript_segments)
+
+    def select(self, request: HighlightSelectionRequest) -> HighlightSelectionResult:
+        self._record("select_highlights", "call:select_highlights")
+        self._fail_once("highlight selection")
+        selected = request.transcript_segments[0]
+        self.highlights = tuple(
+            HighlightRange(
+                HighlightId(f"highlight-{index:02d}"),
+                selected.source_range,
+                f"Highlight {index}",
+                "Strong checkpoint test highlight.",
+                (selected.segment_id,),
+            )
+            for index in range(1, self._highlight_count + 1)
+        )
+        return HighlightSelectionResult(self.highlights)
+
+    def render_clip(self, request: ClipRenderRequest) -> RenderedClipAsset:
+        self._record("render_clip", f"call:render_clip:{request.highlight.highlight_id.value}")
+        asset_id = MediaAssetId(f"{request.job_id.value}-{request.highlight.highlight_id.value}-clip")
+        uri = self._asset_store.put_bytes(asset_id, "video/mp4", f"clip:{asset_id.value}".encode())
+        self._fail_once("clip rendering")
+        clip = RenderedClipAsset(
+            asset_id,
+            request.highlight.highlight_id,
+            request.highlight.source_range,
+            uri,
+            f"{request.highlight.highlight_id.value}.mp4",
+            "video/mp4",
+            1,
+            "source",
+            "source",
+        )
+        with self._rendered_clips_lock:
+            self.rendered_clips = (*self.rendered_clips, clip)
+        return clip
+
+    def attach_narration(self, request) -> RenderedClipAsset:
+        raise AssertionError("narration mux is outside the default checkpoint path")
+
+    def generate(self, request: TextGenerationRequest) -> TextGenerationResult:
+        self._record("generate_text", "call:generate_text")
+        asset_id = MediaAssetId(f"{request.job_id.value}-full-text")
+        uri = self._asset_store.put_bytes(asset_id, "application/json", b"full text")
+        self._fail_once("text generation")
+        self.full_text_output = FullTextOutputArtifact(
+            asset_id,
+            uri,
+            " ".join(segment.text for segment in request.transcript_segments),
+            "Checkpoint text summary.",
+            len(request.transcript_segments),
+        )
+        self.highlight_text_outputs = tuple(
+            HighlightTextOutputArtifact(
+                highlight.highlight_id,
+                {
+                    config.platform_id: PlatformHighlightText(
+                        config.platform_id,
+                        highlight.title,
+                        f"{highlight.title}: persisted caption",
+                        ("#GrandWizard",),
+                    )
+                    for config in request.platform_configs
+                },
+            )
+            for highlight in request.highlights
+        )
+        return TextGenerationResult(self.full_text_output, self.highlight_text_outputs)
+
+    def deliver(self, job: ClipJob) -> DeliveryManifest:
+        self._record("deliver", "call:deliver")
+        self._fail_once("delivery")
+        if job.full_text_output is None:
+            raise ValueError("full text output is required before delivery")
+        self.delivery_manifest = DeliveryManifest(job.rendered_clips, job.full_text_output, job.highlight_text_outputs)
+        return self.delivery_manifest
+
+    def _record(self, count_key: str, event: str) -> None:
+        self.call_counts[count_key] += 1
+        self._recorder.events.append(event)
+
+    def _fail_once(self, stage: str) -> None:
+        if self._fail_once_at == stage and not self._failed:
+            self._failed = True
+            raise RuntimeError(f"{stage} failed once")
 
 
 def job_asset_id():

@@ -298,3 +298,12 @@ class ClipJob:
             state_history=(*self.state_history, next_event),
             failure_reason=reason,
         )
+
+    def reopen_after_failure(self) -> "ClipJob":
+        if self.state is not ClipJobState.FAILED:
+            return self
+        checkpoint = next(
+            event.state for event in reversed(self.state_history[:-1]) if event.state in WORKFLOW_STATES
+        )
+        next_event = JobStateEvent(checkpoint, self.state_history[-1].step + 1)
+        return replace(self, state=checkpoint, state_history=(*self.state_history, next_event))

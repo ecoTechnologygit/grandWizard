@@ -21,7 +21,7 @@ from .adapters import (
     OpenAIResponsesHighlightSelector,
     OpenAIResponsesTextGenerationService,
     OpenAIWhisperTranscriptionService,
-    audio_batch_file_loader,
+    audio_batch_asset_loader,
     safe_filename,
 )
 from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
@@ -99,15 +99,27 @@ class ClipPipeline:
 
     def advance(self, job_id: ClipJobId, *, platform_ids: tuple[PlatformId, ...] = ()) -> ClipJob:
         job = self._components.job_store.get(job_id)
-        if job.state in (ClipJobState.DELIVERED, ClipJobState.FAILED):
+        if job.state is ClipJobState.DELIVERED:
             return job
+        if job.state is ClipJobState.FAILED:
+            job = job.reopen_after_failure()
+            self._components.job_store.save(job)
         try:
             if job.state is ClipJobState.CREATED:
                 job = job.transition(ClipJobState.VIDEO_INGESTED)
             elif job.state is ClipJobState.VIDEO_INGESTED:
-                job = self._extract_and_transcribe(job)
+                audio_result = self._components.media_processor.extract_audio(
+                    AudioExtractionRequest(job_id=job.job_id, owner_id=job.owner_id, source=job.source)
+                )
+                job = job.transition(ClipJobState.AUDIO_EXTRACTED, audio_batches=audio_result.batches)
             elif job.state is ClipJobState.AUDIO_EXTRACTED:
-                job = self._extract_and_transcribe(job)
+                transcription_result = self._components.transcriber.transcribe(
+                    TranscriptionRequest(job_id=job.job_id, audio_batches=job.audio_batches)
+                )
+                job = job.transition(
+                    ClipJobState.TRANSCRIBED,
+                    transcript_segments=transcription_result.segments,
+                )
             elif job.state is ClipJobState.TRANSCRIBED:
                 highlight_result = self._components.highlight_selector.select(
                     HighlightSelectionRequest(
@@ -120,7 +132,8 @@ class ClipPipeline:
             elif job.state is ClipJobState.HIGHLIGHTS_SELECTED:
                 job = self._render_original_clips(job)
             elif job.state is ClipJobState.CLIPS_RENDERED:
-                job = self._render_original_clips(job, record_clips_rendered=False)
+                self._require_rendered_clips_for_highlights(job)
+                job = job.transition(ClipJobState.NARRATION_ATTACHED)
             elif job.state is ClipJobState.NARRATION_ATTACHED:
                 text_result = self._components.text_generator.generate(
                     TextGenerationRequest(
@@ -142,7 +155,7 @@ class ClipPipeline:
             self._components.job_store.save(job)
             return job
         except Exception as exc:
-            failed_job = job.fail(str(exc))
+            failed_job = job.fail(str(exc) or exc.__class__.__name__)
             self._components.job_store.save(failed_job)
             raise
 
@@ -157,23 +170,10 @@ class ClipPipeline:
                 raise ValueError(f"unknown platform_id {missing.value}") from exc
             raise ValueError("unknown platform_id") from exc
 
-    def _extract_and_transcribe(self, job: ClipJob) -> ClipJob:
-        audio_result = self._components.media_processor.extract_audio(
-            AudioExtractionRequest(job_id=job.job_id, owner_id=job.owner_id, source=job.source)
-        )
-        audio_job = job.transition(ClipJobState.AUDIO_EXTRACTED, audio_batches=audio_result.batches)
-        transcription_result = self._components.transcriber.transcribe(
-            TranscriptionRequest(job_id=audio_job.job_id, audio_batches=audio_job.audio_batches)
-        )
-        return audio_job.transition(
-            ClipJobState.TRANSCRIBED,
-            transcript_segments=transcription_result.segments,
-        )
 
-    def _render_original_clips(self, job: ClipJob, *, record_clips_rendered: bool = True) -> ClipJob:
-        rendered_job = job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=()) if record_clips_rendered else job
+    def _render_original_clips(self, job: ClipJob) -> ClipJob:
         if not job.highlights:
-            return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=())
+            return job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=())
 
         def render_original_clip(highlight: HighlightRange) -> RenderedClipAsset:
             return self._components.media_processor.render_clip(
@@ -188,7 +188,14 @@ class ClipPipeline:
         worker_count = min(_CLIP_ASSET_WORKER_LIMIT, len(job.highlights))
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             clips = tuple(executor.map(render_original_clip, job.highlights))
-        return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=clips)
+        return job.transition(ClipJobState.CLIPS_RENDERED, rendered_clips=clips)
+
+    @staticmethod
+    def _require_rendered_clips_for_highlights(job: ClipJob) -> None:
+        expected_highlight_ids = tuple(highlight.highlight_id for highlight in job.highlights)
+        rendered_highlight_ids = tuple(clip.highlight_id for clip in job.rendered_clips)
+        if rendered_highlight_ids != expected_highlight_ids:
+            raise ValueError("clips_rendered checkpoint does not contain one rendered clip per selected highlight")
 
     def _new_job(self, request: ClipJobCreateRequest) -> ClipJob:
         source_id = MediaSourceId(
@@ -261,7 +268,7 @@ def build_runtime_pipeline(
             ),
             transcriber=OpenAIWhisperTranscriptionService(
                 actual_openai_client,
-                audio_batch_file_loader,
+                audio_batch_asset_loader(asset_store),
                 model=runtime_settings.openai_transcription_model,
             ),
             highlight_selector=OpenAIResponsesHighlightSelector(

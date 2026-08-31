@@ -247,6 +247,8 @@ class AssetStore(Protocol):
     def put_bytes(self, asset_id: MediaAssetId, content_type: str, data: bytes) -> str:
         """Persist asset bytes and return a delivery URI."""
 
+    def get_bytes(self, asset_id: MediaAssetId) -> bytes:
+        """Load a persisted asset by stable id for restart-safe processor handoff."""
 
     def put_file(self, asset_id: MediaAssetId, content_type: str, path: str) -> str:
         """Persist an asset from a local file path and return a delivery URI."""

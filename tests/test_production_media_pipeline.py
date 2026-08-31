@@ -120,7 +120,8 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
             )
 
             self.assertEqual([batch.source_range for batch in audio.batches], [TimestampRange(0, 30_000), TimestampRange(30_000, 60_000), TimestampRange(60_000, 65_000)])
-            self.assertTrue(all(Path(batch.uri.removeprefix("file://")).is_file() for batch in audio.batches))
+            self.assertTrue(all(batch.uri == f"local://assets/{batch.asset_id.value}" for batch in audio.batches))
+            self.assertTrue(all(asset_store.get_bytes(batch.asset_id).startswith(b"ffmpeg:") for batch in audio.batches))
             highlight = HighlightRange(
                 highlight_id=HighlightId("highlight-01"),
                 source_range=TimestampRange(10_000, 15_000),
@@ -162,8 +163,9 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
             source_path = Path(temp_dir) / "source.mp4"
             source_path.write_bytes(b"source")
             runner = RecordingFfmpegRunner()
+            asset_store = LocalAssetStore()
             processor = FfmpegMediaProcessor(
-                LocalAssetStore(),
+                asset_store,
                 StaticMediaSourceLoader(str(source_path)),
                 temp_dir=temp_dir,
                 ffmpeg_executable="ffmpeg-test",
@@ -203,7 +205,8 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
             output_names = [Path(command[-1]).name for command in runner.commands]
             self.assertTrue(output_names)
             self.assertTrue(all(len(name) < 120 for name in output_names))
-            self.assertTrue(all(Path(batch.uri.removeprefix("file://")).name in output_names for batch in audio.batches))
+            self.assertTrue(all(batch.uri == f"local://assets/{batch.asset_id.value}" for batch in audio.batches))
+            self.assertTrue(all(asset_store.get_bytes(batch.asset_id).startswith(b"ffmpeg:") for batch in audio.batches))
 
     def test_render_rejects_highlight_outside_source(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
