@@ -439,6 +439,51 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
                 asset_store.get_bytes(MediaAssetId("job-raw-gameplay-highlight-01-clip"))
 
 
+    def test_render_allows_container_duration_span_when_boundaries_are_in_tolerance(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "source.mp4"
+            source_path.write_bytes(b"source")
+            asset_store = LocalAssetStore()
+            processor = FfmpegMediaProcessor(
+                asset_store,
+                StaticMediaSourceLoader(str(source_path)),
+                temp_dir=temp_dir,
+                ffmpeg_executable="ffmpeg-test",
+                runner=RecordingFfmpegRunner(),
+                probe_runner=RecordingClipProbe(
+                    duration_ms=5_062,
+                    video_start_ms=-31.0,
+                    video_end_ms=5_031.0,
+                    audio_start_ms=-31.0,
+                    audio_end_ms=5_031.0,
+                ),
+            )
+            highlight = HighlightRange(
+                highlight_id=HighlightId("highlight-01"),
+                source_range=TimestampRange(10_000, 15_000),
+                title="Boundary rounded",
+                reason="Encoded packets can straddle requested boundaries without drifting out of tolerance",
+                source_segment_ids=(TranscriptSegmentId("seg-01"),),
+            )
+
+            clip = processor.render_clip(
+                ClipRenderRequest(
+                    job_id=clip_job_id(),
+                    owner_id="owner-browser",
+                    source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=65_000),
+                    highlight=highlight,
+                )
+            )
+
+            timing = clip.timing_verification
+            self.assertIsNotNone(timing)
+            self.assertEqual(timing.duration_offset_ms, 62.0)
+            self.assertLessEqual(abs(timing.video_start_offset_ms), CLIP_TIMING_TOLERANCE_MS)
+            self.assertLessEqual(abs(timing.video_end_offset_ms), CLIP_TIMING_TOLERANCE_MS)
+            self.assertLessEqual(abs(timing.audio_start_offset_ms), CLIP_TIMING_TOLERANCE_MS)
+            self.assertLessEqual(abs(timing.audio_end_offset_ms), CLIP_TIMING_TOLERANCE_MS)
+            self.assertTrue(asset_store.get_bytes(clip.asset_id).startswith(b"ffmpeg:"))
+
     def test_render_fails_closed_when_rendered_content_starts_on_keyframe_snap(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)

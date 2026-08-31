@@ -1073,8 +1073,11 @@ class FfmpegMediaProcessor:
             verified=True,
         )
         violations: list[str] = []
+        # `duration_offset_ms` is the span from the earliest retained-stream start
+        # to the latest retained-stream end. It can legitimately exceed 40 ms
+        # when both boundaries are still inside their own ±40 ms tolerance in
+        # opposite directions, so fail on concrete boundary/skew violations below.
         for label, signed_value in (
-            ("duration offset", duration_offset_ms),
             ("video start offset", video_start_offset_ms),
             ("video end offset", video_end_offset_ms),
             ("audio start offset", audio_start_offset_ms),
