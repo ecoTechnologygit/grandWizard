@@ -21,3 +21,4 @@ T15 — Store full-text sidecars through `AssetStore` and expose only nullable b
 T18 — Reuse Firebase source materializations inside the source loader per pipeline instance — avoids duplicate media downloads without trusting temp files across invocations or owners.
 T16 — Keep the iOS client on the existing upload/job/result contract with bearer-only backend requests — direct storage auth stays entirely in the returned upload instructions.
 T19 — Use dependency-free hash views for the website workspace — preserves Firebase Hosting fallback while separating current work, previous clips, and settings.
+T20 — Resolve caption templates by backend IDs under owner auth instead of job-supplied prompt bodies — keeps owner prompts reusable across clients and prevents cross-owner template inference.
