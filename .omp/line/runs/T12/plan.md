@@ -23,6 +23,6 @@
 - `tests/test_http_api.py` or `tests/test_production_media_pipeline.py` only if existing contracts need focused updates
 
 ## Focused test plan
-- Run targeted `pytest` node(s) in `tests/test_foundation.py` covering full workflow, resume from `CLIPS_RENDERED`, state store persistence, ordered checkpoints, and retry failures.
-- Run any targeted HTTP/API or production media test node touched by the implementation.
+- Run focused `unittest` nodes in `tests/test_foundation.py` covering full workflow, resume from `CLIPS_RENDERED`, state store persistence, ordered checkpoints, and retry failures.
+- Run focused `unittest` nodes in `tests/test_http_api.py`/`tests/test_production_media_pipeline.py` covering the T11 ID seam and durable media adapter behavior touched by the rebase.
 - Avoid project-wide suites and broad formatters; gates will cover full validation after commit.

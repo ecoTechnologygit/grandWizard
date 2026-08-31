@@ -5,6 +5,7 @@
 - Kept the existing `CLIPS_RENDERED -> NARRATION_ATTACHED` narration checkpoint but made it a reuse-only checkpoint: a valid persisted rendered-clip tuple is verified and carried forward instead of rerendered.
 - Added `ClipJob.reopen_after_failure()` and made `advance()` reopen a failed job to its latest successful workflow checkpoint before retrying. The failed event and `failure_reason` remain in job history/output for observability.
 - Made ffmpeg audio extraction persist batches through `AssetStore` using stable audio asset IDs, and added `AssetStore.get_bytes()` so production transcription can reload durable audio by asset ID instead of depending on worker-local `file://` temp paths.
+- Reworked the landing conflict by keeping T11's opaque generated job/source IDs and safe filename normalization while preserving T12's durable `AssetStore` audio reload seam for production transcription.
 
 ## Tradeoffs
 - One-boundary-per-advance is slower per complete `run()` by a few extra store loads/saves, but makes checkpoint ordering explicit and gives I2's future worker/lease/CAS orchestration a natural idempotent retry seam without adding a scheduler here.
