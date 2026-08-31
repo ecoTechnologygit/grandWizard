@@ -17,3 +17,4 @@ T14 — Treat backend `failed` job payloads as browser-terminal processing error
 T17 — Preserve the existing generic `job-process` progress model and strengthen dependency-free web tests — the implementation already emitted the right timeline states, so coverage was the missing contract.
 T12 — Advance and persist exactly one expensive pipeline boundary per call — creates an idempotent retry seam for future worker leases while avoiding a scheduler in the checkpoint slice.
 T13 — Verify clip timing against source-relative decoded boundaries before upload — reset output PTS and duration checks alone cannot detect keyframe-snapped cuts.
+T15 — Store full-text sidecars through `AssetStore` and expose only nullable browser-readable `download_url`s — keeps internal URIs private while making transcript metadata downloadable.
