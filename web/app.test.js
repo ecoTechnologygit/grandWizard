@@ -79,6 +79,85 @@ async function testTimelineMarkup() {
   assert.equal(processingSteps[0].hidden, false);
 }
 
+async function testViewNavigationContract() {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  assert.match(html, /href="#current-job"[^>]*data-view-link="current-job"/);
+  assert.match(html, /href="#previous-clips"[^>]*data-view-link="previous-clips"/);
+  assert.match(html, /href="#settings"[^>]*data-view-link="settings"/);
+  assert.match(html, /data-view-panel="current-job"/);
+  assert.match(html, /data-view-panel="previous-clips"/);
+  assert.match(html, /data-view-panel="settings"/);
+
+  assert.equal(app.currentViewFromHash(""), "current-job");
+  assert.equal(app.currentViewFromHash("#previous-clips"), "previous-clips");
+  assert.equal(app.currentViewFromHash("#/settings"), "settings");
+  assert.equal(app.currentViewFromHash("#unknown"), "current-job");
+
+  let focusedPanel = "";
+  const panels = ["current-job", "previous-clips", "settings"].map((name) => makeElement({
+    attributes: { "data-view-panel": name },
+    focus: () => { focusedPanel = name; }
+  }));
+  const links = ["current-job", "previous-clips", "settings"].map((name) => makeElement({
+    attributes: { "data-view-link": name }
+  }));
+  const document = {
+    querySelectorAll: (selector) => {
+      if (selector === "[data-view-panel]") {
+        return panels;
+      }
+      if (selector === "[data-view-link]") {
+        return links;
+      }
+      return [];
+    }
+  };
+
+  assert.equal(app.showView(document, "previous-clips", true), "previous-clips");
+  assert.equal(panels[0].hidden, true);
+  assert.equal(panels[1].hidden, false);
+  assert.equal(panels[1].classList.contains("is-active"), true);
+  assert.equal(links[1].classList.contains("is-active"), true);
+  assert.equal(links[1].attributes["aria-current"], "page");
+  assert.equal(Object.prototype.hasOwnProperty.call(links[0].attributes, "aria-current"), false);
+  assert.equal(focusedPanel, "previous-clips");
+}
+
+async function testSettingsPersistenceAndAccessPrompts() {
+  const fixture = makeUiFixture(async () => response(500), {
+    backendUrl: "",
+    ownerToken: "",
+    ownerId: ""
+  });
+  try {
+    assert.equal(fixture.elements["current-setup-prompt"].hidden, false);
+    assert.equal(fixture.elements["library-setup-prompt"].hidden, false);
+
+    fixture.elements["backend-url"].value = " https://backend.example/// ";
+    fixture.elements["owner-token"].value = " owner-pass ";
+    fixture.elements["owner-id"].value = "owner-browser";
+    fixture.elements["backend-url"].dispatch("input");
+    fixture.elements["save-settings"].dispatch("click");
+
+    assert.equal(fixture.storageData["grandWizard.backendUrl"], "https://backend.example");
+    assert.equal(fixture.storageData["grandWizard.ownerToken"], "owner-pass");
+    assert.equal(fixture.storageData["grandWizard.ownerId"], "owner-browser");
+    assert.equal(fixture.elements["current-setup-prompt"].hidden, true);
+    assert.equal(fixture.elements["library-setup-prompt"].hidden, true);
+    assert.equal(fixture.elements["settings-state"].textContent, "Saved locally");
+
+    fixture.elements["clear-settings"].dispatch("click");
+    assert.equal(Object.prototype.hasOwnProperty.call(fixture.storageData, "grandWizard.ownerToken"), false);
+    assert.equal(fixture.elements["backend-url"].value, "");
+    assert.equal(fixture.elements["owner-token"].value, "");
+    assert.equal(fixture.elements["owner-id"].value, "owner-browser");
+    assert.equal(fixture.elements["current-setup-prompt"].hidden, false);
+    assert.equal(fixture.elements["library-setup-prompt"].hidden, false);
+  } finally {
+    fixture.restore();
+  }
+}
+
 function makeClassList() {
   const names = new Set();
   return {
@@ -91,6 +170,7 @@ function makeClassList() {
 
 function makeElement(overrides = {}) {
   const listeners = {};
+  const attributes = Object.assign({}, overrides.attributes || {});
   const element = Object.assign({
     value: "",
     checked: false,
@@ -102,24 +182,38 @@ function makeElement(overrides = {}) {
     textContent: "",
     classList: makeClassList(),
     addEventListener: (event, handler) => { listeners[event] = handler; },
-    dispatch: (event, payload) => listeners[event](payload),
+    dispatch: (event, payload = {}) => listeners[event](payload),
     focus: () => {},
-    getAttribute: () => "",
+    getAttribute: (name) => attributes[name] || "",
+    setAttribute: (name, value) => { attributes[name] = String(value); },
+    removeAttribute: (name) => { delete attributes[name]; },
     querySelector: () => null,
     querySelectorAll: () => []
   }, overrides);
+  element.attributes = attributes;
   return element;
 }
-
-function makeUiFixture(fetchImpl) {
+function makeUiFixture(fetchImpl, options = {}) {
+  const storageData = options.storageData || {};
+  const storage = options.storage || {
+    getItem: (key) => Object.prototype.hasOwnProperty.call(storageData, key) ? storageData[key] : "",
+    setItem: (key, value) => { storageData[key] = String(value); },
+    removeItem: (key) => { delete storageData[key]; }
+  };
   const stepNames = ["upload-session", "direct-upload", "job-create", "job-process", "delivery-fetch"];
   const steps = Object.fromEntries(stepNames.map((name) => [name, makeElement({ stepName: name })]));
   const submit = makeElement();
+  const libraryButton = makeElement({ attributes: { "data-job-id": options.libraryJobId || "job-new" } });
   const elements = {
     "backend-url": makeElement({ value: "https://backend.example" }),
     "owner-token": makeElement({ value: "fixture-owner-token" }),
     "owner-id": makeElement({ value: "owner-browser" }),
-    "save-settings": makeElement(),
+    "save-settings": makeElement({ textContent: "Save locally" }),
+    "clear-settings": makeElement(),
+    "settings-state": makeElement({ textContent: "Stored locally" }),
+    "current-setup-prompt": makeElement({ hidden: true }),
+    "library-setup-prompt": makeElement({ hidden: true }),
+    "active-job-id": makeElement({ textContent: "Not started" }),
     "clip-form": makeElement(),
     "video-file": makeElement({ files: [makeFile()] }),
     "duration-seconds": makeElement({ value: "61" }),
@@ -134,37 +228,51 @@ function makeUiFixture(fetchImpl) {
       querySelectorAll: (selector) => selector === "li" ? Object.values(steps) : []
     }),
     "error-card": makeElement({ hidden: true }),
+    "library-error-card": makeElement({ hidden: true }),
     "load-library": makeElement(),
-    "library": makeElement(),
-    "results": makeElement()
+    "library": makeElement({
+      querySelectorAll: (selector) => selector === "[data-job-id]" && options.libraryJobId ? [libraryButton] : []
+    }),
+    "results": makeElement(),
+    "previous-results": makeElement()
   };
   const platformInputs = [makeElement({ checked: true, value: "tiktok" })];
   const document = {
     getElementById: (id) => elements[id],
     querySelector: (selector) => selector === ".submit-button" ? submit : null,
-    querySelectorAll: (selector) => selector === "input[name=\"platform\"]" ? platformInputs : []
+    querySelectorAll: (selector) => {
+      if (selector === "input[name=\"platform\"]") {
+        return platformInputs;
+      }
+      return [];
+    }
   };
   const originalFetch = global.fetch;
   const originalStorage = global.localStorage;
+  const originalLocation = global.location;
   global.fetch = fetchImpl;
-  global.localStorage = {
-    getItem: () => "",
-    setItem: () => {}
-  };
+  global.localStorage = storage;
+  global.location = { hash: options.hash || "" };
   app.init(document);
-  elements["backend-url"].value = "https://backend.example";
-  elements["owner-token"].value = "fixture-owner-token";
-  elements["owner-id"].value = "owner-browser";
+  elements["backend-url"].value = options.backendUrl == null ? "https://backend.example" : options.backendUrl;
+  elements["owner-token"].value = options.ownerToken == null ? "fixture-owner-token" : options.ownerToken;
+  elements["owner-id"].value = options.ownerId == null ? "owner-browser" : options.ownerId;
   return {
+    document,
     elements,
     steps,
     submit,
+    storageData,
+    storage,
+    libraryButton,
     restore: () => {
       global.fetch = originalFetch;
       global.localStorage = originalStorage;
+      global.location = originalLocation;
     }
   };
 }
+
 
 async function waitFor(label, predicate) {
   const deadline = Date.now() + 200;
@@ -586,6 +694,7 @@ async function testUiDeliveredWorkflowRendering() {
     assert.equal(fixture.steps["delivery-fetch"].classList.contains("is-done"), true);
     assert.equal(fixture.elements["error-card"].hidden, true);
     assert.equal(fixture.elements["error-card"].textContent, "");
+    assert.equal(fixture.elements["active-job-id"].textContent, "job-ui-delivered");
   } finally {
     fixture.restore();
   }
@@ -623,6 +732,112 @@ async function testRenderDownloadLinks() {
   assert.match(target.innerHTML, />Download transcript\/metadata<\/a>/);
   assert.match(target.innerHTML, /Tight summary/);
   assert.match(target.innerHTML, /Full transcript/);
+}
+
+async function testClipDownloadCaptionPairing() {
+  const target = {
+    className: "",
+    innerHTML: "",
+    querySelectorAll: () => []
+  };
+  app.renderResults(target, {
+    job: {
+      job_id: "job-paired",
+      state: "delivered",
+      source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
+      highlights: [{
+        highlight_id: "highlight-1",
+        title: "Opening hook",
+        reason: "Strong first beat",
+        source_range: { start_ms: 1000, end_ms: 9000 }
+      }]
+    },
+    delivery: {
+      clip_assets: [{
+        highlight_id: "highlight-1",
+        filename: "opening-hook.mp4",
+        download_url: "https://storage.example/opening-hook.mp4?token=abc",
+        byte_size: 1000,
+        video_codec: "h264",
+        audio_codec: "aac",
+        source_range: { start_ms: 1000, end_ms: 9000 }
+      }],
+      full_text_output: {
+        transcript_text: "Full transcript",
+        summary: "Tight summary",
+        segment_count: 1,
+        download_url: "https://storage.example/full-text.json?token=full"
+      },
+      highlight_text_outputs: [{
+        highlight_id: "highlight-1",
+        by_platform: {
+          tiktok: {
+            platform_id: "tiktok",
+            headline: "Opening headline",
+            caption: "Post this hook",
+            tags: ["#clip"]
+          }
+        }
+      }]
+    },
+    source_video: null
+  });
+
+  assert.match(
+    target.innerHTML,
+    /<section class="delivery-card">[\s\S]*Opening hook[\s\S]*Strong first beat[\s\S]*opening-hook\.mp4[\s\S]*>Download clip<\/a>[\s\S]*tiktok[\s\S]*Opening headline[\s\S]*Post this hook[\s\S]*#clip[\s\S]*<\/section>/
+  );
+  assert.doesNotMatch(target.innerHTML, /Platform highlight copy/);
+  assert.match(target.innerHTML, />Download transcript\/metadata<\/a>/);
+  assert.match(target.innerHTML, /Full transcript/);
+}
+
+async function testPreviousResultsStaySeparateFromCurrentOutput() {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (url.endsWith("/jobs?owner_id=owner-browser")) {
+      return response(200, {
+        jobs: [{ job_id: "job-archive", filename: "archive.mp4", duration_ms: 42000, content_type: "video/mp4", clip_count: 1, completed_at: "2026-08-30T12:00:00Z" }]
+      });
+    }
+    if (url.endsWith("/jobs/job-archive/result?owner_id=owner-browser")) {
+      return response(200, {
+        job: {
+          job_id: "job-archive",
+          state: "delivered",
+          source: { filename: "archive.mp4", duration_ms: 42000, content_type: "video/mp4" },
+          highlights: [{ highlight_id: "highlight-archive", title: "Archive hook", reason: "Worth reposting", source_range: { start_ms: 2000, end_ms: 7000 } }]
+        },
+        delivery: {
+          clip_assets: [{ highlight_id: "highlight-archive", filename: "archive-hook.mp4", download_url: "https://storage.example/archive-hook.mp4", byte_size: 2048, video_codec: "h264", audio_codec: "aac", source_range: { start_ms: 2000, end_ms: 7000 } }],
+          full_text_output: { transcript_text: "Archived transcript", summary: "Archived summary", segment_count: 1 },
+          highlight_text_outputs: [{ highlight_id: "highlight-archive", by_platform: { tiktok: { platform_id: "tiktok", headline: "Archive headline", caption: "Archived caption", tags: ["#archive"] } } }]
+        },
+        source_video: null
+      });
+    }
+    return response(404, { error: "not found" });
+  };
+
+  const fixture = makeUiFixture(fetchImpl, { libraryJobId: "job-archive" });
+  try {
+    fixture.elements["results"].innerHTML = "Current result stays put";
+    fixture.elements["load-library"].dispatch("click");
+    await waitFor("library render", () => fixture.elements["library"].innerHTML.indexOf("archive.mp4") >= 0);
+    fixture.libraryButton.dispatch("click");
+    await waitFor("previous result render", () => fixture.elements["previous-results"].innerHTML.indexOf("Archived caption") >= 0);
+
+    assert.equal(calls[0].url, "https://backend.example/jobs?owner_id=owner-browser");
+    assert.equal(calls[0].options.headers.Authorization, "Bearer fixture-owner-token");
+    assert.equal(calls[1].url, "https://backend.example/jobs/job-archive/result?owner_id=owner-browser");
+    assert.equal(fixture.elements["results"].innerHTML, "Current result stays put");
+    assert.match(fixture.elements["previous-results"].innerHTML, /archive-hook\.mp4/);
+    assert.match(fixture.elements["previous-results"].innerHTML, /Archived transcript/);
+    assert.equal(fixture.elements["error-card"].hidden, true);
+  } finally {
+    fixture.restore();
+  }
 }
 
 async function testRenderUnavailableFullTextDownload() {
@@ -805,6 +1020,8 @@ async function testSafeErrorStages() {
 
 async function main() {
   await testTimelineMarkup();
+  await testViewNavigationContract();
+  await testSettingsPersistenceAndAccessPrompts();
   await testPayloadBuilders();
   await testWorkflowContract();
   await testFailedAdvanceIsTerminal();
@@ -813,6 +1030,8 @@ async function main() {
   await testUiProcessingFailureRendering();
   await testUiDeliveredWorkflowRendering();
   await testRenderDownloadLinks();
+  await testClipDownloadCaptionPairing();
+  await testPreviousResultsStaySeparateFromCurrentOutput();
   await testLibraryFetchRenderAndUnavailableSource();
   await testRenderUnavailableFullTextDownload();
   await testSafeErrorStages();

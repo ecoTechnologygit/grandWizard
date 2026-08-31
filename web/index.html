@@ -3,141 +3,216 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Grand Wizard Upload Console</title>
+    <title>Grand Wizard Operator Workspace</title>
     <meta
       name="description"
-      content="Private AI Clipper console for direct Firebase Storage uploads and job delivery review."
+      content="Private AI Clipper operator workspace for current jobs, owner-scoped previous clips, and local access setup."
     >
     <link rel="stylesheet" href="./styles.css">
   </head>
   <body>
     <div class="console-shell">
       <header class="hero" aria-labelledby="page-title">
-        <div class="hero__signal" aria-hidden="true">
-          <span></span><span></span><span></span><span></span>
-        </div>
         <div class="hero__copy">
-          <p class="eyebrow">Private ingest deck</p>
-          <h1 id="page-title">Grand Wizard AI Clipper</h1>
+          <p class="eyebrow">Private operator workspace</p>
+          <h1 id="page-title">Grand Wizard</h1>
           <p>
-            Upload long-form footage straight to cloud storage, mint a clip job, and inspect post-ready delivery text without routing video bytes through Functions.
+            A quiet cloud-first deck for selecting source footage, running one owner-scoped clip job, and reviewing post-ready delivery output without exposing credentials in the static app.
           </p>
         </div>
         <div class="hero__status" aria-label="Operator status">
           <span class="status-dot"></span>
-          <span>Owner-only console</span>
+          <span>Owner-only access</span>
         </div>
       </header>
 
-      <main class="ops-grid">
-        <section class="panel panel--config" aria-labelledby="config-title">
-          <div class="panel__header">
+      <nav class="view-nav" aria-label="Workspace views">
+        <a class="view-nav__link" id="nav-current-job" href="#current-job" data-view-link="current-job" aria-current="page">
+          <span>01</span>
+          <strong>Current job</strong>
+        </a>
+        <a class="view-nav__link" id="nav-previous-clips" href="#previous-clips" data-view-link="previous-clips">
+          <span>02</span>
+          <strong>Previous clips</strong>
+        </a>
+        <a class="view-nav__link" id="nav-settings" href="#settings" data-view-link="settings">
+          <span>03</span>
+          <strong>Settings</strong>
+        </a>
+      </nav>
+
+      <main class="workspace">
+        <section class="workspace-view is-active" id="view-current-job" data-view-panel="current-job" aria-labelledby="current-title" tabindex="-1">
+          <div class="view-heading">
             <div>
-              <p class="section-kicker">01 / access</p>
-              <h2 id="config-title">Backend channel</h2>
+              <p class="section-kicker">Current job</p>
+              <h2 id="current-title">Run one focused clip job</h2>
             </div>
-            <button class="ghost-button" type="button" id="save-settings">Save locally</button>
+            <div class="job-id-card" aria-live="polite">
+              <span>Active job id</span>
+              <strong id="active-job-id">Not started</strong>
+            </div>
           </div>
-          <div class="field-stack">
-            <label>
-              <span>Backend URL</span>
-              <input id="backend-url" type="url" inputmode="url" placeholder="https://api-abc123-uc.a.run.app" autocomplete="url">
-            </label>
-            <label>
-              <span>Owner token</span>
-              <input id="owner-token" type="password" placeholder="Stored only in this browser" autocomplete="current-password">
-            </label>
-            <label>
-              <span>Owner id</span>
-              <input id="owner-id" type="text" value="owner-browser" autocomplete="username">
-            </label>
+
+          <div class="setup-prompt" id="current-setup-prompt" hidden>
+            <strong>Access setup needed.</strong>
+            <span>Save a backend URL, owner token, and owner id in Settings before running a private job.</span>
+            <a href="#settings">Open Settings</a>
           </div>
-          <p class="fine-print">Settings are stored in localStorage on this device. No owner token is embedded in the app assets.</p>
+
+          <div class="current-layout">
+            <section class="panel panel--source" aria-labelledby="source-title">
+              <div class="panel__header">
+                <div>
+                  <p class="section-kicker">Source</p>
+                  <h3 id="source-title">Video and platforms</h3>
+                </div>
+                <span class="metadata-pill" id="metadata-state">Waiting for file</span>
+              </div>
+              <form id="clip-form" class="clip-form">
+                <label class="drop-zone" for="video-file">
+                  <input id="video-file" type="file" accept="video/*">
+                  <span class="drop-zone__mark">⌁</span>
+                  <span class="drop-zone__title">Select video source</span>
+                  <span class="drop-zone__meta" id="file-summary">MP4, MOV, or another browser-readable video file</span>
+                </label>
+
+                <div class="field-grid">
+                  <label>
+                    <span>Duration seconds</span>
+                    <input id="duration-seconds" type="number" min="0.001" step="0.001" placeholder="Autofilled when metadata loads">
+                  </label>
+                  <label>
+                    <span>Content type</span>
+                    <input id="content-type" type="text" placeholder="video/mp4">
+                  </label>
+                </div>
+
+                <fieldset class="platform-fieldset">
+                  <legend>Platform output</legend>
+                  <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
+                  <label><input type="checkbox" name="platform" value="instagram_reels" checked> Instagram Reels</label>
+                  <label><input type="checkbox" name="platform" value="youtube_shorts" checked> YouTube Shorts</label>
+                </fieldset>
+
+                <button class="submit-button" type="submit">
+                  <span>Run cloud clipping job</span>
+                  <span aria-hidden="true">→</span>
+                </button>
+              </form>
+            </section>
+
+            <section class="panel panel--timeline" aria-labelledby="timeline-title">
+              <div class="panel__header">
+                <div>
+                  <p class="section-kicker">Timeline</p>
+                  <h3 id="timeline-title">Live contract</h3>
+                </div>
+              </div>
+              <ol class="run-steps" id="run-steps" aria-live="polite">
+                <li data-step="upload-session"><span></span>Create upload session</li>
+                <li data-step="direct-upload"><span></span>Direct Storage upload</li>
+                <li data-step="job-create"><span></span>Create clip job</li>
+                <li data-step="job-process"><span></span>Process clip job</li>
+                <li data-step="delivery-fetch"><span></span>Fetch delivery manifest</li>
+              </ol>
+              <div class="error-card" id="error-card" role="alert" hidden></div>
+            </section>
+          </div>
+
+          <section class="panel panel--results" aria-labelledby="results-title">
+            <div class="panel__header">
+              <div>
+                <p class="section-kicker">Delivery</p>
+                <h3 id="results-title">Current output</h3>
+              </div>
+            </div>
+            <div id="results" class="empty-results">
+              <p>No job has run in this browser session yet.</p>
+              <p>Delivered cards will pair each clip download with its matching description and platform captions.</p>
+            </div>
+          </section>
         </section>
 
-        <section class="panel panel--source" aria-labelledby="source-title">
-          <div class="panel__header">
+        <section class="workspace-view" id="view-previous-clips" data-view-panel="previous-clips" aria-labelledby="previous-title" tabindex="-1" hidden>
+          <div class="view-heading">
             <div>
-              <p class="section-kicker">02 / source</p>
-              <h2 id="source-title">Raw video</h2>
-            </div>
-            <span class="metadata-pill" id="metadata-state">Waiting for file</span>
-          </div>
-          <form id="clip-form" class="clip-form">
-            <label class="drop-zone" for="video-file">
-              <input id="video-file" type="file" accept="video/*">
-              <span class="drop-zone__mark">⌁</span>
-              <span class="drop-zone__title">Select video source</span>
-              <span class="drop-zone__meta" id="file-summary">MP4, MOV, or another browser-readable video file</span>
-            </label>
-
-            <div class="field-grid">
-              <label>
-                <span>Duration seconds</span>
-                <input id="duration-seconds" type="number" min="0.001" step="0.001" placeholder="Autofilled when metadata loads">
-              </label>
-              <label>
-                <span>Content type</span>
-                <input id="content-type" type="text" placeholder="video/mp4">
-              </label>
-            </div>
-
-            <fieldset class="platform-fieldset">
-              <legend>Platform output</legend>
-              <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
-              <label><input type="checkbox" name="platform" value="instagram_reels" checked> Instagram Reels</label>
-              <label><input type="checkbox" name="platform" value="youtube_shorts" checked> YouTube Shorts</label>
-            </fieldset>
-
-            <button class="submit-button" type="submit">
-              <span>Run cloud clipping job</span>
-              <span aria-hidden="true">→</span>
-            </button>
-          </form>
-        </section>
-
-        <section class="panel panel--timeline" aria-labelledby="timeline-title">
-          <div class="panel__header">
-            <div>
-              <p class="section-kicker">03 / run</p>
-              <h2 id="timeline-title">Live contract</h2>
-            </div>
-          </div>
-          <ol class="run-steps" id="run-steps" aria-live="polite">
-            <li data-step="upload-session"><span></span>Create upload session</li>
-            <li data-step="direct-upload"><span></span>Direct Storage upload</li>
-            <li data-step="job-create"><span></span>Create clip job</li>
-            <li data-step="job-process"><span></span>Process clip job</li>
-            <li data-step="delivery-fetch"><span></span>Fetch delivery manifest</li>
-          </ol>
-          <div class="error-card" id="error-card" role="alert" hidden></div>
-        </section>
-
-        <section class="panel panel--library" aria-labelledby="library-title">
-          <div class="panel__header">
-            <div>
-              <p class="section-kicker">04 / library</p>
-              <h2 id="library-title">Previous results</h2>
+              <p class="section-kicker">Previous clips</p>
+              <h2 id="previous-title">Owner-scoped delivered library</h2>
             </div>
             <button class="ghost-button" type="button" id="load-library">Load delivered jobs</button>
           </div>
-          <div id="library" class="library-empty">
-            <p>Delivered jobs from this owner id will appear here, newest first.</p>
+
+          <div class="setup-prompt" id="library-setup-prompt" hidden>
+            <strong>Private library locked.</strong>
+            <span>Save access details in Settings before loading delivered jobs for this owner id.</span>
+            <a href="#settings">Open Settings</a>
+          </div>
+
+          <div class="library-layout">
+            <section class="panel panel--library" aria-labelledby="library-title">
+              <div class="panel__header">
+                <div>
+                  <p class="section-kicker">Library</p>
+                  <h3 id="library-title">Delivered jobs</h3>
+                </div>
+              </div>
+              <div id="library" class="library-empty">
+                <p>Delivered jobs from this owner id will appear here, newest first.</p>
+              </div>
+              <div class="error-card" id="library-error-card" role="alert" hidden></div>
+            </section>
+
+            <section class="panel panel--results" aria-labelledby="previous-results-title">
+              <div class="panel__header">
+                <div>
+                  <p class="section-kicker">Review</p>
+                  <h3 id="previous-results-title">Previous result detail</h3>
+                </div>
+              </div>
+              <div id="previous-results" class="empty-results">
+                <p>Select a delivered job to review its clips, source link, transcript metadata, and platform captions.</p>
+              </div>
+            </section>
           </div>
         </section>
 
-
-        <section class="panel panel--results" aria-labelledby="results-title">
-          <div class="panel__header">
+        <section class="workspace-view" id="view-settings" data-view-panel="settings" aria-labelledby="settings-title" tabindex="-1" hidden>
+          <div class="view-heading">
             <div>
-              <p class="section-kicker">05 / delivery</p>
-              <h2 id="results-title">Post-ready output</h2>
+              <p class="section-kicker">Settings</p>
+              <h2 id="settings-title">Local access setup</h2>
             </div>
+            <span class="metadata-pill" id="settings-state" aria-live="polite">Stored locally</span>
           </div>
-          <div id="results" class="empty-results">
-            <p>No job has run in this browser session yet.</p>
-            <p>Delivery manifests will appear here with clip metadata, transcript summary, and platform copy.</p>
-          </div>
+
+          <section class="panel panel--settings" aria-labelledby="access-title">
+            <div class="panel__header">
+              <div>
+                <p class="section-kicker">Access</p>
+                <h3 id="access-title">Backend channel and owner pass</h3>
+              </div>
+              <div class="settings-actions">
+                <button class="ghost-button" type="button" id="clear-settings">Clear local settings</button>
+                <button class="ghost-button ghost-button--strong" type="button" id="save-settings">Save locally</button>
+              </div>
+            </div>
+            <div class="field-stack">
+              <label>
+                <span>Backend URL</span>
+                <input id="backend-url" type="url" inputmode="url" placeholder="https://api-abc123-uc.a.run.app" autocomplete="url">
+              </label>
+              <label>
+                <span>Owner token / access pass</span>
+                <input id="owner-token" type="password" placeholder="Stored only in this browser" autocomplete="current-password">
+              </label>
+              <label>
+                <span>Owner id</span>
+                <input id="owner-id" type="text" value="owner-browser" autocomplete="username">
+              </label>
+            </div>
+            <p class="fine-print">Settings are stored in localStorage on this device. No backend URL, owner token, or owner id is embedded in Firebase Hosting assets.</p>
+          </section>
         </section>
       </main>
     </div>

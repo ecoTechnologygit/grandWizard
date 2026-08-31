@@ -8,6 +8,7 @@
   };
 
   var STEP_ORDER = ["upload-session", "direct-upload", "job-create", "job-process", "delivery-fetch"];
+  var VIEW_NAMES = ["current-job", "previous-clips", "settings"];
   var PROCESSING_FAILURE_LABEL = "Processing failed";
   var GENERIC_PROCESSING_FAILURE_REASON = "The job failed before delivery.";
 
@@ -267,6 +268,9 @@
       })
       .then(function (payload) {
         job = payload;
+        if (typeof options.onJobCreated === "function") {
+          options.onJobCreated(job);
+        }
         progress("job-create", "done");
         return advanceJobUntilDelivered(fetchImpl, backendUrl, headers, job, {
           platform_ids: options.platformIds,
@@ -375,10 +379,9 @@
     var highlightText = Array.isArray(delivery.highlight_text_outputs) ? delivery.highlight_text_outputs : [];
     var sourceVideo = payload.source_video || null;
 
-
     target.className = "results-grid";
     target.innerHTML = [
-      "<article class=\"result-card\"><h3>Job telemetry</h3>",
+      "<article class=\"result-card result-card--telemetry\"><h3>Job telemetry</h3>",
       renderMetric("Job id", job.job_id || "unknown"),
       renderMetric("State", formatState(job.state)),
       renderMetric("Filename", source.filename || "unknown"),
@@ -386,16 +389,11 @@
       renderMetric("Content type", source.content_type || "unknown"),
       "</article>",
       renderSourceVideo(sourceVideo, source),
-      "<article class=\"result-card\"><h3>Clip metadata</h3>",
-      renderClips(clips, highlights),
-      "</article>",
-      "<article class=\"result-card result-card--wide\"><h3>Transcript and summary</h3>",
-      renderFullTextDownload(fullText, job),
+      renderDeliveryPackage(clips, highlights, highlightText),
+      "<article class=\"result-card result-card--wide\"><div class=\"result-card__head\"><div><p class=\"section-kicker\">Full text</p><h3>Transcript and summary</h3></div>" +
+      renderFullTextDownload(fullText, job) + "</div>",
       "<p>" + escapeHtml(fullText.summary || "No summary returned.") + "</p>",
       "<div class=\"transcript-box\">" + escapeHtml(fullText.transcript_text || "No transcript returned.") + "</div>",
-      "</article>",
-      "<article class=\"result-card result-card--wide\"><h3>Platform highlight copy</h3>",
-      renderHighlightText(highlightText),
       "</article>"
     ].join("");
     bindCopyButtons(target);
@@ -405,13 +403,13 @@
     var filename = (sourceVideo && sourceVideo.filename) || source.filename || "original source";
     var contentType = (sourceVideo && sourceVideo.content_type) || source.content_type || "unknown";
     var downloadUrl = sourceVideo && sourceVideo.download_url;
-    var access = downloadUrl
-      ? "<a class=\"download-link\" href=\"" + escapeHtml(downloadUrl) + "\" download=\"" + escapeHtml(filename) + "\" target=\"_blank\" rel=\"noopener\">Open source video</a>"
+    var access = isBrowserReadableUrl(downloadUrl)
+      ? "<a class=\"download-link\" href=\"" + escapeHtml(String(downloadUrl).trim()) + "\" download=\"" + escapeHtml(filename) + "\" target=\"_blank\" rel=\"noopener\">Open source video</a>"
       : "<span class=\"download-link download-link--disabled\">" + escapeHtml((sourceVideo && sourceVideo.unavailable_reason) || "Original source video access is unavailable.") + "</span>";
-    return "<article class=\"result-card\"><h3>Original source</h3>" +
+    return "<article class=\"result-card result-card--source\"><div class=\"result-card__head\"><div><p class=\"section-kicker\">Source</p><h3>Original source</h3></div>" + access + "</div>" +
+      "<p class=\"card-note\">Long-form source used to create this delivery. Clip-specific captions remain paired with each rendered clip below.</p>" +
       renderMetric("Filename", filename) +
       renderMetric("Content type", contentType) +
-      access +
       "</article>";
   }
 
@@ -457,41 +455,133 @@
     });
   }
 
-  function renderClips(clips, highlights) {
-    if (!clips.length && !highlights.length) {
-      return "<p>No clips or highlights returned.</p>";
+  function renderDeliveryPackage(clips, highlights, highlightText) {
+    if (!clips.length && !highlights.length && !highlightText.length) {
+      return "<article class=\"result-card result-card--wide\"><h3>Clip delivery</h3><p>No clips, highlights, or platform copy returned.</p></article>";
     }
-    var clipHtml = clips.map(function (clip) {
-      var downloadUrl = clip.download_url || (/^(https?:|file:|local:)/.test(String(clip.uri || "")) ? clip.uri : "");
-      var downloadLink = downloadUrl ? "<a class=\"download-link\" href=\"" + escapeHtml(downloadUrl) + "\" download=\"" + escapeHtml(clip.filename || "clip.mp4") + "\" target=\"_blank\" rel=\"noopener\">Download clip</a>" : "<span class=\"download-link download-link--disabled\">Download unavailable</span>";
-      return "<li class=\"clip-row\"><div><strong>" + escapeHtml(clip.filename || clip.asset_id || "clip") + "</strong><p>" +
-        escapeHtml((clip.video_codec || "video") + " / " + (clip.audio_codec || "audio")) + " · " + escapeHtml(String(clip.byte_size || 0)) + " bytes</p>" + downloadLink + "</div><span class=\"timecode\">" +
-        escapeHtml(rangeLabel(clip.source_range)) + "</span></li>";
-    }).join("");
-    var highlightHtml = highlights.map(function (highlight) {
-      return "<li><strong>" + escapeHtml(highlight.title || highlight.highlight_id || "highlight") + "</strong><p>" +
-        escapeHtml(highlight.reason || "No reason returned.") + "</p><span class=\"timecode\">" + escapeHtml(rangeLabel(highlight.source_range)) + "</span></li>";
-    }).join("");
-    return "<ul class=\"clip-list\">" + clipHtml + "</ul><ul class=\"highlight-list\">" + highlightHtml + "</ul>";
+
+    var usedTextIds = {};
+    var cards = clips.map(function (clip, index) {
+      var highlight = findHighlightForClip(clip, index, highlights);
+      var textOutput = findTextForHighlight(highlight, clip, index, highlightText);
+      if (textOutput && textOutput.highlight_id) {
+        usedTextIds[textOutput.highlight_id] = true;
+      }
+      return renderClipDeliveryCard(clip, highlight, textOutput, index);
+    });
+
+    highlightText.forEach(function (textOutput, index) {
+      var textId = sanitizeText(textOutput && textOutput.highlight_id);
+      if (textId && usedTextIds[textId]) {
+        return;
+      }
+      var highlight = findHighlightById(highlights, textId) || highlights[index] || null;
+      cards.push(renderCaptionOnlyCard(highlight, textOutput, index));
+    });
+
+    if (!cards.length) {
+      cards = highlights.map(function (highlight, index) {
+        return renderCaptionOnlyCard(highlight, null, index);
+      });
+    }
+
+    return "<article class=\"result-card result-card--wide\"><div class=\"result-card__head\"><div><p class=\"section-kicker\">Delivery</p><h3>Clip downloads with matching copy</h3></div></div>" +
+      "<div class=\"delivery-list\">" + cards.join("") + "</div></article>";
   }
 
-  function renderHighlightText(items) {
-    if (!items.length) {
-      return "<p>No platform copy returned.</p>";
+  function renderClipDeliveryCard(clip, highlight, textOutput, index) {
+    var filename = clip.filename || clip.asset_id || "clip-" + String(index + 1) + ".mp4";
+    var title = (highlight && highlight.title) || filename;
+    var reason = (highlight && highlight.reason) || "No highlight description returned.";
+    var downloadUrl = clipDownloadUrl(clip);
+    var action = downloadUrl
+      ? "<a class=\"download-link\" href=\"" + escapeHtml(downloadUrl) + "\" download=\"" + escapeHtml(filename) + "\" target=\"_blank\" rel=\"noopener\">Download clip</a>"
+      : "<span class=\"download-link download-link--disabled\">Download unavailable</span>";
+    return "<section class=\"delivery-card\"><div class=\"delivery-card__top\"><div><p class=\"section-kicker\">Clip " + escapeHtml(String(index + 1)) + "</p><h4>" +
+      escapeHtml(title) + "</h4><p>" + escapeHtml(reason) + "</p></div><span class=\"timecode\">" + escapeHtml(rangeLabel(clip.source_range || (highlight && highlight.source_range))) + "</span></div>" +
+      "<div class=\"asset-row\"><div><strong>" + escapeHtml(filename) + "</strong><p>" +
+      escapeHtml((clip.video_codec || "video") + " / " + (clip.audio_codec || "audio")) + " · " + escapeHtml(String(clip.byte_size || 0)) + " bytes</p></div>" + action + "</div>" +
+      renderPlatformCopy(textOutput) + "</section>";
+  }
+
+  function renderCaptionOnlyCard(highlight, textOutput, index) {
+    var title = (highlight && highlight.title) || "Highlight copy";
+    var reason = (highlight && highlight.reason) || "Caption output without a downloadable clip in this delivery.";
+    return "<section class=\"delivery-card delivery-card--caption-only\"><div class=\"delivery-card__top\"><div><p class=\"section-kicker\">Caption " + escapeHtml(String(index + 1)) + "</p><h4>" +
+      escapeHtml(title) + "</h4><p>" + escapeHtml(reason) + "</p></div><span class=\"timecode\">" + escapeHtml(rangeLabel(highlight && highlight.source_range)) + "</span></div>" +
+      renderPlatformCopy(textOutput) + "</section>";
+  }
+
+  function renderPlatformCopy(textOutput) {
+    var platforms = textOutput && textOutput.by_platform ? textOutput.by_platform : {};
+    var ids = Object.keys(platforms);
+    if (!ids.length) {
+      return "<p class=\"card-note\">No platform captions returned for this clip.</p>";
     }
-    return "<div class=\"copy-list\">" + items.map(function (item) {
-      var platforms = item.by_platform || {};
-      return Object.keys(platforms).map(function (platformId) {
-        var copy = platforms[platformId] || {};
-        var caption = copy.caption || "";
-        var tags = Array.isArray(copy.tags) ? copy.tags : [];
-        return "<section class=\"copy-item\"><div class=\"copy-head\"><div><p class=\"section-kicker\">" + escapeHtml(platformId) + "</p><h3>" +
-          escapeHtml(copy.headline || "Highlight copy") + "</h3></div><button class=\"copy-button\" type=\"button\" data-copy=\"" + escapeHtml(caption) + "\">Copy caption</button></div>" +
-          "<div class=\"caption-box\">" + escapeHtml(caption) + "</div><div class=\"tag-row\">" + tags.map(function (tag) {
-            return "<span>" + escapeHtml(tag) + "</span>";
-          }).join("") + "</div></section>";
-      }).join("");
+    return "<div class=\"platform-copy-list\">" + ids.map(function (platformId) {
+      var copy = platforms[platformId] || {};
+      var caption = copy.caption || "";
+      var tags = Array.isArray(copy.tags) ? copy.tags : [];
+      return "<section class=\"platform-copy\"><div class=\"copy-head\"><div><p class=\"section-kicker\">" + escapeHtml(platformId) + "</p><h5>" +
+        escapeHtml(copy.headline || "Platform caption") + "</h5></div><button class=\"copy-button\" type=\"button\" data-copy=\"" + escapeHtml(caption) + "\">Copy caption</button></div>" +
+        "<div class=\"caption-box\">" + escapeHtml(caption) + "</div><div class=\"tag-row\">" + tags.map(function (tag) {
+          return "<span>" + escapeHtml(tag) + "</span>";
+        }).join("") + "</div></section>";
     }).join("") + "</div>";
+  }
+
+  function clipDownloadUrl(clip) {
+    var direct = clip && clip.download_url;
+    if (isBrowserReadableUrl(direct)) {
+      return String(direct).trim();
+    }
+    var uri = clip && clip.uri;
+    if (isBrowserReadableUrl(uri)) {
+      return String(uri).trim();
+    }
+    return "";
+  }
+
+  function findHighlightForClip(clip, index, highlights) {
+    var highlightId = sanitizeText(clip && clip.highlight_id);
+    return findHighlightById(highlights, highlightId) || findHighlightByRange(highlights, clip && clip.source_range) || highlights[index] || null;
+  }
+
+  function findTextForHighlight(highlight, clip, index, highlightText) {
+    var highlightId = sanitizeText((highlight && highlight.highlight_id) || (clip && clip.highlight_id));
+    if (highlightId) {
+      var found = highlightText.filter(function (item) { return sanitizeText(item && item.highlight_id) === highlightId; })[0];
+      if (found) {
+        return found;
+      }
+    }
+    return highlightText[index] || null;
+  }
+
+  function findHighlightById(highlights, highlightId) {
+    if (!highlightId) {
+      return null;
+    }
+    return highlights.filter(function (highlight) {
+      return sanitizeText(highlight && highlight.highlight_id) === highlightId;
+    })[0] || null;
+  }
+
+  function findHighlightByRange(highlights, range) {
+    var key = rangeKey(range);
+    if (!key) {
+      return null;
+    }
+    return highlights.filter(function (highlight) {
+      return rangeKey(highlight && highlight.source_range) === key;
+    })[0] || null;
+  }
+
+  function rangeKey(range) {
+    if (!range) {
+      return "";
+    }
+    return String(Number(range.start_ms || 0)) + ":" + String(Number(range.end_ms || 0));
   }
 
   function bindCopyButtons(target) {
@@ -542,6 +632,51 @@
     storage.setItem(STORAGE_KEYS.ownerId, sanitizeText(settings.ownerId) || "owner-browser");
   }
 
+  function clearSettings(storage) {
+    Object.keys(STORAGE_KEYS).forEach(function (key) {
+      if (typeof storage.removeItem === "function") {
+        storage.removeItem(STORAGE_KEYS[key]);
+      } else {
+        storage.setItem(STORAGE_KEYS[key], "");
+      }
+    });
+  }
+
+  function currentViewFromHash(hash) {
+    var view = String(hash || "").replace(/^#\/?/, "");
+    return VIEW_NAMES.indexOf(view) >= 0 ? view : "current-job";
+  }
+
+  function showView(document, viewName, focusPanel) {
+    var activeView = VIEW_NAMES.indexOf(viewName) >= 0 ? viewName : "current-job";
+    Array.prototype.forEach.call(document.querySelectorAll("[data-view-panel]"), function (panel) {
+      var isActive = panel.getAttribute("data-view-panel") === activeView;
+      panel.hidden = !isActive;
+      panel.classList.remove("is-active");
+      if (isActive) {
+        panel.classList.add("is-active");
+        if (focusPanel && typeof panel.focus === "function") {
+          panel.focus();
+        }
+      }
+    });
+    Array.prototype.forEach.call(document.querySelectorAll("[data-view-link]"), function (link) {
+      var isActive = link.getAttribute("data-view-link") === activeView;
+      link.classList.remove("is-active");
+      if (isActive) {
+        link.classList.add("is-active");
+      }
+      if (typeof link.setAttribute === "function") {
+        if (isActive) {
+          link.setAttribute("aria-current", "page");
+        } else if (typeof link.removeAttribute === "function") {
+          link.removeAttribute("aria-current");
+        }
+      }
+    });
+    return activeView;
+  }
+
   function init(document) {
     var storage = root.localStorage;
     var els = {
@@ -549,6 +684,11 @@
       ownerToken: document.getElementById("owner-token"),
       ownerId: document.getElementById("owner-id"),
       saveSettings: document.getElementById("save-settings"),
+      clearSettings: document.getElementById("clear-settings"),
+      settingsState: document.getElementById("settings-state"),
+      currentSetupPrompt: document.getElementById("current-setup-prompt"),
+      librarySetupPrompt: document.getElementById("library-setup-prompt"),
+      activeJobId: document.getElementById("active-job-id"),
       form: document.getElementById("clip-form"),
       file: document.getElementById("video-file"),
       durationSeconds: document.getElementById("duration-seconds"),
@@ -557,9 +697,11 @@
       metadataState: document.getElementById("metadata-state"),
       runSteps: document.getElementById("run-steps"),
       errorCard: document.getElementById("error-card"),
+      libraryErrorCard: document.getElementById("library-error-card"),
       loadLibrary: document.getElementById("load-library"),
       library: document.getElementById("library"),
       results: document.getElementById("results"),
+      previousResults: document.getElementById("previous-results"),
       submit: document.querySelector(".submit-button")
     };
 
@@ -567,17 +709,48 @@
     els.backendUrl.value = settings.backendUrl;
     els.ownerToken.value = settings.ownerToken;
     els.ownerId.value = settings.ownerId;
+    updateSetupPrompts(els);
+    showView(document, currentViewFromHash(root.location && root.location.hash), false);
+
+    if (typeof root.addEventListener === "function") {
+      root.addEventListener("hashchange", function () {
+        showView(document, currentViewFromHash(root.location && root.location.hash), true);
+      });
+    }
+
+    [els.backendUrl, els.ownerToken, els.ownerId].forEach(function (input) {
+      input.addEventListener("input", function () {
+        updateSetupPrompts(els);
+        setSettingsState(els, "Unsaved local changes", "is-warn");
+      });
+    });
 
     els.saveSettings.addEventListener("click", function () {
       saveSettings(storage, readSettings(els));
+      updateSetupPrompts(els);
+      setSettingsState(els, "Saved locally", "is-good");
       els.saveSettings.textContent = "Saved";
-      root.setTimeout(function () { els.saveSettings.textContent = "Save locally"; }, 1200);
+      root.setTimeout(function () {
+        els.saveSettings.textContent = "Save locally";
+        setSettingsState(els, "Stored locally", "");
+      }, 1200);
     });
 
+    if (els.clearSettings) {
+      els.clearSettings.addEventListener("click", function () {
+        clearSettings(storage);
+        els.backendUrl.value = "";
+        els.ownerToken.value = "";
+        els.ownerId.value = "owner-browser";
+        updateSetupPrompts(els);
+        setSettingsState(els, "Local settings cleared", "is-warn");
+      });
+    }
+
     els.loadLibrary.addEventListener("click", function () {
-      els.errorCard.hidden = true;
-      els.errorCard.textContent = "";
+      hideError(els.libraryErrorCard);
       saveSettings(storage, readSettings(els));
+      updateSetupPrompts(els);
       els.loadLibrary.disabled = true;
       fetchLibrary({
         backendUrl: els.backendUrl.value,
@@ -585,19 +758,20 @@
         ownerId: els.ownerId.value
       }).then(function (payload) {
         renderLibrary(els.library, payload, function (jobId) {
+          hideError(els.libraryErrorCard);
           fetchJobResult({
             backendUrl: els.backendUrl.value,
             ownerToken: els.ownerToken.value,
             ownerId: els.ownerId.value,
             jobId: jobId
           }).then(function (result) {
-            renderResults(els.results, result);
+            renderResults(els.previousResults || els.results, result);
           }).catch(function (err) {
-            showError(els, err);
+            showLibraryError(els, err);
           });
         });
       }).catch(function (err) {
-        showError(els, err);
+        showLibraryError(els, err);
       }).finally(function () {
         els.loadLibrary.disabled = false;
       });
@@ -610,10 +784,13 @@
 
     els.form.addEventListener("submit", function (event) {
       event.preventDefault();
-      els.errorCard.hidden = true;
-      els.errorCard.textContent = "";
+      hideError(els.errorCard);
       resetSteps(els.runSteps);
       saveSettings(storage, readSettings(els));
+      updateSetupPrompts(els);
+      if (els.activeJobId) {
+        els.activeJobId.textContent = "Waiting for job id";
+      }
 
       var file = els.file.files && els.file.files[0];
       var durationMs;
@@ -635,7 +812,12 @@
           contentType: els.contentType.value,
           durationMs: durationMs,
           platformIds: selectedPlatformIds(document.querySelectorAll("input[name=\"platform\"]")),
-          progress: function (step, state) { markStep(els.runSteps, step, state); }
+          progress: function (step, state) { markStep(els.runSteps, step, state); },
+          onJobCreated: function (job) {
+            if (els.activeJobId) {
+              els.activeJobId.textContent = sanitizeText(job && job.job_id) || "unknown";
+            }
+          }
         });
       } catch (err) {
         els.submit.disabled = false;
@@ -643,6 +825,9 @@
         return;
       }
       workflow.then(function (payload) {
+        if (els.activeJobId) {
+          els.activeJobId.textContent = sanitizeText(payload.job && payload.job.job_id) || "unknown";
+        }
         renderResults(els.results, payload);
       }).catch(function (err) {
         showError(els, err);
@@ -658,6 +843,34 @@
       ownerToken: els.ownerToken.value,
       ownerId: els.ownerId.value
     };
+  }
+
+  function updateSetupPrompts(els) {
+    var missing = !normalizeBackendUrl(els.backendUrl.value) || !sanitizeText(els.ownerToken.value) || !sanitizeText(els.ownerId.value);
+    [els.currentSetupPrompt, els.librarySetupPrompt].forEach(function (prompt) {
+      if (prompt) {
+        prompt.hidden = !missing;
+      }
+    });
+  }
+
+  function setSettingsState(els, text, className) {
+    if (!els.settingsState) {
+      return;
+    }
+    els.settingsState.textContent = text;
+    els.settingsState.classList.remove("is-good", "is-warn");
+    if (className) {
+      els.settingsState.classList.add(className);
+    }
+  }
+
+  function hideError(card) {
+    if (!card) {
+      return;
+    }
+    card.hidden = true;
+    card.textContent = "";
   }
 
   function updateFileMetadata(els, file) {
@@ -702,8 +915,18 @@
   function showError(els, err) {
     var stage = err && err.stage ? err.stage : "upload-session";
     markErrorStep(els.runSteps, stage);
+    if (els.activeJobId) {
+      els.activeJobId.textContent = "Not delivered";
+    }
     els.errorCard.hidden = false;
     els.errorCard.textContent = humanStage(stage) + ": " + sanitizeText(err && err.message ? err.message : "The request failed safely. Check settings and try again.");
+  }
+
+  function showLibraryError(els, err) {
+    var stage = err && err.stage ? err.stage : "library-fetch";
+    var card = els.libraryErrorCard || els.errorCard;
+    card.hidden = false;
+    card.textContent = humanStage(stage) + ": " + sanitizeText(err && err.message ? err.message : "The request failed safely. Check settings and try again.");
   }
 
   function formatBytes(bytes) {
@@ -726,6 +949,8 @@
     buildJobPayload: buildJobPayload,
     buildUploadPayload: buildUploadPayload,
     contentTypeFor: contentTypeFor,
+    clearSettings: clearSettings,
+    currentViewFromHash: currentViewFromHash,
     durationMsFromSeconds: durationMsFromSeconds,
     fetchJobResult: fetchJobResult,
     fetchLibrary: fetchLibrary,
@@ -738,6 +963,7 @@
     runWorkflow: runWorkflow,
     renderLibrary: renderLibrary,
     renderResults: renderResults,
+    showView: showView,
     safeApiMessage: safeApiMessage,
     saveSettings: saveSettings,
     selectedPlatformIds: selectedPlatformIds,
