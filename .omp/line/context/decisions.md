@@ -14,3 +14,4 @@ T9 — Default clips keep original video and audio without generated narration �
 T9 — Reuse persisted clip_jobs for owner-scoped delivered-results library — avoids duplicating delivery payloads while binding every result/read/advance path to the authenticated owner scope.
 T11 — Use UUIDv4-style opaque upload/job IDs behind an injectable generator seam — prevents same-metadata uploads/jobs from overwriting each other while preserving owner-scoped paths and readable filenames.
 T14 — Treat backend `failed` job payloads as browser-terminal processing errors — stops infinite advance loops while preserving delivered-result fetching and safe owner-visible failure text.
+T17 — Preserve the existing generic `job-process` progress model and strengthen dependency-free web tests — the implementation already emitted the right timeline states, so coverage was the missing contract.
