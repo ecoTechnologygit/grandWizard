@@ -1,0 +1,2241 @@
+616571f T16: record iOS verification artifacts
+8871e89 T16: add native owner iOS client
+
+diff --git a/.omp/line/runs/T16/decision.md b/.omp/line/runs/T16/decision.md
+new file mode 100644
+index 0000000..f7f2e85
+--- /dev/null
++++ b/.omp/line/runs/T16/decision.md
+@@ -0,0 +1,21 @@
++# Decision
++
++Implemented the iOS client as a small native Swift codebase under `clients/ios`, with the reusable workflow in a Swift Package target (`GrandWizardClient`) and a minimal SwiftUI app target (`GrandWizard.xcodeproj`) for simulator/device/TestFlight builds once signing and the iOS platform are supplied outside this task.
++
++## Chosen approach
++- Kept the backend contract fixed and mirrored the web console ordering: access pass/configuration, `POST /uploads`, direct storage upload from file, `POST /jobs`, repeated `POST /jobs/{job_id}/advance`, then `GET /jobs/{job_id}/result?owner_id=<owner-id>`.
++- Put bearer credentials only on backend JSON requests. The direct upload path builds a fresh request from returned storage method/header instructions and streams `URLSession.upload(for:fromFile:)` from the local file URL.
++- Modeled failures with explicit stages (`auth`, `metadata`, `upload-session`, `direct-upload`, `job-create`, `job-process`, `delivery-fetch`, `malformed-response`, `timeout`, `network`) and generic safe text for auth/storage boundaries so owner tokens and signed upload URLs are not surfaced.
++- Used Keychain for token persistence, UserDefaults only for non-secret backend URL/owner id, AVFoundation/UTType for metadata, SwiftUI `fileImporter` and `PhotosPicker` for system selection, and no Firebase client SDK.
++- Added deterministic Swift tests around the transport seam instead of depending on live storage or the backend for client-contract behavior; added one focused backend route fixture to prove the same upload/session/job/result contract remains available to the iOS workflow.
++
++## Alternatives rejected
++- Backend/API redesign: rejected because the card requires the current upload/job/result contract.
++- Firebase client SDK or hard-coded storage method: rejected because storage authentication and method/headers are owned by the upload-session response.
++- Loading selected videos into memory for tests/UI convenience: rejected because the client must handle owner videos as files and stream them.
++- Public auth/account abstractions: rejected as out of scope for the one-owner TestFlight client.
++
++## Verification notes
++- `swift test` in `clients/ios` passed 11 client tests.
++- Focused backend contract unittest command passed 3 route tests.
++- `xcodebuild -project GrandWizard.xcodeproj -list` succeeded; iOS build execution is documented in `simulator-smoke.md` as blocked by the workstation missing the iOS 26.2 platform.
+diff --git a/.omp/line/runs/T16/handoff.md b/.omp/line/runs/T16/handoff.md
+new file mode 100644
+index 0000000..80a70b2
+--- /dev/null
++++ b/.omp/line/runs/T16/handoff.md
+@@ -0,0 +1,8 @@
++# Handoff
++
++- iOS code lives in `clients/ios`; `Package.swift` builds/tests the `GrandWizardClient` workflow library on macOS, and `GrandWizard.xcodeproj` defines the iOS `GrandWizard` app target/scheme.
++- Configure TestFlight builds externally with signing plus optional `GW_BACKEND_URL` and `GW_OWNER_ID`; token entry/import remains owner-local and Keychain-backed.
++- Direct uploads intentionally use only the returned storage method/headers and `URLSession.upload(for:fromFile:)`; do not add bearer or JSON headers there.
++- The client advances the existing `/jobs/{job_id}/advance` contract until `delivered` or `failed`; no background worker/client job API was introduced.
++- Result links are rendered only from returned `download_url` fields; source video shows `unavailable_reason` when no source URL is returned.
++- The current workstation cannot run iOS simulator builds because the iOS 26.2 platform is not installed; see `simulator-smoke.md` for the exact command/result and manual smoke checklist.
+diff --git a/.omp/line/runs/T16/plan.md b/.omp/line/runs/T16/plan.md
+new file mode 100644
+index 0000000..f11b96e
+--- /dev/null
++++ b/.omp/line/runs/T16/plan.md
+@@ -0,0 +1,18 @@
++# Plan
++
++## Approach
++- Add a small native Swift iOS app under `clients/ios` using Swift Package Manager so the core workflow can be built/tested without project-wide tooling, with an iOS app target ready for Xcode/TestFlight signing.
++- Mirror the existing web/backend contract exactly: access-pass parsing, backend bearer requests, direct storage upload with returned method/headers, job create/advance loop, and result fetch.
++- Keep implementation separated into testable pieces: pass parsing/keychain storage, video metadata selection/import helpers, API/transport abstractions, workflow coordinator, and SwiftUI view models/views.
++- Add deterministic Swift tests using mocked backend/storage transport and fixture files to assert request payloads/order, safe errors, delivery rendering data, credential restoration/clearing, and metadata validation.
++- Add focused backend contract coverage only where needed for iOS route fixture parity, without changing backend semantics.
++
++## Files expected to touch
++- `clients/ios/**` for app, package, tests, and smoke documentation.
++- `tests/test_http_api.py` only if fixture coverage needs a small focused backend contract assertion.
++- `.omp/line/runs/T16/{plan.md,decision.md,handoff.md,task.md}` for run artifacts.
++
++## Focused test plan
++- Run Swift package tests for the iOS client core (`swift test` in `clients/ios`) if available in the environment.
++- Run a focused pytest selection for upload session/job/result route contract fixtures in `tests/test_http_api.py`.
++- If Xcode/simulator execution is unavailable, document a simulator/manual smoke procedure in the run artifact while still proving core behavior through Swift tests and backend contract tests.
+diff --git a/.omp/line/runs/T16/simulator-smoke.md b/.omp/line/runs/T16/simulator-smoke.md
+new file mode 100644
+index 0000000..78a887a
+--- /dev/null
++++ b/.omp/line/runs/T16/simulator-smoke.md
+@@ -0,0 +1,17 @@
++# Simulator/TestFlight smoke
++
++## Automated simulator status in this worktree
++- `xcodebuild -project GrandWizard.xcodeproj -list` in `clients/ios` succeeded and found the `GrandWizard` app target/scheme.
++- `xcodebuild -project GrandWizard.xcodeproj -scheme GrandWizard -destination generic/platform=iOS build CODE_SIGNING_ALLOWED=NO` could not run because this workstation has Xcode 26.3 but the iOS 26.2 platform is not installed: `Unable to find a destination matching ... generic/platform=iOS`; the only iOS destination was ineligible with `iOS 26.2 is not installed`. This is an environment/platform-install blocker, not a codepath or signing decision.
++- Core client workflow coverage was run with `swift test` in `clients/ios`: 11 deterministic tests passed.
++- Backend route fixture coverage was run with the focused unittest command recorded in the handoff/decision artifacts: 3 tests passed.
++
++## Manual simulator/TestFlight smoke once an iOS platform is installed
++1. Open `clients/ios/GrandWizard.xcodeproj`, select the `GrandWizard` scheme, set signing team/bundle id values, and optionally set `GW_BACKEND_URL` and `GW_OWNER_ID` build settings. If omitted, defaults are `http://127.0.0.1:8000` and `owner-browser`.
++2. Install on an iPhone simulator/device. On first launch verify upload is disabled and the Owner access section says the owner token must be imported.
++3. Import passes using each owner-supported shape: plain token, `gw:<token>`, a URL with `#gw=<token>`, and a base64url JSON envelope containing token/backend/owner aliases. Relaunch and verify the token-restored Keychain state returns; clear it and verify upload is disabled again.
++4. Select a video through Files. Select a Photos video through the Photos picker. Verify filename, `video/*` content type, byte size, and duration are shown; non-video/missing/unreadable choices show a metadata error.
++5. Run upload against the configured owner backend. Verify timeline order: upload-session, direct-upload, job-create, job-process states, delivery-fetch. Before job creation, failures should not show a job id.
++6. Verify direct storage failure shows `Direct storage upload` with status if known and does not continue to job creation. Verify 401/403 from backend shows the auth stage and never prints the token.
++7. For a delivered job, verify the result is fetched from `/jobs/{job_id}/result?owner_id=<owner-id>`, clip asset `download_url` values open as links, transcript/summary and platform captions are visible, and source-video unavailable reason is shown when no source URL is returned.
++8. Exercise malformed upload-session response, job-create failure, job-process failed state with failure reason, delivery-fetch failure, network-offline, and timeout boundaries; confirm errors are stage-labeled and omit bearer tokens, raw traces, and signed upload URLs.
+diff --git a/.omp/line/runs/T16/task.md b/.omp/line/runs/T16/task.md
+new file mode 100644
+index 0000000..604b918
+--- /dev/null
++++ b/.omp/line/runs/T16/task.md
+@@ -0,0 +1,17 @@
++# T16 — Minimal native Swift iOS owner client
++
++## Goal
++Deliver a minimal native Swift iOS client that can be installed through TestFlight for the one configured owner. The client must reuse the existing private workflow end to end: import the owner access pass, select a local video, create an upload session, stream the file to the returned storage instructions, create a clip job, advance it through the existing job contract, and show the resulting state and delivery links. This is a client on the current contract, not a backend/API redesign.
++
++## Acceptance criteria
++- Owner access pass and secure storage: support plain token, `gw:<value>`, URL `#gw=<value>`, and base64url JSON envelope aliases; store/restore/replace/clear token in Keychain; keep token out of display/logs; block missing/invalid passes with auth error.
++- Local video selection and metadata: system Files/Photos picker path, reject missing/non-video/unreadable files, derive filename, video content type, positive byte size and duration milliseconds, and stream from local/security-scoped file without reading whole file.
++- Upload-session request: `POST <backend>/uploads` bearer JSON with exactly `owner_id`, `filename`, `content_type`, `byte_size`, and `duration_ms`; accept only 201 with `source_uri` and complete upload instructions; safe stage/status errors.
++- Direct storage upload: stream bytes to returned `upload.url` using returned method and every returned header verbatim; no backend bearer/JSON headers; no hard-coded PUT; continue only on 2xx.
++- Job creation and processing: after upload, `POST <backend>/jobs` using existing fields, then `POST /jobs/{job_id}/advance` with `platform_ids: []` and `platform_config_selection: "default"` until `delivered` or `failed`; UI renders job id/state history/failure reason.
++- Delivery links and result display: fetch exactly `GET /jobs/{job_id}/result?owner_id=<owner-id>`; render manifest, clip asset download links, transcript/summary, captions, and source unavailable reason without fabricating links.
++- Safe failures: auth, 401/403, metadata, upload-session, direct-upload, job-create, job-process, delivery-fetch, malformed-response, timeout, and network failures are stage/status surfaced without raw traces, tokens, or signed URLs.
++- Contract verification: deterministic iOS/client tests with mocked transport/storage for storage and workflow contracts; exercise matching backend route/upload-session fixtures in `tests/test_http_api.py`; if Xcode tests cannot run, provide documented simulator smoke plus backend contract result.
++
++## Constraints
++One private owner/iPhone client; no registration/public accounts/multi-tenancy/billing/push/Firebase client SDK/backend redesign/social posting/unrelated screens. Treat backend DTOs/routes as fixed. Prefer native Swift, URLSession file streaming, AVFoundation metadata, system pickers, and Keychain. Keep bearer only on backend requests and signed upload URLs ephemeral. Build for simulator/TestFlight with signing values outside this task.
+diff --git a/clients/ios/.gitignore b/clients/ios/.gitignore
+new file mode 100644
+index 0000000..102daa1
+--- /dev/null
++++ b/clients/ios/.gitignore
+@@ -0,0 +1,4 @@
++.build/
++DerivedData/
++*.xcuserstate
++xcuserdata/
+diff --git a/clients/ios/.gitkeep b/clients/ios/.gitkeep
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/clients/ios/App/GrandWizardApp.swift b/clients/ios/App/GrandWizardApp.swift
+new file mode 100644
+index 0000000..3276862
+--- /dev/null
++++ b/clients/ios/App/GrandWizardApp.swift
+@@ -0,0 +1,200 @@
++import CoreTransferable
++import PhotosUI
++import SwiftUI
++import UIKit
++import UniformTypeIdentifiers
++
++@main
++struct GrandWizardApp: App {
++    @StateObject private var settings = OwnerSettings()
++
++    var body: some Scene {
++        WindowGroup {
++            OwnerHomeView(settings: settings)
++                .onOpenURL { url in
++                    try? settings.importPass(url.absoluteString)
++                }
++        }
++    }
++}
++
++struct OwnerHomeView: View {
++    @ObservedObject var settings: OwnerSettings
++    @StateObject private var viewModel: OwnerWorkflowViewModel
++    @State private var passText = ""
++    @State private var showingFiles = false
++    @State private var pickerItem: PhotosPickerItem?
++
++    init(settings: OwnerSettings) {
++        self.settings = settings
++        _viewModel = StateObject(wrappedValue: OwnerWorkflowViewModel(settings: settings))
++    }
++
++    var body: some View {
++        NavigationStack {
++            Form {
++                settingsSection
++                videoSection
++                workflowSection
++                resultSection
++            }
++            .navigationTitle("Grand Wizard")
++            .fileImporter(
++                isPresented: $showingFiles,
++                allowedContentTypes: [.movie, .mpeg4Movie, .quickTimeMovie, .video],
++                allowsMultipleSelection: false
++            ) { result in
++                switch result {
++                case .success(let urls):
++                    Task { await viewModel.loadVideo(url: urls.first) }
++                case .failure:
++                    viewModelError(.init(stage: .metadata, message: "Selected video could not be opened."))
++                }
++            }
++            .onChange(of: pickerItem) { _, newValue in
++                guard let newValue else { return }
++                Task {
++                    do {
++                        let picked = try await newValue.loadTransferable(type: PickedMovie.self)
++                        await viewModel.loadVideo(url: picked?.url)
++                    } catch {
++                        viewModelError(.init(stage: .metadata, message: "Selected Photos video could not be opened."))
++                    }
++                }
++            }
++        }
++    }
++
++    private var settingsSection: some View {
++        Section("Owner access") {
++            TextField("Backend URL", text: Binding(get: { settings.backendURL }, set: { settings.updateBackendURL($0) }))
++                .textInputAutocapitalization(.never)
++                .keyboardType(.URL)
++            TextField("Owner id", text: Binding(get: { settings.ownerID }, set: { settings.updateOwnerID($0) }))
++                .textInputAutocapitalization(.never)
++            SecureField("Paste access pass", text: $passText)
++                .textInputAutocapitalization(.never)
++            HStack {
++                Button("Import pass") { importPass(passText) }
++                Button("Paste clipboard") { importPass(UIPasteboard.general.string ?? "") }
++                Button("Clear pass", role: .destructive) { try? settings.clearPass() }
++            }
++            Label(settings.ownerTokenRestored ? "Owner token saved in Keychain" : "Import the owner access pass before upload", systemImage: settings.ownerTokenRestored ? "lock.fill" : "lock.open")
++        }
++    }
++
++    private var videoSection: some View {
++        Section("Video") {
++            HStack {
++                Button("Choose from Files") { showingFiles = true }
++                PhotosPicker("Choose from Photos", selection: $pickerItem, matching: .videos)
++            }
++            if let video = viewModel.selectedVideo {
++                Text(video.filename)
++                Text("\(video.contentType) • \(ByteCountFormatter.string(fromByteCount: video.byteSize, countStyle: .file)) • \(video.durationMilliseconds) ms")
++                    .font(.caption)
++                    .foregroundStyle(.secondary)
++            } else {
++                Text("Select one readable local video.")
++                    .foregroundStyle(.secondary)
++            }
++            Button(viewModel.isRunning ? "Uploading…" : "Upload and create clips") {
++                Task { await viewModel.run() }
++            }
++            .disabled(viewModel.isRunning || viewModel.selectedVideo == nil || !settings.ownerTokenRestored)
++        }
++    }
++
++    private var workflowSection: some View {
++        Section("Workflow state") {
++            if let jobID = viewModel.currentJobID { Text("Job: \(jobID)").font(.caption.monospaced()) }
++            if let state = viewModel.currentState { Text("Current state: \(state)") }
++            if let failureReason = viewModel.failureReason { Text("Failure: \(failureReason)").foregroundStyle(.red) }
++            ForEach(Array(viewModel.events.enumerated()), id: \.offset) { _, event in
++                HStack {
++                    Text(event.stage.rawValue)
++                    Spacer()
++                    Text(event.jobState ?? event.status)
++                        .foregroundStyle(event.status == "failed" ? .red : .secondary)
++                }
++            }
++            if let error = viewModel.error {
++                Text(error.errorDescription ?? error.message)
++                    .foregroundStyle(.red)
++            }
++        }
++    }
++
++    @ViewBuilder
++    private var resultSection: some View {
++        if let delivery = viewModel.delivery {
++            Section("Delivered clips") {
++                ForEach(delivery.clipDownloadLinks) { link in
++                    Link(link.title, destination: URL(string: link.url)!)
++                }
++                if delivery.clipDownloadLinks.isEmpty {
++                    Text("No downloadable clip links were returned.")
++                }
++            }
++            Section("Transcript and summary") {
++                Text(delivery.summary)
++                Text(delivery.transcriptText).font(.caption)
++                if let url = delivery.fullTextDownloadURL, let link = URL(string: url) {
++                    Link("Download transcript", destination: link)
++                }
++            }
++            Section("Captions") {
++                ForEach(delivery.captions) { caption in
++                    VStack(alignment: .leading, spacing: 4) {
++                        Text(caption.platformID).font(.headline)
++                        if let headline = caption.headline { Text(headline).font(.subheadline) }
++                        Text(caption.caption)
++                        if !caption.tags.isEmpty { Text(caption.tags.joined(separator: " ")).foregroundStyle(.secondary) }
++                    }
++                }
++            }
++            Section("Original source") {
++                if let url = delivery.sourceVideoDownloadURL, let link = URL(string: url) {
++                    Link("Open source video", destination: link)
++                } else {
++                    Text(delivery.sourceVideoUnavailableReason ?? "Original source video access is unavailable.")
++                        .foregroundStyle(.secondary)
++                }
++            }
++        }
++    }
++
++    private func importPass(_ text: String) {
++        do {
++            try settings.importPass(text)
++            passText = ""
++        } catch let error as ClientError {
++            viewModelError(error)
++        } catch {
++            viewModelError(.init(stage: .auth, message: "The owner access pass is invalid."))
++        }
++    }
++
++    private func viewModelError(_ error: ClientError) {
++        // The owner token and signed upload URLs are intentionally not logged or interpolated here.
++        viewModel.recordError(error)
++    }
++}
++
++struct PickedMovie: Transferable {
++    let url: URL
++
++    static var transferRepresentation: some TransferRepresentation {
++        FileRepresentation(contentType: .movie) { movie in
++            SentTransferredFile(movie.url)
++        } importing: { received in
++            let filename = received.file.lastPathComponent.isEmpty ? UUID().uuidString + ".mov" : received.file.lastPathComponent
++            let destination = FileManager.default.temporaryDirectory.appendingPathComponent(filename)
++            if FileManager.default.fileExists(atPath: destination.path) {
++                try FileManager.default.removeItem(at: destination)
++            }
++            try FileManager.default.copyItem(at: received.file, to: destination)
++            return PickedMovie(url: destination)
++        }
++    }
++}
+diff --git a/clients/ios/App/Info.plist b/clients/ios/App/Info.plist
+new file mode 100644
+index 0000000..88fdb68
+--- /dev/null
++++ b/clients/ios/App/Info.plist
+@@ -0,0 +1,37 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++    <key>CFBundleDevelopmentRegion</key>
++    <string>$(DEVELOPMENT_LANGUAGE)</string>
++    <key>CFBundleExecutable</key>
++    <string>$(EXECUTABLE_NAME)</string>
++    <key>CFBundleIdentifier</key>
++    <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
++    <key>CFBundleInfoDictionaryVersion</key>
++    <string>6.0</string>
++    <key>CFBundleName</key>
++    <string>Grand Wizard</string>
++    <key>CFBundlePackageType</key>
++    <string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
++    <key>CFBundleShortVersionString</key>
++    <string>1.0</string>
++    <key>CFBundleVersion</key>
++    <string>1</string>
++    <key>GWBackendURL</key>
++    <string>$(GW_BACKEND_URL)</string>
++    <key>GWOwnerID</key>
++    <string>$(GW_OWNER_ID)</string>
++    <key>LSApplicationQueriesSchemes</key>
++    <array/>
++    <key>NSPhotoLibraryUsageDescription</key>
++    <string>Select a local owner video for Grand Wizard upload.</string>
++    <key>UIApplicationSceneManifest</key>
++    <dict>
++        <key>UIApplicationSupportsMultipleScenes</key>
++        <false/>
++    </dict>
++    <key>UILaunchScreen</key>
++    <dict/>
++</dict>
++</plist>
+diff --git a/clients/ios/ExportOptions.plist b/clients/ios/ExportOptions.plist
+new file mode 100644
+index 0000000..52b33be
+--- /dev/null
++++ b/clients/ios/ExportOptions.plist
+@@ -0,0 +1,12 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++    <key>method</key>
++    <string>app-store-connect</string>
++    <key>destination</key>
++    <string>export</string>
++    <key>signingStyle</key>
++    <string>manual</string>
++</dict>
++</plist>
+diff --git a/clients/ios/GrandWizard.xcodeproj/project.pbxproj b/clients/ios/GrandWizard.xcodeproj/project.pbxproj
+new file mode 100644
+index 0000000..e8b1914
+--- /dev/null
++++ b/clients/ios/GrandWizard.xcodeproj/project.pbxproj
+@@ -0,0 +1,77 @@
++// !$*UTF8*$!
++{
++	archiveVersion = 1;
++	classes = {
++	};
++	objectVersion = 56;
++	objects = {
++
++/* Begin PBXBuildFile section */
++		100000000000000000000001 /* GrandWizardApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000001 /* GrandWizardApp.swift */; };
++		100000000000000000000002 /* AccessPass.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000002 /* AccessPass.swift */; };
++		100000000000000000000003 /* AppConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000003 /* AppConfiguration.swift */; };
++		100000000000000000000004 /* ClientError.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000004 /* ClientError.swift */; };
++		100000000000000000000005 /* CredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000005 /* CredentialStore.swift */; };
++		100000000000000000000006 /* DeliveryPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000006 /* DeliveryPresentation.swift */; };
++		100000000000000000000007 /* HTTPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000007 /* HTTPTransport.swift */; };
++		100000000000000000000008 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000008 /* Models.swift */; };
++		100000000000000000000009 /* OwnerSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000009 /* OwnerSettings.swift */; };
++		10000000000000000000000A /* OwnerWorkflowViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000A /* OwnerWorkflowViewModel.swift */; };
++		10000000000000000000000B /* VideoMetadata.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000B /* VideoMetadata.swift */; };
++		10000000000000000000000C /* Workflow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000C /* Workflow.swift */; };
++/* End PBXBuildFile section */
++
++/* Begin PBXFileReference section */
++		200000000000000000000001 /* GrandWizardApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GrandWizardApp.swift; sourceTree = "<group>"; };
++		200000000000000000000002 /* AccessPass.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccessPass.swift; sourceTree = "<group>"; };
++		200000000000000000000003 /* AppConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppConfiguration.swift; sourceTree = "<group>"; };
++		200000000000000000000004 /* ClientError.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClientError.swift; sourceTree = "<group>"; };
++		200000000000000000000005 /* CredentialStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredentialStore.swift; sourceTree = "<group>"; };
++		200000000000000000000006 /* DeliveryPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeliveryPresentation.swift; sourceTree = "<group>"; };
++		200000000000000000000007 /* HTTPTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTTPTransport.swift; sourceTree = "<group>"; };
++		200000000000000000000008 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
++		200000000000000000000009 /* OwnerSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OwnerSettings.swift; sourceTree = "<group>"; };
++		20000000000000000000000A /* OwnerWorkflowViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OwnerWorkflowViewModel.swift; sourceTree = "<group>"; };
++		20000000000000000000000B /* VideoMetadata.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoMetadata.swift; sourceTree = "<group>"; };
++		20000000000000000000000C /* Workflow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workflow.swift; sourceTree = "<group>"; };
++		20000000000000000000000D /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
++		20000000000000000000000E /* GrandWizard.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = GrandWizard.app; sourceTree = BUILT_PRODUCTS_DIR; };
++/* End PBXFileReference section */
++
++/* Begin PBXFrameworksBuildPhase section */
++		300000000000000000000001 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = ( ); runOnlyForDeploymentPostprocessing = 0; };
++/* End PBXFrameworksBuildPhase section */
++
++/* Begin PBXGroup section */
++		400000000000000000000001 = {isa = PBXGroup; children = (400000000000000000000002 /* App */, 400000000000000000000003 /* GrandWizardClient */, 400000000000000000000004 /* Products */); sourceTree = "<group>"; };
++		400000000000000000000002 /* App */ = {isa = PBXGroup; children = (200000000000000000000001 /* GrandWizardApp.swift */, 20000000000000000000000D /* Info.plist */); path = App; sourceTree = "<group>"; };
++		400000000000000000000003 /* GrandWizardClient */ = {isa = PBXGroup; children = (200000000000000000000002 /* AccessPass.swift */, 200000000000000000000003 /* AppConfiguration.swift */, 200000000000000000000004 /* ClientError.swift */, 200000000000000000000005 /* CredentialStore.swift */, 200000000000000000000006 /* DeliveryPresentation.swift */, 200000000000000000000007 /* HTTPTransport.swift */, 200000000000000000000008 /* Models.swift */, 200000000000000000000009 /* OwnerSettings.swift */, 20000000000000000000000A /* OwnerWorkflowViewModel.swift */, 20000000000000000000000B /* VideoMetadata.swift */, 20000000000000000000000C /* Workflow.swift */); path = Sources/GrandWizardClient; sourceTree = "<group>"; };
++		400000000000000000000004 /* Products */ = {isa = PBXGroup; children = (20000000000000000000000E /* GrandWizard.app */); name = Products; sourceTree = "<group>"; };
++/* End PBXGroup section */
++
++/* Begin PBXNativeTarget section */
++		500000000000000000000001 /* GrandWizard */ = {isa = PBXNativeTarget; buildConfigurationList = 900000000000000000000002 /* Build configuration list for PBXNativeTarget "GrandWizard" */; buildPhases = (600000000000000000000001 /* Sources */, 300000000000000000000001 /* Frameworks */); buildRules = ( ); dependencies = ( ); name = GrandWizard; productName = GrandWizard; productReference = 20000000000000000000000E /* GrandWizard.app */; productType = "com.apple.product-type.application"; };
++/* End PBXNativeTarget section */
++
++/* Begin PBXProject section */
++		700000000000000000000001 /* Project object */ = {isa = PBXProject; attributes = {BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 2630; LastUpgradeCheck = 2630; TargetAttributes = {500000000000000000000001 = {CreatedOnToolsVersion = 26.3;};};}; buildConfigurationList = 900000000000000000000001 /* Build configuration list for PBXProject "GrandWizard" */; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base); mainGroup = 400000000000000000000001; productRefGroup = 400000000000000000000004 /* Products */; projectDirPath = ""; projectRoot = ""; targets = (500000000000000000000001 /* GrandWizard */); };
++/* End PBXProject section */
++
++/* Begin PBXSourcesBuildPhase section */
++		600000000000000000000001 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (100000000000000000000001 /* GrandWizardApp.swift in Sources */, 100000000000000000000002 /* AccessPass.swift in Sources */, 100000000000000000000003 /* AppConfiguration.swift in Sources */, 100000000000000000000004 /* ClientError.swift in Sources */, 100000000000000000000005 /* CredentialStore.swift in Sources */, 100000000000000000000006 /* DeliveryPresentation.swift in Sources */, 100000000000000000000007 /* HTTPTransport.swift in Sources */, 100000000000000000000008 /* Models.swift in Sources */, 100000000000000000000009 /* OwnerSettings.swift in Sources */, 10000000000000000000000A /* OwnerWorkflowViewModel.swift in Sources */, 10000000000000000000000B /* VideoMetadata.swift in Sources */, 10000000000000000000000C /* Workflow.swift in Sources */); runOnlyForDeploymentPostprocessing = 0; };
++/* End PBXSourcesBuildPhase section */
++
++/* Begin XCBuildConfiguration section */
++		800000000000000000000001 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ANALYZER_NONNULL = YES; CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE; CLANG_CXX_LANGUAGE_STANDARD = "gnu++20"; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; CLANG_ENABLE_OBJC_WEAK = YES; CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES; CLANG_WARN_BOOL_CONVERSION = YES; CLANG_WARN_COMMA = YES; CLANG_WARN_CONSTANT_CONVERSION = YES; CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES; CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR; CLANG_WARN_DOCUMENTATION_COMMENTS = YES; CLANG_WARN_EMPTY_BODY = YES; CLANG_WARN_ENUM_CONVERSION = YES; CLANG_WARN_INFINITE_RECURSION = YES; CLANG_WARN_INT_CONVERSION = YES; CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES; CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES; CLANG_WARN_OBJC_LITERAL_CONVERSION = YES; CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR; CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES; CLANG_WARN_RANGE_LOOP_ANALYSIS = YES; CLANG_WARN_STRICT_PROTOTYPES = YES; CLANG_WARN_SUSPICIOUS_MOVE = YES; CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE; CLANG_WARN_UNREACHABLE_CODE = YES; CLANG_WARN__DUPLICATE_METHOD_MATCH = YES; COPY_PHASE_STRIP = NO; DEBUG_INFORMATION_FORMAT = dwarf; ENABLE_STRICT_OBJC_MSGSEND = YES; ENABLE_TESTABILITY = YES; GCC_C_LANGUAGE_STANDARD = gnu17; GCC_DYNAMIC_NO_PIC = NO; GCC_NO_COMMON_BLOCKS = YES; GCC_OPTIMIZATION_LEVEL = 0; GCC_PREPROCESSOR_DEFINITIONS = ("DEBUG=1", "$(inherited)"); GCC_WARN_64_TO_32_BIT_CONVERSION = YES; GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR; GCC_WARN_UNDECLARED_SELECTOR = YES; GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE; GCC_WARN_UNUSED_FUNCTION = YES; GCC_WARN_UNUSED_VARIABLE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE; MTL_FAST_MATH = YES; ONLY_ACTIVE_ARCH = YES; SDKROOT = iphoneos; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_VERSION = 6.0; }; name = Debug; };
++		800000000000000000000002 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {ALWAYS_SEARCH_USER_PATHS = NO; CLANG_ANALYZER_NONNULL = YES; CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE; CLANG_CXX_LANGUAGE_STANDARD = "gnu++20"; CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; CLANG_ENABLE_OBJC_WEAK = YES; CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES; CLANG_WARN_BOOL_CONVERSION = YES; CLANG_WARN_COMMA = YES; CLANG_WARN_CONSTANT_CONVERSION = YES; CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES; CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR; CLANG_WARN_DOCUMENTATION_COMMENTS = YES; CLANG_WARN_EMPTY_BODY = YES; CLANG_WARN_ENUM_CONVERSION = YES; CLANG_WARN_INFINITE_RECURSION = YES; CLANG_WARN_INT_CONVERSION = YES; CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES; CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES; CLANG_WARN_OBJC_LITERAL_CONVERSION = YES; CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR; CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES; CLANG_WARN_RANGE_LOOP_ANALYSIS = YES; CLANG_WARN_STRICT_PROTOTYPES = YES; CLANG_WARN_SUSPICIOUS_MOVE = YES; CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE; CLANG_WARN_UNREACHABLE_CODE = YES; CLANG_WARN__DUPLICATE_METHOD_MATCH = YES; COPY_PHASE_STRIP = NO; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym"; ENABLE_NS_ASSERTIONS = NO; ENABLE_STRICT_OBJC_MSGSEND = YES; GCC_C_LANGUAGE_STANDARD = gnu17; GCC_NO_COMMON_BLOCKS = YES; GCC_WARN_64_TO_32_BIT_CONVERSION = YES; GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR; GCC_WARN_UNDECLARED_SELECTOR = YES; GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE; GCC_WARN_UNUSED_FUNCTION = YES; GCC_WARN_UNUSED_VARIABLE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; MTL_ENABLE_DEBUG_INFO = NO; MTL_FAST_MATH = YES; SDKROOT = iphoneos; SWIFT_COMPILATION_MODE = wholemodule; SWIFT_OPTIMIZATION_LEVEL = "-O"; SWIFT_VERSION = 6.0; VALIDATE_PRODUCT = YES; }; name = Release; };
++		800000000000000000000003 /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CODE_SIGN_STYLE = Manual; CURRENT_PROJECT_VERSION = 1; DEVELOPMENT_ASSET_PATHS = ""; DEVELOPMENT_TEAM = ""; ENABLE_PREVIEWS = YES; GENERATE_INFOPLIST_FILE = NO; GW_BACKEND_URL = ""; GW_OWNER_ID = owner-browser; INFOPLIST_FILE = App/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 17.0; MARKETING_VERSION = 1.0; PRODUCT_BUNDLE_IDENTIFIER = com.grandwizard.owner; PRODUCT_NAME = "$(TARGET_NAME)"; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 6.0; TARGETED_DEVICE_FAMILY = 1; }; name = Debug; };
++		800000000000000000000004 /* Release */ = {isa = XCBuildConfiguration; buildSettings = {ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; CODE_SIGN_STYLE = Manual; CURRENT_PROJECT_VERSION = 1; DEVELOPMENT_ASSET_PATHS = ""; DEVELOPMENT_TEAM = ""; ENABLE_PREVIEWS = NO; GENERATE_INFOPLIST_FILE = NO; GW_BACKEND_URL = ""; GW_OWNER_ID = owner-browser; INFOPLIST_FILE = App/Info.plist; IPHONEOS_DEPLOYMENT_TARGET = 17.0; MARKETING_VERSION = 1.0; PRODUCT_BUNDLE_IDENTIFIER = com.grandwizard.owner; PRODUCT_NAME = "$(TARGET_NAME)"; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_EMIT_LOC_STRINGS = YES; SWIFT_VERSION = 6.0; TARGETED_DEVICE_FAMILY = 1; VALIDATE_PRODUCT = YES; }; name = Release; };
++/* End XCBuildConfiguration section */
++
++/* Begin XCConfigurationList section */
++		900000000000000000000001 /* Build configuration list for PBXProject "GrandWizard" */ = {isa = XCConfigurationList; buildConfigurations = (800000000000000000000001 /* Debug */, 800000000000000000000002 /* Release */); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
++		900000000000000000000002 /* Build configuration list for PBXNativeTarget "GrandWizard" */ = {isa = XCConfigurationList; buildConfigurations = (800000000000000000000003 /* Debug */, 800000000000000000000004 /* Release */); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
++/* End XCConfigurationList section */
++	};
++	rootObject = 700000000000000000000001 /* Project object */;
++}
+diff --git a/clients/ios/GrandWizard.xcodeproj/xcshareddata/xcschemes/GrandWizard.xcscheme b/clients/ios/GrandWizard.xcodeproj/xcshareddata/xcschemes/GrandWizard.xcscheme
+new file mode 100644
+index 0000000..ae00b66
+--- /dev/null
++++ b/clients/ios/GrandWizard.xcodeproj/xcshareddata/xcschemes/GrandWizard.xcscheme
+@@ -0,0 +1,71 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<Scheme
++   LastUpgradeVersion = "2630"
++   version = "1.7">
++   <BuildAction
++      parallelizeBuildables = "YES"
++      buildImplicitDependencies = "YES">
++      <BuildActionEntries>
++         <BuildActionEntry
++            buildForTesting = "YES"
++            buildForRunning = "YES"
++            buildForProfiling = "YES"
++            buildForArchiving = "YES"
++            buildForAnalyzing = "YES">
++            <BuildableReference
++               BuildableIdentifier = "primary"
++               BlueprintIdentifier = "500000000000000000000001"
++               BuildableName = "GrandWizard.app"
++               BlueprintName = "GrandWizard"
++               ReferencedContainer = "container:GrandWizard.xcodeproj">
++            </BuildableReference>
++         </BuildActionEntry>
++      </BuildActionEntries>
++   </BuildAction>
++   <TestAction
++      buildConfiguration = "Debug"
++      selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
++      selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
++      shouldUseLaunchSchemeArgsEnv = "YES">
++   </TestAction>
++   <LaunchAction
++      buildConfiguration = "Debug"
++      selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
++      selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
++      launchStyle = "0"
++      useCustomWorkingDirectory = "NO"
++      ignoresPersistentStateOnLaunch = "NO"
++      debugDocumentVersioning = "YES"
++      debugServiceExtension = "internal"
++      allowLocationSimulation = "YES">
++      <BuildableProductRunnable runnableDebuggingMode = "0">
++         <BuildableReference
++            BuildableIdentifier = "primary"
++            BlueprintIdentifier = "500000000000000000000001"
++            BuildableName = "GrandWizard.app"
++            BlueprintName = "GrandWizard"
++            ReferencedContainer = "container:GrandWizard.xcodeproj">
++         </BuildableReference>
++      </BuildableProductRunnable>
++   </LaunchAction>
++   <ProfileAction
++      buildConfiguration = "Release"
++      shouldUseLaunchSchemeArgsEnv = "YES"
++      savedToolIdentifier = ""
++      useCustomWorkingDirectory = "NO"
++      debugDocumentVersioning = "YES">
++      <BuildableProductRunnable runnableDebuggingMode = "0">
++         <BuildableReference
++            BuildableIdentifier = "primary"
++            BlueprintIdentifier = "500000000000000000000001"
++            BuildableName = "GrandWizard.app"
++            BlueprintName = "GrandWizard"
++            ReferencedContainer = "container:GrandWizard.xcodeproj">
++         </BuildableReference>
++      </BuildableProductRunnable>
++   </ProfileAction>
++   <AnalyzeAction buildConfiguration = "Debug"/>
++   <ArchiveAction
++      buildConfiguration = "Release"
++      revealArchiveInOrganizer = "YES"/>
++</Scheme>
+diff --git a/clients/ios/Package.swift b/clients/ios/Package.swift
+new file mode 100644
+index 0000000..74deffa
+--- /dev/null
++++ b/clients/ios/Package.swift
+@@ -0,0 +1,18 @@
++// swift-tools-version: 6.0
++
++import PackageDescription
++
++let package = Package(
++    name: "GrandWizardIOS",
++    platforms: [
++        .iOS(.v17),
++        .macOS(.v14),
++    ],
++    products: [
++        .library(name: "GrandWizardClient", targets: ["GrandWizardClient"]),
++    ],
++    targets: [
++        .target(name: "GrandWizardClient"),
++        .testTarget(name: "GrandWizardClientTests", dependencies: ["GrandWizardClient"]),
++    ]
++)
+diff --git a/clients/ios/Sources/GrandWizardClient/AccessPass.swift b/clients/ios/Sources/GrandWizardClient/AccessPass.swift
+new file mode 100644
+index 0000000..0742f16
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/AccessPass.swift
+@@ -0,0 +1,123 @@
++import Foundation
++
++public struct AccessPass: Equatable, Sendable {
++    public var ownerToken: String
++    public var backendURL: String?
++    public var ownerID: String?
++
++    public init(ownerToken: String, backendURL: String? = nil, ownerID: String? = nil) {
++        self.ownerToken = OwnerConfiguration.sanitize(ownerToken)
++        self.backendURL = OwnerConfiguration.normalizedBackendURL(backendURL)
++        if self.backendURL?.isEmpty == true { self.backendURL = nil }
++        self.ownerID = OwnerConfiguration.sanitize(ownerID)
++        if self.ownerID?.isEmpty == true { self.ownerID = nil }
++    }
++}
++
++public enum AccessPassParser {
++    private static let tokenAliases = ["token", "owner_token", "ownertoken", "owner-token", "access_token", "accesstoken", "access-token", "gw"]
++    private static let endpointAliases = ["endpoint", "backend", "backend_url", "backendurl", "backend-url", "api_url", "apiurl", "api-url", "base_url", "baseurl", "base-url", "url"]
++    private static let ownerAliases = ["owner_id", "ownerid", "owner-id", "owner"]
++
++    public static func parse(_ rawValue: String) throws -> AccessPass {
++        let text = OwnerConfiguration.sanitize(rawValue)
++        guard !text.isEmpty else {
++            throw ClientError(stage: .auth, message: "Paste the owner access pass before submitting.")
++        }
++
++        if let token = fragmentToken(in: text) {
++            return try plainPass(token)
++        }
++        if text.lowercased().hasPrefix("gw:") {
++            return try plainPass(String(text.dropFirst(3)))
++        }
++        if let envelope = try? envelopePass(from: text) {
++            return envelope
++        }
++        return try plainPass(text)
++    }
++
++    public static func mergedConfiguration(
++        from pass: AccessPass,
++        defaults: AppConfiguration,
++        savedBackendURL: String? = nil,
++        savedOwnerID: String? = nil
++    ) throws -> OwnerConfiguration {
++        let savedBackend = OwnerConfiguration.normalizedBackendURL(savedBackendURL)
++        let savedOwner = OwnerConfiguration.sanitize(savedOwnerID)
++        let backendURL = pass.backendURL ?? (savedBackend.isEmpty ? defaults.defaultBackendURL : savedBackend)
++        let ownerID = pass.ownerID ?? (savedOwner.isEmpty ? defaults.defaultOwnerID : savedOwner)
++        let config = OwnerConfiguration(backendURL: backendURL, ownerID: ownerID, ownerToken: pass.ownerToken)
++        guard config.isReadyForUpload else {
++            throw ClientError(stage: .auth, message: "The owner access pass is missing the backend URL, owner id, or token.")
++        }
++        return config
++    }
++
++    private static func plainPass(_ token: String) throws -> AccessPass {
++        let sanitized = OwnerConfiguration.sanitize(token)
++        guard isPracticalToken(sanitized) else {
++            throw ClientError(stage: .auth, message: "The owner access pass is invalid.")
++        }
++        return AccessPass(ownerToken: sanitized)
++    }
++
++    private static func envelopePass(from text: String) throws -> AccessPass {
++        guard let data = Data(base64URLEncoded: text),
++              let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
++        else {
++            throw ClientError(stage: .auth, message: "The owner access pass is invalid.")
++        }
++        guard let token = firstText(in: object, aliases: tokenAliases), isPracticalToken(token) else {
++            throw ClientError(stage: .auth, message: "The owner access pass is missing the owner token.")
++        }
++        return AccessPass(
++            ownerToken: token,
++            backendURL: firstText(in: object, aliases: endpointAliases),
++            ownerID: firstText(in: object, aliases: ownerAliases)
++        )
++    }
++
++    private static func firstText(in object: [String: Any], aliases: [String]) -> String? {
++        let byNormalizedKey = Dictionary(uniqueKeysWithValues: object.map { (normalizeKey($0.key), $0.value) })
++        for alias in aliases {
++            guard let value = byNormalizedKey[normalizeKey(alias)] else { continue }
++            if let text = value as? String {
++                let sanitized = OwnerConfiguration.sanitize(text)
++                if !sanitized.isEmpty { return sanitized }
++            }
++        }
++        return nil
++    }
++
++    private static func normalizeKey(_ value: String) -> String {
++        value.replacingOccurrences(of: "-", with: "").replacingOccurrences(of: "_", with: "").lowercased()
++    }
++
++    private static func fragmentToken(in text: String) -> String? {
++        guard let components = URLComponents(string: text), let fragment = components.percentEncodedFragment else {
++            return nil
++        }
++        for part in fragment.split(separator: "&") {
++            let pair = part.split(separator: "=", maxSplits: 1).map(String.init)
++            guard pair.count == 2, pair[0].lowercased() == "gw" else { continue }
++            return pair[1].removingPercentEncoding ?? pair[1]
++        }
++        return nil
++    }
++
++    private static func isPracticalToken(_ value: String) -> Bool {
++        !value.isEmpty && value.rangeOfCharacter(from: .whitespacesAndNewlines) == nil
++    }
++}
++
++private extension Data {
++    init?(base64URLEncoded value: String) {
++        var base64 = value.replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
++        let remainder = base64.count % 4
++        if remainder > 0 {
++            base64 += String(repeating: "=", count: 4 - remainder)
++        }
++        self.init(base64Encoded: base64)
++    }
++}
+diff --git a/clients/ios/Sources/GrandWizardClient/AppConfiguration.swift b/clients/ios/Sources/GrandWizardClient/AppConfiguration.swift
+new file mode 100644
+index 0000000..b736302
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/AppConfiguration.swift
+@@ -0,0 +1,52 @@
++import Foundation
++
++public struct OwnerConfiguration: Equatable, Sendable {
++    public var backendURL: String
++    public var ownerID: String
++    public var ownerToken: String
++
++    public init(backendURL: String, ownerID: String, ownerToken: String) {
++        self.backendURL = OwnerConfiguration.normalizedBackendURL(backendURL)
++        self.ownerID = OwnerConfiguration.sanitize(ownerID)
++        self.ownerToken = OwnerConfiguration.sanitize(ownerToken)
++    }
++
++    public var isReadyForUpload: Bool {
++        !backendURL.isEmpty && !ownerID.isEmpty && !ownerToken.isEmpty
++    }
++
++    public static func sanitize(_ value: String?) -> String {
++        String((value ?? "").unicodeScalars.map { scalar in
++            scalar.value < 0x20 || scalar.value == 0x7F ? " " : Character(scalar)
++        }).trimmingCharacters(in: .whitespacesAndNewlines)
++    }
++
++    public static func normalizedBackendURL(_ value: String?) -> String {
++        var text = sanitize(value)
++        while text.hasSuffix("/") {
++            text.removeLast()
++        }
++        return text
++    }
++}
++
++public struct AppConfiguration: Equatable, Sendable {
++    public var defaultBackendURL: String
++    public var defaultOwnerID: String
++
++    public init(defaultBackendURL: String = "http://127.0.0.1:8000", defaultOwnerID: String = "owner-browser") {
++        let backend = OwnerConfiguration.normalizedBackendURL(defaultBackendURL)
++        let owner = OwnerConfiguration.sanitize(defaultOwnerID)
++        self.defaultBackendURL = backend.isEmpty ? "http://127.0.0.1:8000" : backend
++        self.defaultOwnerID = owner.isEmpty ? "owner-browser" : owner
++    }
++
++    public static func fromBundle(_ bundle: Bundle = .main) -> AppConfiguration {
++        let backend = bundle.object(forInfoDictionaryKey: "GWBackendURL") as? String
++        let owner = bundle.object(forInfoDictionaryKey: "GWOwnerID") as? String
++        return AppConfiguration(
++            defaultBackendURL: backend ?? "http://127.0.0.1:8000",
++            defaultOwnerID: owner ?? "owner-browser"
++        )
++    }
++}
+diff --git a/clients/ios/Sources/GrandWizardClient/ClientError.swift b/clients/ios/Sources/GrandWizardClient/ClientError.swift
+new file mode 100644
+index 0000000..e8818fb
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/ClientError.swift
+@@ -0,0 +1,57 @@
++import Foundation
++
++public enum WorkflowStage: String, Codable, Sendable {
++    case auth
++    case metadata
++    case uploadSession = "upload-session"
++    case directUpload = "direct-upload"
++    case jobCreate = "job-create"
++    case jobProcess = "job-process"
++    case deliveryFetch = "delivery-fetch"
++    case malformedResponse = "malformed-response"
++    case timeout
++    case network
++
++    public var label: String {
++        switch self {
++        case .auth: return "Owner authentication"
++        case .metadata: return "Video metadata"
++        case .uploadSession: return "Upload session"
++        case .directUpload: return "Direct storage upload"
++        case .jobCreate: return "Clip job creation"
++        case .jobProcess: return "Clip job processing"
++        case .deliveryFetch: return "Delivery fetch"
++        case .malformedResponse: return "Malformed response"
++        case .timeout: return "Request timeout"
++        case .network: return "Network"
++        }
++    }
++}
++
++public struct ClientError: Error, Equatable, LocalizedError, Sendable {
++    public var stage: WorkflowStage
++    public var message: String
++    public var statusCode: Int?
++
++    public init(stage: WorkflowStage, message: String, statusCode: Int? = nil) {
++        self.stage = stage
++        self.message = ClientError.safeMessage(message)
++        self.statusCode = statusCode
++    }
++
++    public var errorDescription: String? {
++        if let statusCode {
++            return "\(stage.label) failed (HTTP \(statusCode)): \(message)"
++        }
++        return "\(stage.label) failed: \(message)"
++    }
++
++    static func safeMessage(_ value: String) -> String {
++        let sanitized = OwnerConfiguration.sanitize(value)
++        if sanitized.isEmpty { return "Request failed." }
++        if sanitized.contains("Bearer ") || sanitized.contains("X-Goog-") || sanitized.contains("storage-upload") || sanitized.contains("uploadType=resumable") {
++            return "Request failed with credentials or upload URL details redacted."
++        }
++        return sanitized
++    }
++}
+diff --git a/clients/ios/Sources/GrandWizardClient/CredentialStore.swift b/clients/ios/Sources/GrandWizardClient/CredentialStore.swift
+new file mode 100644
+index 0000000..694261b
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/CredentialStore.swift
+@@ -0,0 +1,72 @@
++import Foundation
++import Security
++
++public protocol OwnerTokenStore: Sendable {
++    func loadToken() throws -> String?
++    func saveToken(_ token: String) throws
++    func clearToken() throws
++}
++
++public final class KeychainOwnerTokenStore: OwnerTokenStore, @unchecked Sendable {
++    private let service: String
++    private let account: String
++
++    public init(service: String = "com.grandwizard.owner-token", account: String = "single-owner") {
++        self.service = service
++        self.account = account
++    }
++
++    public func loadToken() throws -> String? {
++        var query = baseQuery()
++        query[kSecReturnData as String] = true
++        query[kSecMatchLimit as String] = kSecMatchLimitOne
++        var item: CFTypeRef?
++        let status = SecItemCopyMatching(query as CFDictionary, &item)
++        if status == errSecItemNotFound { return nil }
++        guard status == errSecSuccess else { throw keychainError(status, action: "restore") }
++        guard let data = item as? Data, let token = String(data: data, encoding: .utf8) else {
++            throw ClientError(stage: .auth, message: "The saved owner token could not be restored.")
++        }
++        return OwnerConfiguration.sanitize(token)
++    }
++
++    public func saveToken(_ token: String) throws {
++        let sanitized = OwnerConfiguration.sanitize(token)
++        guard !sanitized.isEmpty else {
++            throw ClientError(stage: .auth, message: "The owner token cannot be blank.")
++        }
++        try clearToken()
++        var item = baseQuery()
++        item[kSecValueData as String] = Data(sanitized.utf8)
++        #if os(iOS)
++        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
++        #endif
++        let status = SecItemAdd(item as CFDictionary, nil)
++        guard status == errSecSuccess else { throw keychainError(status, action: "save") }
++    }
++
++    public func clearToken() throws {
++        let status = SecItemDelete(baseQuery() as CFDictionary)
++        guard status == errSecSuccess || status == errSecItemNotFound else { throw keychainError(status, action: "clear") }
++    }
++
++    private func baseQuery() -> [String: Any] {
++        [
++            kSecClass as String: kSecClassGenericPassword,
++            kSecAttrService as String: service,
++            kSecAttrAccount as String: account,
++        ]
++    }
++
++    private func keychainError(_ status: OSStatus, action: String) -> ClientError {
++        ClientError(stage: .auth, message: "Could not \(action) the owner token in Keychain (status \(status)).")
++    }
++}
++
++public final class InMemoryOwnerTokenStore: OwnerTokenStore, @unchecked Sendable {
++    private var token: String?
++    public init(token: String? = nil) { self.token = token }
++    public func loadToken() throws -> String? { token }
++    public func saveToken(_ token: String) throws { self.token = OwnerConfiguration.sanitize(token) }
++    public func clearToken() throws { token = nil }
++}
+diff --git a/clients/ios/Sources/GrandWizardClient/DeliveryPresentation.swift b/clients/ios/Sources/GrandWizardClient/DeliveryPresentation.swift
+new file mode 100644
+index 0000000..492b235
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/DeliveryPresentation.swift
+@@ -0,0 +1,57 @@
++import Foundation
++
++public struct DeliveryLink: Equatable, Identifiable, Sendable {
++    public var id: String { url }
++    public var title: String
++    public var url: String
++}
++
++public struct CaptionPresentation: Equatable, Identifiable, Sendable {
++    public var id: String { "\(highlightID)-\(platformID)" }
++    public var highlightID: String
++    public var platformID: String
++    public var headline: String?
++    public var caption: String
++    public var tags: [String]
++}
++
++public struct DeliveryPresentation: Equatable, Sendable {
++    public var jobID: String
++    public var state: String
++    public var clipDownloadLinks: [DeliveryLink]
++    public var transcriptText: String
++    public var summary: String
++    public var fullTextDownloadURL: String?
++    public var captions: [CaptionPresentation]
++    public var sourceVideoDownloadURL: String?
++    public var sourceVideoUnavailableReason: String?
++
++    public init(result: DeliveryResult) {
++        self.jobID = result.job.job_id
++        self.state = result.job.state
++        self.clipDownloadLinks = result.delivery.clip_assets.compactMap { asset in
++            let url = OwnerConfiguration.sanitize(asset.download_url)
++            guard !url.isEmpty else { return nil }
++            return DeliveryLink(title: asset.filename, url: url)
++        }
++        self.transcriptText = result.delivery.full_text_output.transcript_text
++        self.summary = result.delivery.full_text_output.summary
++        self.fullTextDownloadURL = OwnerConfiguration.sanitize(result.delivery.full_text_output.download_url)
++        if self.fullTextDownloadURL?.isEmpty == true { self.fullTextDownloadURL = nil }
++        self.captions = result.delivery.highlight_text_outputs.flatMap { output in
++            output.by_platform.sorted(by: { $0.key < $1.key }).map { platformID, text in
++                CaptionPresentation(
++                    highlightID: output.highlight_id ?? "highlight",
++                    platformID: platformID,
++                    headline: text.headline,
++                    caption: text.caption,
++                    tags: text.tags ?? []
++                )
++            }
++        }
++        self.sourceVideoDownloadURL = OwnerConfiguration.sanitize(result.source_video?.download_url)
++        if self.sourceVideoDownloadURL?.isEmpty == true { self.sourceVideoDownloadURL = nil }
++        self.sourceVideoUnavailableReason = OwnerConfiguration.sanitize(result.source_video?.unavailable_reason)
++        if self.sourceVideoUnavailableReason?.isEmpty == true { self.sourceVideoUnavailableReason = nil }
++    }
++}
+diff --git a/clients/ios/Sources/GrandWizardClient/HTTPTransport.swift b/clients/ios/Sources/GrandWizardClient/HTTPTransport.swift
+new file mode 100644
+index 0000000..3feb041
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/HTTPTransport.swift
+@@ -0,0 +1,50 @@
++import Foundation
++
++public struct HTTPResponse: Sendable {
++    public var statusCode: Int
++    public var headers: [String: String]
++    public var body: Data
++
++    public init(statusCode: Int, headers: [String: String] = [:], body: Data = Data()) {
++        self.statusCode = statusCode
++        self.headers = headers
++        self.body = body
++    }
++
++    public var isSuccess: Bool { (200..<300).contains(statusCode) }
++}
++
++public protocol HTTPTransport: Sendable {
++    func data(for request: URLRequest) async throws -> HTTPResponse
++    func upload(for request: URLRequest, fromFile fileURL: URL) async throws -> HTTPResponse
++}
++
++public struct URLSessionHTTPTransport: HTTPTransport {
++    private let session: URLSession
++
++    public init(session: URLSession = .shared) {
++        self.session = session
++    }
++
++    public func data(for request: URLRequest) async throws -> HTTPResponse {
++        let (data, response) = try await session.data(for: request)
++        return try Self.response(from: response, body: data)
++    }
++
++    public func upload(for request: URLRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
++        let (data, response) = try await session.upload(for: request, fromFile: fileURL)
++        return try Self.response(from: response, body: data)
++    }
++
++    private static func response(from response: URLResponse, body: Data) throws -> HTTPResponse {
++        guard let http = response as? HTTPURLResponse else {
++            throw ClientError(stage: .network, message: "The server did not return an HTTP response.")
++        }
++        let headers = http.allHeaderFields.reduce(into: [String: String]()) { result, item in
++            if let key = item.key as? String, let value = item.value as? CustomStringConvertible {
++                result[key] = value.description
++            }
++        }
++        return HTTPResponse(statusCode: http.statusCode, headers: headers, body: body)
++    }
++}
+diff --git a/clients/ios/Sources/GrandWizardClient/Models.swift b/clients/ios/Sources/GrandWizardClient/Models.swift
+new file mode 100644
+index 0000000..849490c
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/Models.swift
+@@ -0,0 +1,133 @@
++import Foundation
++
++public struct UploadSessionRequest: Codable, Equatable, Sendable {
++    public var owner_id: String
++    public var filename: String
++    public var content_type: String
++    public var byte_size: Int64
++    public var duration_ms: Int
++}
++
++public struct UploadInstructions: Codable, Equatable, Sendable {
++    public var mode: String?
++    public var method: String
++    public var url: String
++    public var headers: [String: String]
++    public var storage_path: String?
++}
++
++public struct UploadSessionResponse: Codable, Equatable, Sendable {
++    public var upload_session_id: String?
++    public var owner_id: String?
++    public var filename: String?
++    public var content_type: String?
++    public var byte_size: Int64?
++    public var duration_ms: Int?
++    public var source_uri: String
++    public var upload: UploadInstructions
++}
++
++public struct JobCreateRequest: Codable, Equatable, Sendable {
++    public var owner_id: String
++    public var source_uri: String
++    public var filename: String
++    public var duration_ms: Int
++    public var content_type: String
++    public var platform_ids: [String]
++    public var upload_session_id: String?
++
++    public init(owner_id: String, source_uri: String, filename: String, duration_ms: Int, content_type: String, platform_ids: [String] = [], upload_session_id: String? = nil) {
++        self.owner_id = owner_id
++        self.source_uri = source_uri
++        self.filename = filename
++        self.duration_ms = duration_ms
++        self.content_type = content_type
++        self.platform_ids = platform_ids
++        self.upload_session_id = upload_session_id
++    }
++}
++
++public struct AdvanceRequest: Codable, Equatable, Sendable {
++    public var platform_ids: [String]
++    public var platform_config_selection: String
++
++    public init(platform_ids: [String] = [], platform_config_selection: String = "default") {
++        self.platform_ids = platform_ids
++        self.platform_config_selection = platform_config_selection
++    }
++}
++
++public struct JobStateEvent: Codable, Equatable, Sendable {
++    public var state: String
++    public var step: Int?
++}
++
++public struct ClipJob: Codable, Equatable, Sendable {
++    public var job_id: String
++    public var owner_id: String?
++    public var state: String
++    public var state_history: [JobStateEvent]?
++    public var failure_reason: String?
++}
++
++public struct TimestampRange: Codable, Equatable, Sendable {
++    public var start_ms: Int?
++    public var end_ms: Int?
++}
++
++public struct ClipAsset: Codable, Equatable, Sendable {
++    public var asset_id: String?
++    public var highlight_id: String?
++    public var source_range: TimestampRange?
++    public var uri: String?
++    public var filename: String
++    public var content_type: String?
++    public var byte_size: Int64?
++    public var download_url: String?
++}
++
++public struct FullTextOutput: Codable, Equatable, Sendable {
++    public var asset_id: String?
++    public var uri: String?
++    public var transcript_text: String
++    public var summary: String
++    public var segment_count: Int?
++    public var download_url: String?
++}
++
++public struct PlatformText: Codable, Equatable, Sendable {
++    public var platform_id: String?
++    public var headline: String?
++    public var caption: String
++    public var tags: [String]?
++}
++
++public struct HighlightTextOutput: Codable, Equatable, Sendable {
++    public var highlight_id: String?
++    public var by_platform: [String: PlatformText]
++}
++
++public struct DeliveryManifest: Codable, Equatable, Sendable {
++    public var clip_assets: [ClipAsset]
++    public var full_text_output: FullTextOutput
++    public var highlight_text_outputs: [HighlightTextOutput]
++}
++
++public struct SourceVideoAccess: Codable, Equatable, Sendable {
++    public var filename: String
++    public var content_type: String
++    public var download_url: String?
++    public var unavailable_reason: String?
++}
++
++public struct DeliveryResult: Codable, Equatable, Sendable {
++    public var job: ClipJob
++    public var delivery: DeliveryManifest
++    public var source_video: SourceVideoAccess?
++}
++
++public struct WorkflowResult: Equatable, Sendable {
++    public var uploadSession: UploadSessionResponse
++    public var job: ClipJob
++    public var deliveryResult: DeliveryResult?
++}
+diff --git a/clients/ios/Sources/GrandWizardClient/OwnerSettings.swift b/clients/ios/Sources/GrandWizardClient/OwnerSettings.swift
+new file mode 100644
+index 0000000..4d51412
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/OwnerSettings.swift
+@@ -0,0 +1,72 @@
++import Foundation
++import Combine
++
++public final class OwnerSettings: ObservableObject, @unchecked Sendable {
++    @Published public private(set) var backendURL: String
++    @Published public private(set) var ownerID: String
++    @Published public private(set) var ownerTokenRestored: Bool
++
++    private let defaults: UserDefaults
++    private let tokenStore: any OwnerTokenStore
++    private let appConfiguration: AppConfiguration
++    private let backendKey = "grandWizard.backendUrl"
++    private let ownerIDKey = "grandWizard.ownerId"
++
++    public init(
++        appConfiguration: AppConfiguration = .fromBundle(),
++        defaults: UserDefaults = .standard,
++        tokenStore: any OwnerTokenStore = KeychainOwnerTokenStore()
++    ) {
++        self.appConfiguration = appConfiguration
++        self.defaults = defaults
++        self.tokenStore = tokenStore
++        self.backendURL = OwnerConfiguration.normalizedBackendURL(defaults.string(forKey: backendKey)).isEmpty
++            ? appConfiguration.defaultBackendURL
++            : OwnerConfiguration.normalizedBackendURL(defaults.string(forKey: backendKey))
++        let savedOwner = OwnerConfiguration.sanitize(defaults.string(forKey: ownerIDKey))
++        self.ownerID = savedOwner.isEmpty ? appConfiguration.defaultOwnerID : savedOwner
++        self.ownerTokenRestored = ((try? tokenStore.loadToken()) ?? nil)?.isEmpty == false
++    }
++
++    public func currentConfiguration() throws -> OwnerConfiguration {
++        guard let token = try tokenStore.loadToken(), !OwnerConfiguration.sanitize(token).isEmpty else {
++            throw ClientError(stage: .auth, message: "Import the owner access pass before submitting.")
++        }
++        let config = OwnerConfiguration(backendURL: backendURL, ownerID: ownerID, ownerToken: token)
++        guard config.isReadyForUpload else {
++            throw ClientError(stage: .auth, message: "The backend URL, owner id, and owner token are required before upload.")
++        }
++        return config
++    }
++
++    public func importPass(_ rawValue: String) throws {
++        let pass = try AccessPassParser.parse(rawValue)
++        let config = try AccessPassParser.mergedConfiguration(
++            from: pass,
++            defaults: appConfiguration,
++            savedBackendURL: backendURL,
++            savedOwnerID: ownerID
++        )
++        try tokenStore.saveToken(config.ownerToken)
++        defaults.set(config.backendURL, forKey: backendKey)
++        defaults.set(config.ownerID, forKey: ownerIDKey)
++        backendURL = config.backendURL
++        ownerID = config.ownerID
++        ownerTokenRestored = true
++    }
++
++    public func updateBackendURL(_ value: String) {
++        backendURL = OwnerConfiguration.normalizedBackendURL(value)
++        defaults.set(backendURL, forKey: backendKey)
++    }
++
++    public func updateOwnerID(_ value: String) {
++        ownerID = OwnerConfiguration.sanitize(value)
++        defaults.set(ownerID, forKey: ownerIDKey)
++    }
++
++    public func clearPass() throws {
++        try tokenStore.clearToken()
++        ownerTokenRestored = false
++    }
++}
+diff --git a/clients/ios/Sources/GrandWizardClient/OwnerWorkflowViewModel.swift b/clients/ios/Sources/GrandWizardClient/OwnerWorkflowViewModel.swift
+new file mode 100644
+index 0000000..036ac95
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/OwnerWorkflowViewModel.swift
+@@ -0,0 +1,80 @@
++import Foundation
++import Combine
++
++@MainActor
++public final class OwnerWorkflowViewModel: ObservableObject {
++    @Published public private(set) var selectedVideo: LocalVideo?
++    @Published public private(set) var events: [WorkflowEvent] = []
++    @Published public private(set) var currentJobID: String?
++    @Published public private(set) var currentState: String?
++    @Published public private(set) var failureReason: String?
++    @Published public private(set) var delivery: DeliveryPresentation?
++    @Published public private(set) var error: ClientError?
++    @Published public private(set) var isRunning = false
++
++    private let settings: OwnerSettings
++    private let metadataLoader: LocalVideoMetadataLoader
++    private let workflow: GrandWizardWorkflow
++
++    public init(
++        settings: OwnerSettings,
++        metadataLoader: LocalVideoMetadataLoader = LocalVideoMetadataLoader(),
++        workflow: GrandWizardWorkflow = GrandWizardWorkflow()
++    ) {
++        self.settings = settings
++        self.metadataLoader = metadataLoader
++        self.workflow = workflow
++    }
++
++    public func loadVideo(url: URL?) async {
++        do {
++            selectedVideo = try await metadataLoader.load(url: url)
++            self.error = nil
++        } catch let clientError as ClientError {
++            self.error = clientError
++        } catch {
++            self.error = ClientError(stage: .metadata, message: "Selected video metadata could not be read.")
++        }
++    }
++
++    public func run() async {
++        guard let selectedVideo else {
++            error = ClientError(stage: .metadata, message: "Select a local video before submitting.")
++            return
++        }
++        do {
++            isRunning = true
++            defer { isRunning = false }
++            events.removeAll()
++            delivery = nil
++            failureReason = nil
++            currentJobID = nil
++            currentState = nil
++            let configuration = try settings.currentConfiguration()
++            let result = try await workflow.run(video: selectedVideo, configuration: configuration) { [weak self] event in
++                Task { @MainActor in self?.record(event) }
++            }
++            currentJobID = result.job.job_id
++            currentState = result.job.state
++            if let deliveryResult = result.deliveryResult {
++                delivery = DeliveryPresentation(result: deliveryResult)
++            }
++            self.error = nil
++        } catch let clientError as ClientError {
++            self.error = clientError
++        } catch {
++            self.error = ClientError(stage: .network, message: "The upload workflow failed.")
++        }
++    }
++
++    public func recordError(_ error: ClientError) {
++        self.error = error
++    }
++
++    private func record(_ event: WorkflowEvent) {
++        events.append(event)
++        if let jobID = event.jobID { currentJobID = jobID }
++        if let state = event.jobState { currentState = state }
++        if let failureReason = event.failureReason { self.failureReason = failureReason }
++    }
++}
+diff --git a/clients/ios/Sources/GrandWizardClient/VideoMetadata.swift b/clients/ios/Sources/GrandWizardClient/VideoMetadata.swift
+new file mode 100644
+index 0000000..dd5a18d
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/VideoMetadata.swift
+@@ -0,0 +1,89 @@
++import AVFoundation
++import Foundation
++import UniformTypeIdentifiers
++
++public struct LocalVideo: Equatable, Sendable {
++    public var fileURL: URL
++    public var filename: String
++    public var contentType: String
++    public var byteSize: Int64
++    public var durationMilliseconds: Int
++
++    public init(fileURL: URL, filename: String, contentType: String, byteSize: Int64, durationMilliseconds: Int) {
++        self.fileURL = fileURL
++        self.filename = filename
++        self.contentType = contentType
++        self.byteSize = byteSize
++        self.durationMilliseconds = durationMilliseconds
++    }
++}
++
++public protocol VideoDurationLoading: Sendable {
++    func durationMilliseconds(for fileURL: URL) async throws -> Int
++}
++
++public struct AVAssetDurationLoader: VideoDurationLoading {
++    public init() {}
++
++    public func durationMilliseconds(for fileURL: URL) async throws -> Int {
++        let asset = AVURLAsset(url: fileURL)
++        let duration = try await asset.load(.duration)
++        let seconds = CMTimeGetSeconds(duration)
++        guard seconds.isFinite, seconds > 0 else {
++            throw ClientError(stage: .metadata, message: "Selected video must have a positive duration.")
++        }
++        return max(1, Int((seconds * 1000).rounded()))
++    }
++}
++
++public struct LocalVideoMetadataLoader: @unchecked Sendable {
++    private let durationLoader: any VideoDurationLoading
++    private let fileManager: FileManager
++
++    public init(durationLoader: any VideoDurationLoading = AVAssetDurationLoader(), fileManager: FileManager = .default) {
++        self.durationLoader = durationLoader
++        self.fileManager = fileManager
++    }
++
++    public func load(url: URL?) async throws -> LocalVideo {
++        guard let url else {
++            throw ClientError(stage: .metadata, message: "Select a local video before submitting.")
++        }
++        let scoped = url.startAccessingSecurityScopedResource()
++        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
++
++        guard url.isFileURL else {
++            throw ClientError(stage: .metadata, message: "Selected item must be a local video file.")
++        }
++        guard fileManager.isReadableFile(atPath: url.path) else {
++            throw ClientError(stage: .metadata, message: "Selected video is not readable.")
++        }
++        let attributes = try fileManager.attributesOfItem(atPath: url.path)
++        guard let byteSize = attributes[.size] as? NSNumber, byteSize.int64Value > 0 else {
++            throw ClientError(stage: .metadata, message: "Selected video file is empty.")
++        }
++        let contentType = try Self.contentType(for: url)
++        let duration = try await durationLoader.durationMilliseconds(for: url)
++        guard duration > 0 else {
++            throw ClientError(stage: .metadata, message: "Selected video must have a positive duration.")
++        }
++        return LocalVideo(
++            fileURL: url,
++            filename: url.lastPathComponent.isEmpty ? "video.mp4" : url.lastPathComponent,
++            contentType: contentType,
++            byteSize: byteSize.int64Value,
++            durationMilliseconds: duration
++        )
++    }
++
++    public static func contentType(for url: URL) throws -> String {
++        let type = UTType(filenameExtension: url.pathExtension)
++        guard let type, type.conforms(to: .movie) || type.conforms(to: .video) || type.conforms(to: .audiovisualContent) else {
++            throw ClientError(stage: .metadata, message: "Selected file must be a video media type.")
++        }
++        guard let mime = type.preferredMIMEType, mime.lowercased().hasPrefix("video/") else {
++            throw ClientError(stage: .metadata, message: "Selected file must provide a video content type.")
++        }
++        return mime
++    }
++}
+diff --git a/clients/ios/Sources/GrandWizardClient/Workflow.swift b/clients/ios/Sources/GrandWizardClient/Workflow.swift
+new file mode 100644
+index 0000000..aeb7be5
+--- /dev/null
++++ b/clients/ios/Sources/GrandWizardClient/Workflow.swift
+@@ -0,0 +1,275 @@
++import Foundation
++
++public struct WorkflowEvent: Equatable, Sendable {
++    public var stage: WorkflowStage
++    public var status: String
++    public var jobID: String?
++    public var jobState: String?
++    public var failureReason: String?
++
++    public init(stage: WorkflowStage, status: String, jobID: String? = nil, jobState: String? = nil, failureReason: String? = nil) {
++        self.stage = stage
++        self.status = status
++        self.jobID = jobID
++        self.jobState = jobState
++        self.failureReason = failureReason
++    }
++}
++
++public struct GrandWizardWorkflow: Sendable {
++    private let transport: any HTTPTransport
++    private let encoder: JSONEncoder
++    private let decoder: JSONDecoder
++    private let timeoutNanoseconds: UInt64?
++    private let maximumAdvanceCalls: Int
++
++    public init(
++        transport: any HTTPTransport = URLSessionHTTPTransport(),
++        timeoutSeconds: TimeInterval? = 60,
++        maximumAdvanceCalls: Int = 64
++    ) {
++        self.transport = transport
++        let encoder = JSONEncoder()
++        encoder.outputFormatting = [.sortedKeys]
++        self.encoder = encoder
++        self.decoder = JSONDecoder()
++        self.timeoutNanoseconds = timeoutSeconds.map { UInt64(max(0.001, $0) * 1_000_000_000) }
++        self.maximumAdvanceCalls = maximumAdvanceCalls
++    }
++
++    public func run(
++        video: LocalVideo,
++        configuration: OwnerConfiguration,
++        onEvent: @Sendable (WorkflowEvent) -> Void = { _ in }
++    ) async throws -> WorkflowResult {
++        guard configuration.isReadyForUpload else {
++            throw ClientError(stage: .auth, message: "Import the owner access pass before submitting.")
++        }
++        let backendURL = try normalizedBackendURL(configuration.backendURL)
++        let authHeaders = backendHeaders(token: configuration.ownerToken)
++        var uploadSession: UploadSessionResponse?
++        let scoped = video.fileURL.startAccessingSecurityScopedResource()
++        defer { if scoped { video.fileURL.stopAccessingSecurityScopedResource() } }
++
++        onEvent(WorkflowEvent(stage: .uploadSession, status: "active"))
++        let sessionRequest = UploadSessionRequest(
++            owner_id: configuration.ownerID,
++            filename: video.filename,
++            content_type: video.contentType,
++            byte_size: video.byteSize,
++            duration_ms: video.durationMilliseconds
++        )
++        let session: UploadSessionResponse = try await sendJSON(
++            stage: .uploadSession,
++            expectedStatus: 201,
++            url: backendURL.appendingPathComponent("uploads"),
++            method: "POST",
++            headers: authHeaders,
++            payload: sessionRequest
++        )
++        try validate(session, stage: .uploadSession)
++        uploadSession = session
++        onEvent(WorkflowEvent(stage: .uploadSession, status: "done"))
++
++        onEvent(WorkflowEvent(stage: .directUpload, status: "active"))
++        try await uploadVideo(video, using: session.upload)
++        onEvent(WorkflowEvent(stage: .directUpload, status: "done"))
++
++        onEvent(WorkflowEvent(stage: .jobCreate, status: "active"))
++        let jobRequest = JobCreateRequest(
++            owner_id: configuration.ownerID,
++            source_uri: session.source_uri,
++            filename: session.filename ?? video.filename,
++            duration_ms: session.duration_ms ?? video.durationMilliseconds,
++            content_type: session.content_type ?? video.contentType,
++            platform_ids: [],
++            upload_session_id: session.upload_session_id
++        )
++        var job: ClipJob = try await sendJSON(
++            stage: .jobCreate,
++            expectedStatus: 201,
++            url: backendURL.appendingPathComponent("jobs"),
++            method: "POST",
++            headers: authHeaders,
++            payload: jobRequest
++        )
++        onEvent(WorkflowEvent(stage: .jobCreate, status: "done", jobID: job.job_id, jobState: job.state))
++        emitStateHistory(job, stage: .jobProcess, onEvent: onEvent)
++
++        var advanceCalls = 0
++        while job.state != "delivered" {
++            if job.state == "failed" {
++                let reason = OwnerConfiguration.sanitize(job.failure_reason).isEmpty ? "The job failed before delivery." : OwnerConfiguration.sanitize(job.failure_reason)
++                onEvent(WorkflowEvent(stage: .jobProcess, status: "failed", jobID: job.job_id, jobState: job.state, failureReason: reason))
++                throw ClientError(stage: .jobProcess, message: "Processing failed: \(reason)", statusCode: 200)
++            }
++            guard advanceCalls < maximumAdvanceCalls else {
++                throw ClientError(stage: .timeout, message: "Clip job processing did not reach a terminal state before the client timeout.")
++            }
++            advanceCalls += 1
++            onEvent(WorkflowEvent(stage: .jobProcess, status: "active", jobID: job.job_id, jobState: job.state))
++            job = try await sendJSON(
++                stage: .jobProcess,
++                url: backendURL.appendingPathComponent("jobs").appendingPathComponent(job.job_id).appendingPathComponent("advance"),
++                method: "POST",
++                headers: authHeaders,
++                payload: AdvanceRequest()
++            )
++            emitStateHistory(job, stage: .jobProcess, onEvent: onEvent)
++        }
++        onEvent(WorkflowEvent(stage: .jobProcess, status: "done", jobID: job.job_id, jobState: job.state))
++
++        onEvent(WorkflowEvent(stage: .deliveryFetch, status: "active", jobID: job.job_id, jobState: job.state))
++        let resultURL = try jobResultURL(backendURL: backendURL, jobID: job.job_id, ownerID: configuration.ownerID)
++        let delivery: DeliveryResult = try await sendBackendRequest(
++            stage: .deliveryFetch,
++            request: request(url: resultURL, method: "GET", headers: authHeaders)
++        )
++        onEvent(WorkflowEvent(stage: .deliveryFetch, status: "done", jobID: delivery.job.job_id, jobState: delivery.job.state))
++        return WorkflowResult(uploadSession: uploadSession ?? session, job: delivery.job, deliveryResult: delivery)
++    }
++
++    private func sendJSON<RequestBody: Encodable, ResponseBody: Decodable>(
++        stage: WorkflowStage,
++        expectedStatus: Int? = nil,
++        url: URL,
++        method: String,
++        headers: [String: String],
++        payload: RequestBody
++    ) async throws -> ResponseBody {
++        var request = request(url: url, method: method, headers: headers)
++        request.httpBody = try encoder.encode(payload)
++        return try await sendBackendRequest(stage: stage, expectedStatus: expectedStatus, request: request)
++    }
++
++    private func sendBackendRequest<ResponseBody: Decodable>(
++        stage: WorkflowStage,
++        expectedStatus: Int? = nil,
++        request: URLRequest
++    ) async throws -> ResponseBody {
++        let response = try await perform(stage: stage) { try await transport.data(for: request) }
++        try validateHTTP(response, stage: stage, expectedStatus: expectedStatus)
++        do {
++            return try decoder.decode(ResponseBody.self, from: response.body)
++        } catch {
++            throw ClientError(stage: .malformedResponse, message: "Malformed response during \(stage.label.lowercased()).", statusCode: response.statusCode)
++        }
++    }
++
++    private func uploadVideo(_ video: LocalVideo, using instructions: UploadInstructions) async throws {
++        try validate(instructions)
++        guard let url = URL(string: instructions.url) else {
++            throw ClientError(stage: .malformedResponse, message: "Upload session did not include a usable direct storage URL.")
++        }
++        var request = URLRequest(url: url)
++        request.httpMethod = instructions.method
++        instructions.headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
++        let storageRequest = request
++        let response = try await perform(stage: .directUpload) { try await transport.upload(for: storageRequest, fromFile: video.fileURL) }
++        if !response.isSuccess {
++            throw ClientError(stage: .directUpload, message: "Storage rejected the direct upload.", statusCode: response.statusCode)
++        }
++    }
++
++    private func perform(stage: WorkflowStage, operation: @escaping @Sendable () async throws -> HTTPResponse) async throws -> HTTPResponse {
++        do {
++            guard let timeoutNanoseconds else { return try await operation() }
++            return try await withThrowingTaskGroup(of: HTTPResponse.self) { group in
++                group.addTask { try await operation() }
++                group.addTask {
++                    try await Task.sleep(nanoseconds: timeoutNanoseconds)
++                    throw ClientError(stage: .timeout, message: "Request timed out during \(stage.label.lowercased()).")
++                }
++                let first = try await group.next()!
++                group.cancelAll()
++                return first
++            }
++        } catch let error as ClientError {
++            throw error
++        } catch {
++            throw ClientError(stage: .network, message: "Network request failed during \(stage.label.lowercased()).")
++        }
++    }
++
++    private func validateHTTP(_ response: HTTPResponse, stage: WorkflowStage, expectedStatus: Int?) throws {
++        if let expectedStatus, response.statusCode != expectedStatus {
++            throw httpError(stage: stage, statusCode: response.statusCode, body: response.body)
++        }
++        if expectedStatus == nil, !response.isSuccess {
++            throw httpError(stage: stage, statusCode: response.statusCode, body: response.body)
++        }
++    }
++
++    private func httpError(stage: WorkflowStage, statusCode: Int, body: Data) -> ClientError {
++        if statusCode == 401 || statusCode == 403 {
++            return ClientError(stage: .auth, message: "Owner authentication failed. Check the saved backend URL and owner token.", statusCode: statusCode)
++        }
++        return ClientError(stage: stage, message: safeAPIMessage(body: body, fallback: "Request failed."), statusCode: statusCode)
++    }
++
++    private func safeAPIMessage(body: Data, fallback: String) -> String {
++        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return fallback }
++        let error = OwnerConfiguration.sanitize(object["error"] as? String)
++        let message = OwnerConfiguration.sanitize(object["message"] as? String)
++        if !error.isEmpty && !message.isEmpty { return "\(error): \(message)" }
++        return error.isEmpty ? (message.isEmpty ? fallback : message) : error
++    }
++
++    private func validate(_ session: UploadSessionResponse, stage: WorkflowStage) throws {
++        guard !OwnerConfiguration.sanitize(session.source_uri).isEmpty,
++              !OwnerConfiguration.sanitize(session.upload.url).isEmpty,
++              !OwnerConfiguration.sanitize(session.upload.method).isEmpty
++        else {
++            throw ClientError(stage: .malformedResponse, message: "Upload session response did not include source URI and direct storage instructions.")
++        }
++    }
++
++    private func validate(_ instructions: UploadInstructions) throws {
++        guard !OwnerConfiguration.sanitize(instructions.url).isEmpty,
++              !OwnerConfiguration.sanitize(instructions.method).isEmpty
++        else {
++            throw ClientError(stage: .directUpload, message: "Upload session did not include direct storage instructions.")
++        }
++    }
++
++    private func emitStateHistory(_ job: ClipJob, stage: WorkflowStage, onEvent: @Sendable (WorkflowEvent) -> Void) {
++        if let history = job.state_history, !history.isEmpty {
++            for event in history {
++                onEvent(WorkflowEvent(stage: stage, status: "state", jobID: job.job_id, jobState: event.state, failureReason: job.failure_reason))
++            }
++        } else {
++            onEvent(WorkflowEvent(stage: stage, status: "state", jobID: job.job_id, jobState: job.state, failureReason: job.failure_reason))
++        }
++    }
++
++    private func backendHeaders(token: String) -> [String: String] {
++        ["Authorization": "Bearer \(OwnerConfiguration.sanitize(token))", "Content-Type": "application/json"]
++    }
++
++    private func request(url: URL, method: String, headers: [String: String]) -> URLRequest {
++        var request = URLRequest(url: url)
++        request.httpMethod = method
++        request.timeoutInterval = timeoutNanoseconds.map { TimeInterval(Double($0) / 1_000_000_000) } ?? 60
++        headers.forEach { request.setValue($0.value, forHTTPHeaderField: $0.key) }
++        return request
++    }
++
++    private func normalizedBackendURL(_ value: String) throws -> URL {
++        guard let url = URL(string: OwnerConfiguration.normalizedBackendURL(value)), url.scheme != nil, url.host != nil else {
++            throw ClientError(stage: .auth, message: "Enter the live backend URL before submitting.")
++        }
++        return url
++    }
++
++    private func jobResultURL(backendURL: URL, jobID: String, ownerID: String) throws -> URL {
++        let pathURL = backendURL.appendingPathComponent("jobs").appendingPathComponent(jobID).appendingPathComponent("result")
++        guard var components = URLComponents(url: pathURL, resolvingAgainstBaseURL: false) else {
++            throw ClientError(stage: .deliveryFetch, message: "Could not build the delivery result URL.")
++        }
++        components.queryItems = [URLQueryItem(name: "owner_id", value: ownerID)]
++        guard let url = components.url else {
++            throw ClientError(stage: .deliveryFetch, message: "Could not build the delivery result URL.")
++        }
++        return url
++    }
++}
+diff --git a/clients/ios/Tests/GrandWizardClientTests/GrandWizardClientTests.swift b/clients/ios/Tests/GrandWizardClientTests/GrandWizardClientTests.swift
+new file mode 100644
+index 0000000..7396fff
+--- /dev/null
++++ b/clients/ios/Tests/GrandWizardClientTests/GrandWizardClientTests.swift
+@@ -0,0 +1,450 @@
++import Foundation
++import XCTest
++@testable import GrandWizardClient
++
++final class AccessPassTests: XCTestCase {
++    func testParsesSupportedAccessPassShapes() throws {
++        XCTAssertEqual(try AccessPassParser.parse("owner-token").ownerToken, "owner-token")
++        XCTAssertEqual(try AccessPassParser.parse("gw:owner-token").ownerToken, "owner-token")
++        XCTAssertEqual(try AccessPassParser.parse("https://owner.example/setup#gw=owner-token%2Eabc").ownerToken, "owner-token.abc")
++
++        let envelope = base64URL("""
++        {"endpoint":"https://backend.example///","owner-token":"envelope-token","owner-id":"owner-ios"}
++        """)
++        let parsed = try AccessPassParser.parse(envelope)
++        XCTAssertEqual(parsed.ownerToken, "envelope-token")
++        XCTAssertEqual(parsed.backendURL, "https://backend.example")
++        XCTAssertEqual(parsed.ownerID, "owner-ios")
++    }
++
++    func testSettingsRestoresReplacesAndClearsTokenWithoutDisplayingIt() throws {
++        let defaults = UserDefaults(suiteName: "GrandWizardClientTests-\(UUID().uuidString)")!
++        let store = InMemoryOwnerTokenStore()
++        let settings = OwnerSettings(appConfiguration: AppConfiguration(defaultBackendURL: "https://default.example", defaultOwnerID: "owner-default"), defaults: defaults, tokenStore: store)
++
++        XCTAssertFalse(settings.ownerTokenRestored)
++        try settings.importPass(base64URL("{" + "\"backendUrl\":\"https://backend.example\",\"ownerToken\":\"secret-one\",\"ownerId\":\"owner-ios\"" + "}"))
++        XCTAssertTrue(settings.ownerTokenRestored)
++        XCTAssertEqual(settings.backendURL, "https://backend.example")
++        XCTAssertEqual(settings.ownerID, "owner-ios")
++        XCTAssertEqual(try settings.currentConfiguration().ownerToken, "secret-one")
++
++        try settings.importPass("gw:secret-two")
++        XCTAssertEqual(try settings.currentConfiguration().ownerToken, "secret-two")
++        XCTAssertEqual(settings.backendURL, "https://backend.example")
++        XCTAssertEqual(settings.ownerID, "owner-ios")
++
++        let relaunched = OwnerSettings(appConfiguration: AppConfiguration(defaultBackendURL: "https://default.example", defaultOwnerID: "owner-default"), defaults: defaults, tokenStore: store)
++        XCTAssertTrue(relaunched.ownerTokenRestored)
++        XCTAssertEqual(try relaunched.currentConfiguration().ownerToken, "secret-two")
++
++        try relaunched.clearPass()
++        XCTAssertFalse(relaunched.ownerTokenRestored)
++        XCTAssertThrowsError(try relaunched.currentConfiguration()) { error in
++            let clientError = error as? ClientError
++            XCTAssertEqual(clientError?.stage, .auth)
++            XCTAssertFalse(clientError?.errorDescription?.contains("secret-two") ?? true)
++        }
++    }
++
++    func testKeychainStoreRestoresReplacesAndClearsToken() throws {
++        let store = KeychainOwnerTokenStore(service: "com.grandwizard.tests.\(UUID().uuidString)", account: "owner")
++        try? store.clearToken()
++        XCTAssertNil(try store.loadToken())
++
++        try store.saveToken("keychain-secret-one")
++        XCTAssertEqual(try store.loadToken(), "keychain-secret-one")
++        try store.saveToken("keychain-secret-two")
++        XCTAssertEqual(try store.loadToken(), "keychain-secret-two")
++
++        try store.clearToken()
++        XCTAssertNil(try store.loadToken())
++    }
++
++    func testInvalidPassesProduceSafeAuthError() {
++        XCTAssertThrowsError(try AccessPassParser.parse("gw:   ")) { error in
++            let clientError = error as? ClientError
++            XCTAssertEqual(clientError?.stage, .auth)
++            XCTAssertFalse(clientError?.message.contains("gw:") ?? true)
++        }
++    }
++}
++
++final class VideoMetadataTests: XCTestCase {
++    func testLoadsReadableVideoMetadataWithoutReadingFileIntoMemory() async throws {
++        let url = try temporaryFile(named: "clip.mov", bytes: Data(repeating: 0x42, count: 128))
++        let loader = LocalVideoMetadataLoader(durationLoader: StubDurationLoader(duration: 61_000))
++
++        let video = try await loader.load(url: url)
++
++        XCTAssertEqual(video.fileURL, url)
++        XCTAssertEqual(video.filename, "clip.mov")
++        XCTAssertTrue(video.contentType.hasPrefix("video/"))
++        XCTAssertEqual(video.byteSize, 128)
++        XCTAssertEqual(video.durationMilliseconds, 61_000)
++    }
++
++    func testRejectsMissingNonVideoUnreadableAndNonPositiveDuration() async throws {
++        let loader = LocalVideoMetadataLoader(durationLoader: StubDurationLoader(duration: 1))
++        await assertClientError(stage: .metadata) { _ = try await loader.load(url: nil) }
++
++        let textURL = try temporaryFile(named: "notes.txt", bytes: Data("not video".utf8))
++        await assertClientError(stage: .metadata) { _ = try await loader.load(url: textURL) }
++
++        let missingURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension("mov")
++        await assertClientError(stage: .metadata) { _ = try await loader.load(url: missingURL) }
++
++        let videoURL = try temporaryFile(named: "zero.mov", bytes: Data([1, 2, 3]))
++        let zeroDuration = LocalVideoMetadataLoader(durationLoader: StubDurationLoader(duration: 0))
++        await assertClientError(stage: .metadata) { _ = try await zeroDuration.load(url: videoURL) }
++    }
++}
++
++final class WorkflowContractTests: XCTestCase {
++    func testOwnerWorkflowUsesExistingRequestContractAndReturnedStorageInstructions() async throws {
++        let fileURL = try temporaryFile(named: "match.mov", bytes: Data(repeating: 0x7A, count: 64))
++        let video = LocalVideo(fileURL: fileURL, filename: "match.mov", contentType: "video/quicktime", byteSize: 64, durationMilliseconds: 61_000)
++        let transport = MockTransport()
++        transport.enqueueData(status: 201, json: [
++            "upload_session_id": "upload-session-ios",
++            "owner_id": "owner-ios",
++            "filename": "stored.mov",
++            "content_type": "video/quicktime",
++            "byte_size": 64,
++            "duration_ms": 61_000,
++            "source_uri": "gs://bucket/uploads/owner-ios/upload-session-ios/stored.mov",
++            "upload": [
++                "mode": "firebase-resumable",
++                "method": "PATCH",
++                "url": "https://storage-upload.example/session-1?signature=redacted",
++                "headers": ["Content-Type": "video/quicktime", "X-Goog-Upload-Command": "upload, finalize"],
++                "storage_path": "uploads/owner-ios/upload-session-ios/stored.mov",
++            ],
++        ])
++        transport.enqueueUpload(status: 204)
++        transport.enqueueData(status: 201, json: job("job-ios", state: "created", history: ["created"]))
++        transport.enqueueData(status: 200, json: job("job-ios", state: "transcribed", history: ["created", "video_ingested", "transcribed"]))
++        transport.enqueueData(status: 200, json: job("job-ios", state: "delivered", history: ["created", "video_ingested", "transcribed", "delivered"]))
++        transport.enqueueData(status: 200, json: deliveryResult(jobID: "job-ios"))
++        let workflow = GrandWizardWorkflow(transport: transport, timeoutSeconds: 1)
++        let events = EventRecorder()
++
++        let result = try await workflow.run(
++            video: video,
++            configuration: OwnerConfiguration(backendURL: "https://backend.example///", ownerID: "owner-ios", ownerToken: "secret-token"),
++            onEvent: { events.append($0) }
++        )
++
++        XCTAssertEqual(result.job.job_id, "job-ios")
++        XCTAssertEqual(result.job.state, "delivered")
++        XCTAssertEqual(events.values.filter { $0.jobState == "delivered" }.isEmpty, false)
++
++        let calls = transport.calls
++        XCTAssertEqual(calls.map(\.kind), [.data, .upload, .data, .data, .data, .data])
++        XCTAssertEqual(calls[0].request.url?.absoluteString, "https://backend.example/uploads")
++        XCTAssertEqual(calls[0].request.httpMethod, "POST")
++        XCTAssertEqual(calls[0].request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
++        XCTAssertEqual(calls[0].request.value(forHTTPHeaderField: "Content-Type"), "application/json")
++        XCTAssertEqual(try decodedBody(calls[0].request), [
++            "owner_id": "owner-ios",
++            "filename": "match.mov",
++            "content_type": "video/quicktime",
++            "byte_size": 64,
++            "duration_ms": 61_000,
++        ] as NSDictionary)
++
++        XCTAssertEqual(calls[1].request.url?.absoluteString, "https://storage-upload.example/session-1?signature=redacted")
++        XCTAssertEqual(calls[1].request.httpMethod, "PATCH")
++        XCTAssertEqual(calls[1].request.allHTTPHeaderFields, ["Content-Type": "video/quicktime", "X-Goog-Upload-Command": "upload, finalize"])
++        XCTAssertNil(calls[1].request.value(forHTTPHeaderField: "Authorization"))
++        XCTAssertEqual(calls[1].fileURL, fileURL)
++
++        XCTAssertEqual(calls[2].request.url?.absoluteString, "https://backend.example/jobs")
++        XCTAssertEqual(try decodedBody(calls[2].request), [
++            "content_type": "video/quicktime",
++            "duration_ms": 61_000,
++            "filename": "stored.mov",
++            "owner_id": "owner-ios",
++            "platform_ids": [],
++            "source_uri": "gs://bucket/uploads/owner-ios/upload-session-ios/stored.mov",
++            "upload_session_id": "upload-session-ios",
++        ] as NSDictionary)
++        XCTAssertEqual(calls[3].request.url?.absoluteString, "https://backend.example/jobs/job-ios/advance")
++        XCTAssertEqual(try decodedBody(calls[3].request), ["platform_config_selection": "default", "platform_ids": []] as NSDictionary)
++        XCTAssertEqual(calls[5].request.url?.absoluteString, "https://backend.example/jobs/job-ios/result?owner_id=owner-ios")
++        XCTAssertEqual(calls[5].request.httpMethod, "GET")
++    }
++
++    func testFailedDirectUploadDoesNotCreateAJobAndKeepsSignedURLSafe() async throws {
++        let transport = MockTransport()
++        transport.enqueueData(status: 201, json: [
++            "source_uri": "gs://bucket/raw.mov",
++            "upload": ["method": "POST", "url": "https://storage-upload.example/session-secret", "headers": ["X-Test": "1"]],
++        ])
++        transport.enqueueUpload(status: 403, json: ["error": "https://storage-upload.example/session-secret rejected"])
++        let workflow = GrandWizardWorkflow(transport: transport, timeoutSeconds: 1)
++
++        await assertClientError(stage: .directUpload, status: 403) {
++            _ = try await workflow.run(video: sampleVideo(), configuration: sampleConfiguration())
++        }
++        XCTAssertEqual(transport.calls.map(\.kind), [.data, .upload])
++    }
++
++    func testFailedJobStateIsTerminalAndDoesNotFetchDelivery() async throws {
++        let transport = MockTransport()
++        enqueueSuccessfulUploadAndCreate(on: transport)
++        transport.enqueueData(status: 200, json: job("job-failed", state: "failed", history: ["created", "failed"], failureReason: "transcription failed"))
++        let workflow = GrandWizardWorkflow(transport: transport, timeoutSeconds: 1)
++        let events = EventRecorder()
++
++        await assertClientError(stage: .jobProcess, status: 200) {
++            _ = try await workflow.run(video: sampleVideo(), configuration: sampleConfiguration(), onEvent: { events.append($0) })
++        }
++        XCTAssertTrue(events.values.contains { $0.jobState == "failed" && $0.failureReason == "transcription failed" })
++        XCTAssertFalse(transport.calls.contains { $0.request.url?.absoluteString.contains("/result?") == true })
++    }
++
++    func testSafeAuthMalformedNetworkAndTimeoutFailures() async throws {
++        let authTransport = MockTransport()
++        authTransport.enqueueData(status: 401, json: ["message": "bad secret-token"])
++        await assertClientError(stage: .auth, status: 401) {
++            _ = try await GrandWizardWorkflow(transport: authTransport, timeoutSeconds: 1).run(video: sampleVideo(), configuration: sampleConfiguration())
++        }
++
++        let malformedTransport = MockTransport()
++        malformedTransport.enqueueData(status: 201, json: ["source_uri": "gs://bucket/raw.mov"])
++        await assertClientError(stage: .malformedResponse, status: 201) {
++            _ = try await GrandWizardWorkflow(transport: malformedTransport, timeoutSeconds: 1).run(video: sampleVideo(), configuration: sampleConfiguration())
++        }
++
++        let networkTransport = MockTransport()
++        networkTransport.enqueueData(error: URLError(.notConnectedToInternet))
++        await assertClientError(stage: .network) {
++            _ = try await GrandWizardWorkflow(transport: networkTransport, timeoutSeconds: 1).run(video: sampleVideo(), configuration: sampleConfiguration())
++        }
++
++        let timeoutTransport = MockTransport()
++        timeoutTransport.enqueueData(delayNanoseconds: 1_000_000_000, status: 201, json: [:])
++        await assertClientError(stage: .timeout) {
++            _ = try await GrandWizardWorkflow(transport: timeoutTransport, timeoutSeconds: 0.001).run(video: sampleVideo(), configuration: sampleConfiguration())
++        }
++    }
++}
++
++final class DeliveryPresentationTests: XCTestCase {
++    func testRendersOnlyReturnedDeliveryLinksCaptionsAndSourceUnavailableReason() {
++        let presentation = DeliveryPresentation(result: deliveryResult(jobID: "job-ios", sourceURL: nil))
++
++        XCTAssertEqual(presentation.clipDownloadLinks, [DeliveryLink(title: "clip-1.mp4", url: "https://cdn.example/clip-1.mp4")])
++        XCTAssertEqual(presentation.summary, "A concise summary")
++        XCTAssertEqual(presentation.transcriptText, "Full transcript")
++        XCTAssertEqual(presentation.captions.map(\.caption), ["Caption for TikTok"])
++        XCTAssertNil(presentation.sourceVideoDownloadURL)
++        XCTAssertEqual(presentation.sourceVideoUnavailableReason, "Original source video access is unavailable.")
++    }
++}
++
++private struct StubDurationLoader: VideoDurationLoading {
++    let duration: Int
++    func durationMilliseconds(for fileURL: URL) async throws -> Int { duration }
++}
++
++private final class EventRecorder: @unchecked Sendable {
++    private let lock = NSLock()
++    private var stored: [WorkflowEvent] = []
++
++    var values: [WorkflowEvent] {
++        lock.withLock { stored }
++    }
++
++    func append(_ event: WorkflowEvent) {
++        lock.withLock { stored.append(event) }
++    }
++}
++
++private final class MockTransport: HTTPTransport, @unchecked Sendable {
++    struct Call: Equatable {
++        enum Kind { case data, upload }
++        var kind: Kind
++        var request: URLRequest
++        var fileURL: URL?
++    }
++
++    private struct Stub {
++        var delayNanoseconds: UInt64
++        var response: HTTPResponse?
++        var error: Error?
++    }
++
++    private(set) var calls: [Call] = []
++    private var dataStubs: [Stub] = []
++    private var uploadStubs: [Stub] = []
++    private let lock = NSLock()
++
++    func enqueueData(delayNanoseconds: UInt64 = 0, status: Int, json: Any) {
++        enqueue(&dataStubs, delayNanoseconds: delayNanoseconds, status: status, json: json)
++    }
++
++    func enqueueData(error: Error) {
++        lock.withLock { dataStubs.append(Stub(delayNanoseconds: 0, response: nil, error: error)) }
++    }
++
++    func enqueueUpload(delayNanoseconds: UInt64 = 0, status: Int, json: Any? = nil) {
++        enqueue(&uploadStubs, delayNanoseconds: delayNanoseconds, status: status, json: json ?? [:])
++    }
++
++    func data(for request: URLRequest) async throws -> HTTPResponse {
++        try await respond(kind: .data, request: request, fileURL: nil)
++    }
++
++    func upload(for request: URLRequest, fromFile fileURL: URL) async throws -> HTTPResponse {
++        try await respond(kind: .upload, request: request, fileURL: fileURL)
++    }
++
++    private func enqueue(_ stubs: inout [Stub], delayNanoseconds: UInt64, status: Int, json: Any) {
++        let body = try! JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])
++        lock.withLock { stubs.append(Stub(delayNanoseconds: delayNanoseconds, response: HTTPResponse(statusCode: status, body: body), error: nil)) }
++    }
++
++    private func respond(kind: Call.Kind, request: URLRequest, fileURL: URL?) async throws -> HTTPResponse {
++        let stub: Stub = lock.withLock {
++            calls.append(Call(kind: kind, request: request, fileURL: fileURL))
++            return kind == .data ? dataStubs.removeFirst() : uploadStubs.removeFirst()
++        }
++        if stub.delayNanoseconds > 0 { try await Task.sleep(nanoseconds: stub.delayNanoseconds) }
++        if let error = stub.error { throw error }
++        return stub.response!
++    }
++}
++
++private extension NSLock {
++    func withLock<T>(_ body: () throws -> T) rethrows -> T {
++        lock()
++        defer { unlock() }
++        return try body()
++    }
++}
++
++private func base64URL(_ text: String) -> String {
++    Data(text.utf8)
++        .base64EncodedString()
++        .trimmingCharacters(in: CharacterSet(charactersIn: "="))
++        .replacingOccurrences(of: "+", with: "-")
++        .replacingOccurrences(of: "/", with: "_")
++}
++
++private func temporaryFile(named name: String, bytes: Data) throws -> URL {
++    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("GrandWizardClientTests", isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
++    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++    let url = directory.appendingPathComponent(name)
++    try bytes.write(to: url)
++    return url
++}
++
++private func sampleConfiguration() -> OwnerConfiguration {
++    OwnerConfiguration(backendURL: "https://backend.example", ownerID: "owner-ios", ownerToken: "secret-token")
++}
++
++private func sampleVideo() throws -> LocalVideo {
++    let url = try temporaryFile(named: "sample.mov", bytes: Data([1, 2, 3, 4]))
++    return LocalVideo(fileURL: url, filename: "sample.mov", contentType: "video/quicktime", byteSize: 4, durationMilliseconds: 1_000)
++}
++
++private func enqueueSuccessfulUploadAndCreate(on transport: MockTransport) {
++    transport.enqueueData(status: 201, json: [
++        "source_uri": "gs://bucket/raw.mov",
++        "upload_session_id": "upload-session-ios",
++        "filename": "sample.mov",
++        "content_type": "video/quicktime",
++        "duration_ms": 1_000,
++        "upload": ["method": "PUT", "url": "https://storage.example/session", "headers": [:]],
++    ])
++    transport.enqueueUpload(status: 200)
++    transport.enqueueData(status: 201, json: job("job-failed", state: "created", history: ["created"]))
++}
++
++private func job(_ jobID: String, state: String, history: [String], failureReason: String? = nil) -> [String: Any] {
++    var payload: [String: Any] = [
++        "job_id": jobID,
++        "owner_id": "owner-ios",
++        "state": state,
++        "state_history": history.enumerated().map { ["state": $0.element, "step": $0.offset] },
++    ]
++    if let failureReason { payload["failure_reason"] = failureReason }
++    return payload
++}
++
++private func deliveryResult(jobID: String, sourceURL: String? = nil) -> DeliveryResult {
++    DeliveryResult(
++        job: ClipJob(job_id: jobID, owner_id: "owner-ios", state: "delivered", state_history: nil, failure_reason: nil),
++        delivery: DeliveryManifest(
++            clip_assets: [
++                ClipAsset(asset_id: "asset-1", highlight_id: "highlight-1", source_range: TimestampRange(start_ms: 1, end_ms: 2), uri: "gs://bucket/clip-1.mp4", filename: "clip-1.mp4", content_type: "video/mp4", byte_size: 20, download_url: "https://cdn.example/clip-1.mp4"),
++                ClipAsset(asset_id: "asset-2", highlight_id: "highlight-2", source_range: nil, uri: "gs://bucket/clip-2.mp4", filename: "clip-2.mp4", content_type: "video/mp4", byte_size: 20, download_url: nil),
++            ],
++            full_text_output: FullTextOutput(asset_id: "text", uri: "gs://bucket/text.json", transcript_text: "Full transcript", summary: "A concise summary", segment_count: 1, download_url: "https://cdn.example/text.json"),
++            highlight_text_outputs: [
++                HighlightTextOutput(highlight_id: "highlight-1", by_platform: [
++                    "tiktok": PlatformText(platform_id: "tiktok", headline: "Headline", caption: "Caption for TikTok", tags: ["#grandwizard"]),
++                ]),
++            ]
++        ),
++        source_video: SourceVideoAccess(filename: "source.mov", content_type: "video/quicktime", download_url: sourceURL, unavailable_reason: sourceURL == nil ? "Original source video access is unavailable." : nil)
++    )
++}
++
++private func deliveryResult(jobID: String) -> [String: Any] {
++    [
++        "job": job(jobID, state: "delivered", history: ["created", "delivered"]),
++        "delivery": [
++            "clip_assets": [[
++                "asset_id": "asset-1",
++                "highlight_id": "highlight-1",
++                "source_range": ["start_ms": 0, "end_ms": 10_000],
++                "uri": "gs://bucket/clip-1.mp4",
++                "filename": "clip-1.mp4",
++                "content_type": "video/mp4",
++                "byte_size": 20,
++                "download_url": "https://cdn.example/clip-1.mp4",
++            ]],
++            "full_text_output": [
++                "asset_id": "text",
++                "uri": "gs://bucket/text.json",
++                "transcript_text": "Full transcript",
++                "summary": "A concise summary",
++                "segment_count": 1,
++                "download_url": "https://cdn.example/text.json",
++            ],
++            "highlight_text_outputs": [[
++                "highlight_id": "highlight-1",
++                "by_platform": ["tiktok": ["platform_id": "tiktok", "headline": "Headline", "caption": "Caption for TikTok", "tags": ["#grandwizard"]]],
++            ]],
++        ],
++        "source_video": [
++            "filename": "source.mov",
++            "content_type": "video/quicktime",
++            "download_url": NSNull(),
++            "unavailable_reason": "Original source video access is unavailable.",
++        ],
++    ]
++}
++
++private func decodedBody(_ request: URLRequest) throws -> NSDictionary {
++    let body = try XCTUnwrap(request.httpBody)
++    let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? NSDictionary)
++    return object
++}
++
++private func assertClientError(stage: WorkflowStage, status: Int? = nil, operation: () async throws -> Void) async {
++    do {
++        try await operation()
++        XCTFail("Expected ClientError")
++    } catch let error as ClientError {
++        XCTAssertEqual(error.stage, stage)
++        XCTAssertEqual(error.statusCode, status)
++        XCTAssertFalse(error.errorDescription?.contains("secret-token") ?? true)
++        XCTAssertFalse(error.errorDescription?.contains("storage-upload.example") ?? true)
++    } catch {
++        XCTFail("Expected ClientError, got \(error)")
++    }
++}
+diff --git a/tests/test_http_api.py b/tests/test_http_api.py
+index 1211107..8a34d3a 100644
+--- a/tests/test_http_api.py
++++ b/tests/test_http_api.py
+@@ -661,6 +661,76 @@ class JobHttpApiTests(unittest.TestCase):
+             self.assertNotIn("Traceback", response.body.decode())
+             self.assertNotIn(OWNER_TOKEN, response.body.decode())
+ 
++
++    def test_ios_client_upload_job_advance_and_result_contract(self) -> None:
++        upload_factory = upload_session_creator_factory(
++            self.settings,
++            id_generator=id_sequence("upload-session-ios"),
++        )
++        upload = route(
++            "POST",
++            "/uploads",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(upload_payload(filename="iphone clip.mov", content_type="video/quicktime")),
++            upload_session_factory=upload_factory,
++        )
++        self.assertEqual(upload.status.value, 201)
++        session = json.loads(upload.body)
++        self.assertEqual(session["source_uri"], f"local://{session['upload']['storage_path']}")
++        self.assertIn("method", session["upload"])
++        self.assertIn("url", session["upload"])
++        self.assertIn("headers", session["upload"])
++
++        create = route(
++            "POST",
++            "/jobs",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(
++                create_payload(
++                    source_uri=session["source_uri"],
++                    upload_session_id=session["upload_session_id"],
++                    filename=session["filename"],
++                    content_type=session["content_type"],
++                    duration_ms=session["duration_ms"],
++                    platform_ids=[],
++                )
++            ),
++        )
++        self.assertEqual(create.status.value, 201)
++        created = json.loads(create.body)
++        self.assertEqual(created["source"]["original_uri"], session["source_uri"])
++        self.assertEqual(created["source"]["source_id"], "upload-session-ios")
++
++        job = created
++        while job["state"] != ClipJobState.DELIVERED.value:
++            advanced = route(
++                "POST",
++                f"/jobs/{created['job_id']}/advance",
++                self.pipeline_factory,
++                AUTH_HEADERS,
++                self.settings,
++                body=json.dumps({"platform_ids": [], "platform_config_selection": "default"}),
++            )
++            self.assertEqual(advanced.status.value, 200)
++            job = json.loads(advanced.body)
++
++        result = route(
++            "GET",
++            f"/jobs/{created['job_id']}/result?owner_id=owner-browser",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++        )
++        self.assertEqual(result.status.value, 200)
++        payload = json.loads(result.body)
++        self.assertEqual(payload["job"]["job_id"], created["job_id"])
++        self.assertEqual(payload["delivery"]["clip_assets"][0]["download_url"], job["delivery"]["clip_assets"][0]["download_url"])
++        self.assertEqual(payload["delivery"]["full_text_output"]["summary"], job["delivery"]["full_text_output"]["summary"])
++
+     def test_unexpected_upload_session_failures_return_safe_payloads(self) -> None:
+         unsafe_token = "owner-upload-session-secret"
+         unsafe_upload_url = f"https://upload.test/raw.mp4?X-Goog-Signature={unsafe_token}"
