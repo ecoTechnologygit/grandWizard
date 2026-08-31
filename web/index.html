@@ -18,26 +18,26 @@
     <div class="console-shell">
       <header class="hero" aria-labelledby="page-title">
         <div class="hero__copy">
-          <p class="eyebrow">Private operator workspace</p>
+          <p class="eyebrow">Guided clipping cockpit</p>
           <h1 id="page-title">Grand Wizard</h1>
           <p>
-            A quiet cloud-first deck for selecting source footage, running one owner-scoped clip job, and reviewing post-ready delivery output without exposing credentials in the static app.
+            Start with a video, choose outputs, watch progress, then collect the finished clips and captions from one calm workspace.
           </p>
         </div>
         <div class="hero__status" aria-label="Operator status">
           <span class="status-dot"></span>
-          <span>Owner-only access</span>
+          <span>Ready when settings are saved</span>
         </div>
       </header>
 
       <nav class="view-nav" aria-label="Workspace views">
         <a class="view-nav__link" id="nav-current-job" href="#current-job" data-view-link="current-job" aria-current="page">
           <span>01</span>
-          <strong>Current job</strong>
+          <strong>Run job</strong>
         </a>
         <a class="view-nav__link" id="nav-previous-clips" href="#previous-clips" data-view-link="previous-clips">
           <span>02</span>
-          <strong>Previous clips</strong>
+          <strong>Results library</strong>
         </a>
         <a class="view-nav__link" id="nav-settings" href="#settings" data-view-link="settings">
           <span>03</span>
@@ -49,8 +49,8 @@
         <section class="workspace-view is-active" id="view-current-job" data-view-panel="current-job" aria-labelledby="current-title" tabindex="-1">
           <div class="view-heading">
             <div>
-              <p class="section-kicker">Current job</p>
-              <h2 id="current-title">Run one focused clip job</h2>
+              <p class="section-kicker">Step 1</p>
+              <h2 id="current-title">Create a clip package</h2>
             </div>
             <div class="job-id-card" aria-live="polite">
               <span>Active job id</span>
@@ -59,17 +59,17 @@
           </div>
 
           <div class="setup-prompt" id="current-setup-prompt" hidden>
-            <strong>Access setup needed.</strong>
-            <span>Save a backend URL, owner token, and owner id in Settings before running a private job.</span>
-            <a href="#settings">Open Settings</a>
+            <strong>Connect your backend first.</strong>
+            <span>Save the backend URL, owner token, and owner id once. Then return here and run the job.</span>
+            <a href="#settings">Go to Settings</a>
           </div>
 
           <div class="current-layout">
             <section class="panel panel--source" aria-labelledby="source-title">
               <div class="panel__header">
                 <div>
-                  <p class="section-kicker">Source</p>
-                  <h3 id="source-title">Video and platforms</h3>
+                  <p class="section-kicker">Source and outputs</p>
+                  <h3 id="source-title">Choose the video</h3>
                 </div>
                 <span class="metadata-pill" id="metadata-state">Waiting for file</span>
               </div>
@@ -77,8 +77,8 @@
                 <label class="drop-zone" for="video-file">
                   <input id="video-file" type="file" accept="video/*">
                   <span class="drop-zone__mark">⌁</span>
-                  <span class="drop-zone__title">Select video source</span>
-                  <span class="drop-zone__meta" id="file-summary">MP4, MOV, or another browser-readable video file</span>
+                  <span class="drop-zone__title">Drop or select a video</span>
+                  <span class="drop-zone__meta" id="file-summary">Browser-readable MP4, MOV, or similar source file</span>
                 </label>
 
                 <div class="field-grid">
@@ -93,19 +93,19 @@
                 </div>
 
                 <fieldset class="platform-fieldset">
-                  <legend>Platform output</legend>
+                  <legend>Caption platforms</legend>
                   <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
                   <label><input type="checkbox" name="platform" value="instagram_reels" checked> Instagram Reels</label>
                   <label><input type="checkbox" name="platform" value="youtube_shorts" checked> YouTube Shorts</label>
                 </fieldset>
 
                 <fieldset class="template-fieldset" id="caption-template-selection">
-                  <legend>Caption style templates</legend>
-                  <div id="job-template-list" class="template-selection-empty">Save access settings, then load or create caption templates in Settings.</div>
+                  <legend>Saved caption styles</legend>
+                  <div id="job-template-list" class="template-selection-empty">Optional. Save access settings, then load templates from Settings.</div>
                 </fieldset>
 
                 <button class="submit-button" type="submit">
-                  <span>Run cloud clipping job</span>
+                  <span>Start clipping</span>
                   <span aria-hidden="true">→</span>
                 </button>
               </form>
@@ -114,8 +114,8 @@
             <section class="panel panel--timeline" aria-labelledby="timeline-title">
               <div class="panel__header">
                 <div>
-                  <p class="section-kicker">Timeline</p>
-                  <h3 id="timeline-title">Live contract</h3>
+                  <p class="section-kicker">Step 2</p>
+                  <h3 id="timeline-title">Track progress</h3>
                 </div>
               </div>
               <ol class="run-steps" id="run-steps" aria-live="polite">
@@ -132,13 +132,13 @@
           <section class="panel panel--results" aria-labelledby="results-title">
             <div class="panel__header">
               <div>
-                <p class="section-kicker">Delivery</p>
-                <h3 id="results-title">Current output</h3>
+                <p class="section-kicker">Step 3</p>
+                <h3 id="results-title">Collect output</h3>
               </div>
             </div>
             <div id="results" class="empty-results">
-              <p>No job has run in this browser session yet.</p>
-              <p>Delivered cards will pair each clip download with its matching description and platform captions.</p>
+              <p>No job has run yet.</p>
+              <p>Finished clips, transcript metadata, and captions will appear here together.</p>
             </div>
           </section>
         </section>
@@ -146,16 +146,16 @@
         <section class="workspace-view" id="view-previous-clips" data-view-panel="previous-clips" aria-labelledby="previous-title" tabindex="-1" hidden>
           <div class="view-heading">
             <div>
-              <p class="section-kicker">Previous clips</p>
-              <h2 id="previous-title">Owner-scoped delivered library</h2>
+              <p class="section-kicker">Past work</p>
+              <h2 id="previous-title">Finished clip packages</h2>
             </div>
             <button class="ghost-button" type="button" id="load-library">Load delivered jobs</button>
           </div>
 
           <div class="setup-prompt" id="library-setup-prompt" hidden>
-            <strong>Private library locked.</strong>
+            <strong>Library needs access settings.</strong>
             <span>Save access details in Settings before loading delivered jobs for this owner id.</span>
-            <a href="#settings">Open Settings</a>
+            <a href="#settings">Go to Settings</a>
           </div>
 
           <div class="library-layout">
@@ -189,8 +189,8 @@
         <section class="workspace-view" id="view-settings" data-view-panel="settings" aria-labelledby="settings-title" tabindex="-1" hidden>
           <div class="view-heading">
             <div>
-              <p class="section-kicker">Settings</p>
-              <h2 id="settings-title">Local access setup</h2>
+              <p class="section-kicker">Connection</p>
+              <h2 id="settings-title">Backend and templates</h2>
             </div>
             <span class="metadata-pill" id="settings-state" aria-live="polite">Stored locally</span>
           </div>
@@ -198,8 +198,8 @@
           <section class="panel panel--settings" aria-labelledby="access-title">
             <div class="panel__header">
               <div>
-                <p class="section-kicker">Access</p>
-                <h3 id="access-title">Backend channel and owner pass</h3>
+                <p class="section-kicker">Required once</p>
+                <h3 id="access-title">Backend access</h3>
               </div>
               <div class="settings-actions">
                 <button class="ghost-button" type="button" id="clear-settings">Clear local settings</button>
@@ -226,8 +226,8 @@
           <section class="panel panel--settings panel--templates" aria-labelledby="caption-templates-title">
             <div class="panel__header">
               <div>
-                <p class="section-kicker">Caption templates</p>
-                <h3 id="caption-templates-title">Persisted caption styles</h3>
+                <p class="section-kicker">Reusable captions</p>
+                <h3 id="caption-templates-title">Saved caption styles</h3>
               </div>
               <div class="settings-actions">
                 <button class="ghost-button" type="button" id="load-caption-templates">Load templates</button>
