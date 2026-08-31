@@ -1,0 +1,445 @@
+8498a04 T18: harden firebase source reuse
+d1796ff T18: reuse Firebase source materializations
+
+diff --git a/.omp/line/runs/T18/decision.md b/.omp/line/runs/T18/decision.md
+new file mode 100644
+index 0000000..9f3ec77
+--- /dev/null
++++ b/.omp/line/runs/T18/decision.md
+@@ -0,0 +1,12 @@
++# T18 decision
++
++Implemented source reuse at the Firebase Storage source-loader boundary instead of adding a scheduler, browser workflow, global cache, or media-processor-specific shortcut.
++
++The loader is already the one production component shared by ffmpeg audio extraction and clip rendering inside a constructed backend pipeline. Keeping the optimization there makes reuse naturally scoped to one backend-owned run/lease: a pipeline/runtime instance has one loader instance, and the in-memory entry is keyed by job id, owner id, source id, bucket, and blob path. New pipeline instances do not trust leftover temp files as a durable cache.
++
++Each materialization now writes and validates a sidecar containing source identity metadata plus local size and SHA-256. Firebase generation is captured as the authoritative freshness key when the blob exposes it, so metadata-only changes such as `etag`, `updated`, or custom metadata do not force a duplicate download for the same job/source generation. When generation is unavailable, the fallback identity uses only intrinsic size/checksum-style fields (`size`, `crc32c`, `md5_hash`). Reuse is rejected if the cached source identity changes, if the local file or sidecar is missing, if the local file is empty, or if the local bytes do not match the recorded checksum even when size and mtime still match.
++
++Rejected alternatives:
++- A global temp cache shared across invocations: unclear lifetime/cleanup and risks cross-owner reuse.
++- Passing raw paths through every pipeline stage: wider contract churn while the existing loader seam already governs source authorization and materialization.
++- Browser/request-level coordination: out of scope and explicitly sequenced after backend-owned job execution work.
+diff --git a/.omp/line/runs/T18/handoff.md b/.omp/line/runs/T18/handoff.md
+new file mode 100644
+index 0000000..040e654
+--- /dev/null
++++ b/.omp/line/runs/T18/handoff.md
+@@ -0,0 +1,9 @@
++# T18 handoff
++
++- Production Firebase source reuse is scoped to a `FirebaseStorageMediaSourceLoader` instance, not a durable temp cache.
++- The cache key is job id + owner id + source id + bucket/blob; source temp paths also include owner id.
++- The `.source.json` sidecar records identity, Firebase generation or fallback freshness, local size, and local SHA-256.
++- With Firebase generation present, generation is the only freshness key; fallback freshness intentionally ignores mutable `etag`, `updated`, and custom metadata.
++- Missing, empty, sidecar-mismatched, generation/fallback-freshness-changed, or checksum-mismatched local source files force a fresh Storage download, even if size and mtime still match.
++- `FfmpegMediaProcessor` still calls `load_source` at extraction/render boundaries; timestamp/range behavior is unchanged.
++- Do not extend this into browser multi-request execution without the backend worker lease/scheduler task.
+diff --git a/.omp/line/runs/T18/plan.md b/.omp/line/runs/T18/plan.md
+new file mode 100644
+index 0000000..97fe9a1
+--- /dev/null
++++ b/.omp/line/runs/T18/plan.md
+@@ -0,0 +1,14 @@
++# T18 plan
++
++## Rework approach
++- Fix `_source_identity` so Firebase `generation` is authoritative: when present, do not include mutable freshness fields in the identity. When generation is absent, keep only size/checksum-style fallback fields.
++- Fix `_materialization_is_valid` so sidecar metadata and recorded SHA-256 always guard reuse; a matching mtime is not enough to skip byte validation.
++- Add deterministic production-media tests for generation-authoritative reuse across metadata-only changes and same-size stale local bytes with restored mtime.
++
++## Files expected to touch
++- grand_wizard_backend/adapters.py
++- tests/test_production_media_pipeline.py
++- .omp/line/runs/T18/{plan.md,decision.md,handoff.md}
++
++## Focused test plan
++- Run only `tests/test_production_media_pipeline.py` tests covering Firebase source materialization/reuse/refresh.
+diff --git a/grand_wizard_backend/adapters.py b/grand_wizard_backend/adapters.py
+index 43c477d..43c92ef 100644
+--- a/grand_wizard_backend/adapters.py
++++ b/grand_wizard_backend/adapters.py
+@@ -415,38 +415,178 @@ class LocalMediaSourceLoader:
+         return LoadedMediaSource(source=request.source, local_path=path)
+ 
+ 
++def _metadata_value(value: Any) -> str | None:
++    if value is None:
++        return None
++    text = str(value).strip()
++    return text or None
++
++
++def _file_sha256(path: Path) -> str:
++    digest = hashlib.sha256()
++    with path.open("rb") as file_obj:
++        for chunk in iter(lambda: file_obj.read(1024 * 1024), b""):
++            digest.update(chunk)
++    return digest.hexdigest()
++
++
++@dataclass(frozen=True, slots=True)
++class _FirebaseSourceIdentity:
++    job_id: str
++    owner_id: str
++    source_id: str
++    bucket_name: str
++    blob_name: str
++    generation: str | None
++    freshness: str | None
++
++    def to_json(self) -> dict[str, str | None]:
++        return {
++            "job_id": self.job_id,
++            "owner_id": self.owner_id,
++            "source_id": self.source_id,
++            "bucket_name": self.bucket_name,
++            "blob_name": self.blob_name,
++            "generation": self.generation,
++            "freshness": self.freshness,
++        }
++
++
++@dataclass(frozen=True, slots=True)
++class _MaterializedFirebaseSource:
++    local_path: str
++    metadata_path: str
++    identity: _FirebaseSourceIdentity
++    local_size: int
++    local_sha256: str
++
++    def to_json(self) -> dict[str, object]:
++        return {
++            "identity": self.identity.to_json(),
++            "local_size": self.local_size,
++            "local_sha256": self.local_sha256,
++        }
++
++
+ class FirebaseStorageMediaSourceLoader:
+-    """Validate owner-scoped Storage source URIs and materialize them under temp."""
++    """Validate and run-scope materialize Firebase Storage sources under temp."""
+ 
+     def __init__(self, storage_bucket: Any, configured_bucket: str, temp_dir: str | None = None) -> None:
+         self._storage_bucket = storage_bucket
+         self._configured_bucket = configured_bucket.strip()
+         self._temp_dir = Path(temp_dir or tempfile.gettempdir())
+-        self._loaded_paths: dict[tuple[str, str], str] = {}
++        self._loaded_sources: dict[tuple[str, str, str, str, str], _MaterializedFirebaseSource] = {}
+         self._load_lock = Lock()
+ 
+     def load_source(self, request: MediaSourceLoadRequest) -> LoadedMediaSource:
+         bucket_name, blob_name = self._validated_blob_name(request)
+-        cache_key = (request.job_id.value, bucket_name, blob_name)
++        blob = self._storage_bucket.blob(blob_name)
++        self._refresh_blob_metadata(blob)
++        identity = self._source_identity(request, bucket_name, blob_name, blob)
++        cache_key = (identity.job_id, identity.owner_id, identity.source_id, identity.bucket_name, identity.blob_name)
+         with self._load_lock:
+-            cached = self._loaded_paths.get(cache_key)
+-            if cached and Path(cached).is_file():
+-                return LoadedMediaSource(source=request.source, local_path=cached)
+-
+-            source_dir = self._temp_dir / "grand-wizard" / request.job_id.value / "source"
+-            source_dir.mkdir(parents=True, exist_ok=True)
+-            local_path = source_dir / _safe_filename(request.source.filename)
+-            partial_path = local_path.with_name(f".{local_path.name}.part")
+-            blob = self._storage_bucket.blob(blob_name)
+-            download = getattr(blob, "download_to_filename", None)
+-            if not callable(download):
+-                raise ValueError("Firebase Storage blob does not support source downloads")
+-            download(str(partial_path))
+-            if not partial_path.is_file() or partial_path.stat().st_size <= 0:
+-                raise ValueError("downloaded source video is empty")
+-            partial_path.replace(local_path)
+-            self._loaded_paths[cache_key] = str(local_path)
+-            return LoadedMediaSource(source=request.source, local_path=str(local_path))
++            cached = self._loaded_sources.get(cache_key)
++            if cached is not None and self._materialization_is_valid(cached, identity):
++                return LoadedMediaSource(source=request.source, local_path=cached.local_path)
++
++            materialized = self._materialize_source(request, blob, identity)
++            self._loaded_sources[cache_key] = materialized
++            return LoadedMediaSource(source=request.source, local_path=materialized.local_path)
++
++    def _materialize_source(
++        self,
++        request: MediaSourceLoadRequest,
++        blob: Any,
++        identity: _FirebaseSourceIdentity,
++    ) -> _MaterializedFirebaseSource:
++        source_dir = (
++            self._temp_dir
++            / "grand-wizard"
++            / _safe_path_segment(request.owner_id, "owner")
++            / request.job_id.value
++            / "source"
++        )
++        source_dir.mkdir(parents=True, exist_ok=True)
++        local_path = source_dir / _safe_filename(request.source.filename)
++        partial_path = local_path.with_name(f".{local_path.name}.part")
++        metadata_path = local_path.with_name(f"{local_path.name}.source.json")
++        partial_metadata_path = metadata_path.with_name(f".{metadata_path.name}.part")
++
++        download = getattr(blob, "download_to_filename", None)
++        if not callable(download):
++            raise ValueError("Firebase Storage blob does not support source downloads")
++        download(str(partial_path))
++        if not partial_path.is_file() or partial_path.stat().st_size <= 0:
++            raise ValueError("downloaded source video is empty")
++
++        local_sha256 = _file_sha256(partial_path)
++        partial_path.replace(local_path)
++        stat = local_path.stat()
++        materialized = _MaterializedFirebaseSource(
++            local_path=str(local_path),
++            metadata_path=str(metadata_path),
++            identity=identity,
++            local_size=stat.st_size,
++            local_sha256=local_sha256,
++        )
++        partial_metadata_path.write_text(json.dumps(materialized.to_json(), sort_keys=True), encoding="utf-8")
++        partial_metadata_path.replace(metadata_path)
++        return materialized
++
++    def _materialization_is_valid(
++        self,
++        materialized: _MaterializedFirebaseSource,
++        identity: _FirebaseSourceIdentity,
++    ) -> bool:
++        if materialized.identity != identity:
++            return False
++        local_path = Path(materialized.local_path)
++        metadata_path = Path(materialized.metadata_path)
++        if not local_path.is_file() or not metadata_path.is_file():
++            return False
++        stat = local_path.stat()
++        if stat.st_size <= 0 or stat.st_size != materialized.local_size:
++            return False
++        try:
++            stored_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
++        except (OSError, json.JSONDecodeError):
++            return False
++        if stored_metadata != materialized.to_json():
++            return False
++        return _file_sha256(local_path) == materialized.local_sha256
++
++    def _source_identity(
++        self,
++        request: MediaSourceLoadRequest,
++        bucket_name: str,
++        blob_name: str,
++        blob: Any,
++    ) -> _FirebaseSourceIdentity:
++        generation = _metadata_value(getattr(blob, "generation", None))
++        return _FirebaseSourceIdentity(
++            job_id=request.job_id.value,
++            owner_id=request.owner_id,
++            source_id=request.source.source_id.value,
++            bucket_name=bucket_name,
++            blob_name=blob_name,
++            generation=generation,
++            freshness=None if generation is not None else self._blob_freshness_signal(blob),
++        )
++
++    @staticmethod
++    def _refresh_blob_metadata(blob: Any) -> None:
++        reload = getattr(blob, "reload", None)
++        if callable(reload):
++            reload()
++
++    @staticmethod
++    def _blob_freshness_signal(blob: Any) -> str | None:
++        fields: list[str] = []
++        for name in ("size", "crc32c", "md5_hash"):
++            value = _metadata_value(getattr(blob, name, None))
++            if value is not None:
++                fields.append(f"{name}={value}")
++        return "|".join(fields) if fields else None
+ 
+     def _validated_blob_name(self, request: MediaSourceLoadRequest) -> tuple[str, str]:
+         source = request.source
+diff --git a/tests/test_production_media_pipeline.py b/tests/test_production_media_pipeline.py
+index b353f4f..a00d05c 100644
+--- a/tests/test_production_media_pipeline.py
++++ b/tests/test_production_media_pipeline.py
+@@ -78,8 +78,160 @@ class FirebaseProductionStorageTests(unittest.TestCase):
+ 
+             self.assertEqual(Path(loaded.local_path).read_bytes(), b"video-source")
+             self.assertTrue(str(loaded.local_path).startswith(temp_dir))
++            metadata = json.loads(Path(f"{loaded.local_path}.source.json").read_text())
++            self.assertEqual(metadata["identity"]["job_id"], clip_job_id().value)
++            self.assertEqual(metadata["identity"]["owner_id"], "owner-browser")
++            self.assertEqual(metadata["identity"]["bucket_name"], "grand-wizard-test.appspot.com")
++            self.assertEqual(metadata["identity"]["blob_name"], "uploads/owner-browser/session/raw-gameplay.mp4")
++            self.assertEqual(metadata["identity"]["generation"], "1")
+             self.assertEqual(bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"].downloads, 1)
+ 
++    def test_generation_identity_ignores_metadata_only_freshness_changes(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            bucket = RecordingBucket("grand-wizard-test.appspot.com")
++            source_blob = RecordingBlob(data=b"video-source", generation="source-generation-01")
++            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = source_blob
++            loader = FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir)
++            request = MediaSourceLoadRequest(
++                job_id=clip_job_id(),
++                owner_id="owner-browser",
++                source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4"),
++            )
++
++            loaded = loader.load_source(request)
++            metadata = json.loads(Path(f"{loaded.local_path}.source.json").read_text())
++            self.assertEqual(metadata["identity"]["generation"], "source-generation-01")
++            self.assertIsNone(metadata["identity"]["freshness"])
++
++            source_blob.etag = "metadata-only-etag"
++            source_blob.updated = "metadata-only-update"
++            source_blob.metadata = {"checksum": "metadata-only-checksum"}
++
++            reused = loader.load_source(request)
++
++            self.assertEqual(reused.local_path, loaded.local_path)
++            self.assertEqual(Path(reused.local_path).read_bytes(), b"video-source")
++            self.assertEqual(source_blob.downloads, 1)
++
++    def test_ffmpeg_extraction_and_render_reuse_one_verified_firebase_source(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            bucket = RecordingBucket("grand-wizard-test.appspot.com")
++            source_blob = RecordingBlob(data=b"video-source", generation="source-generation-01")
++            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = source_blob
++            runner = RecordingFfmpegRunner()
++            processor = FfmpegMediaProcessor(
++                LocalAssetStore(),
++                FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir),
++                temp_dir=temp_dir,
++                ffmpeg_executable="ffmpeg-test",
++                runner=runner,
++                probe_runner=RecordingClipProbe(duration_ms=4_000),
++            )
++            source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4")
++
++            processor.extract_audio(
++                AudioExtractionRequest(job_id=clip_job_id(), owner_id="owner-browser", source=source, batch_duration_ms=30_000)
++            )
++            processor.render_clip(
++                ClipRenderRequest(
++                    job_id=clip_job_id(),
++                    owner_id="owner-browser",
++                    source=source,
++                    highlight=HighlightRange(
++                        highlight_id=HighlightId("highlight-01"),
++                        source_range=TimestampRange(1_000, 5_000),
++                        title="Hook",
++                        reason="Strong standalone moment",
++                        source_segment_ids=(TranscriptSegmentId("seg-01"),),
++                    ),
++                )
++            )
++
++            self.assertEqual(source_blob.downloads, 1)
++            audio_source_path = runner.commands[0][runner.commands[0].index("-i") + 1]
++            clip_source_path = runner.commands[1][runner.commands[1].index("-i") + 1]
++            self.assertEqual(audio_source_path, clip_source_path)
++            self.assertEqual(Path(audio_source_path).read_bytes(), b"video-source")
++
++    def test_loader_refreshes_same_size_stale_source_with_restored_mtime(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            bucket = RecordingBucket("grand-wizard-test.appspot.com")
++            source_blob = RecordingBlob(data=b"source", generation="source-generation-01")
++            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = source_blob
++            loader = FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir)
++            request = MediaSourceLoadRequest(
++                job_id=clip_job_id(),
++                owner_id="owner-browser",
++                source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4"),
++            )
++
++            loaded = loader.load_source(request)
++            materialized_path = Path(loaded.local_path)
++            original_stat = materialized_path.stat()
++            materialized_path.write_bytes(b"staled")
++            os.utime(materialized_path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
++
++            refreshed = loader.load_source(request)
++
++            self.assertEqual(refreshed.local_path, loaded.local_path)
++            self.assertEqual(materialized_path.read_bytes(), b"source")
++            self.assertEqual(source_blob.downloads, 2)
++
++    def test_loader_refreshes_missing_empty_or_stale_materialized_source_before_reuse(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            bucket = RecordingBucket("grand-wizard-test.appspot.com")
++            source_blob = RecordingBlob(data=b"source", generation=None)
++            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = source_blob
++            loader = FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir)
++            request = MediaSourceLoadRequest(
++                job_id=clip_job_id(),
++                owner_id="owner-browser",
++                source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4"),
++            )
++
++            loaded = loader.load_source(request)
++            materialized_path = Path(loaded.local_path)
++            metadata = json.loads(Path(f"{loaded.local_path}.source.json").read_text())
++            self.assertIsNone(metadata["identity"]["generation"])
++            self.assertIn("size=6", metadata["identity"]["freshness"])
++            self.assertEqual(source_blob.downloads, 1)
++
++            materialized_path.unlink()
++            source_blob.data = b"fresh"
++            self.assertEqual(Path(loader.load_source(request).local_path).read_bytes(), b"fresh")
++            self.assertEqual(source_blob.downloads, 2)
++
++            materialized_path.write_bytes(b"")
++            self.assertEqual(Path(loader.load_source(request).local_path).read_bytes(), b"fresh")
++            self.assertEqual(source_blob.downloads, 3)
++
++            materialized_path.write_bytes(b"stale")
++            os.utime(materialized_path, (1, 1))
++            self.assertEqual(Path(loader.load_source(request).local_path).read_bytes(), b"fresh")
++            self.assertEqual(source_blob.downloads, 4)
++
++    def test_loader_refreshes_when_firebase_generation_changes(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            bucket = RecordingBucket("grand-wizard-test.appspot.com")
++            source_blob = RecordingBlob(data=b"first-generation", generation="1")
++            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = source_blob
++            loader = FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir)
++            request = MediaSourceLoadRequest(
++                job_id=clip_job_id(),
++                owner_id="owner-browser",
++                source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4"),
++            )
++
++            loaded = loader.load_source(request)
++            self.assertEqual(Path(loaded.local_path).read_bytes(), b"first-generation")
++            source_blob.data = b"second-generation"
++            source_blob.generation = "2"
++
++            refreshed = loader.load_source(request)
++
++            self.assertEqual(Path(refreshed.local_path).read_bytes(), b"second-generation")
++            self.assertEqual(source_blob.downloads, 2)
++
+ 
+     def test_firebase_assets_include_signed_download_urls(self) -> None:
+         bucket = RecordingBucket("grand-wizard-test.appspot.com")
+@@ -805,12 +957,18 @@ class RecordingBucket:
+ 
+ 
+ class RecordingBlob:
+-    def __init__(self, data: bytes = b"") -> None:
++    def __init__(self, data: bytes = b"", *, generation: str | None = "1") -> None:
+         self.data = data
+         self.downloads = 0
+         self.name = ""
+         self.metadata = {}
+         self.content_type = ""
++        self.generation = generation
++        self.crc32c = "recording-crc32c"
++
++    @property
++    def size(self) -> int:
++        return len(self.data)
+ 
+     def generate_signed_url(self, *, version: str, expiration, method: str) -> str:
+         if version != "v4" or method != "GET":
