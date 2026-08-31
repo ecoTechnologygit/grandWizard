@@ -5,7 +5,7 @@ import json
 import subprocess
 from threading import Lock
 import tempfile
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import quote
@@ -16,6 +16,7 @@ from .domain import (
     AudioBatch,
     ClipJob,
     ClipJobId,
+    ClipTimingVerification,
     ClipJobState,
     DeliveryManifest,
     FullTextOutputArtifact,
@@ -56,6 +57,23 @@ from .ports import (
 )
 from .identifiers import OpaqueIdGenerator, generated_id
 from .serialization import to_primitive
+
+
+CLIP_TIMING_TOLERANCE_MS = 40
+
+
+@dataclass(frozen=True, slots=True)
+class _StreamTimingProbe:
+    start_ms: float
+    end_ms: float
+
+    @property
+    def duration_ms(self) -> float:
+        return self.end_ms - self.start_ms
+
+
+class _MissingProbeStream(ValueError):
+    pass
 
 
 class LocalJobStateStore:
@@ -454,6 +472,7 @@ class FfmpegMediaProcessor:
         temp_dir: str | None = None,
         ffmpeg_executable: str = "ffmpeg",
         runner: Callable[[tuple[str, ...]], None] | None = None,
+        probe_runner: Callable[[tuple[str, ...]], str] | None = None,
         audio_sample_rate_hz: int = 16_000,
     ) -> None:
         self._asset_store = asset_store
@@ -461,6 +480,7 @@ class FfmpegMediaProcessor:
         self._temp_dir = Path(temp_dir or tempfile.gettempdir())
         self._ffmpeg_executable = ffmpeg_executable
         self._runner = runner or self._run_ffmpeg
+        self._probe_runner = probe_runner or self._run_ffmpeg_probe
         self._audio_sample_rate_hz = audio_sample_rate_hz
         self._rendered_paths: dict[MediaAssetId, str] = {}
         self._rendered_paths_lock = Lock()
@@ -521,24 +541,37 @@ class FfmpegMediaProcessor:
         args = (
             self._ffmpeg_executable,
             "-y",
+            "-i",
+            loaded.local_path,
             "-ss",
             _seconds(source_range.start_ms),
             "-t",
             _seconds(source_range.duration_ms),
-            "-i",
-            loaded.local_path,
             "-map",
             "0:v:0?",
             "-map",
             "0:a:0?",
-            "-c",
-            "copy",
+            "-vf",
+            "setpts=PTS-STARTPTS",
+            "-af",
+            "asetpts=PTS-STARTPTS",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-c:a",
+            "aac",
             "-movflags",
             "+faststart",
             str(output_path),
         )
         self._runner(args)
         _require_non_empty_file(output_path, "rendered clip")
+        timing_verification = self._verify_clip_timing(output_path, source_range)
         uri = self._asset_store.put_file(asset_id, "video/mp4", str(output_path))
         download_url = _asset_download_url(self._asset_store, uri)
         with self._rendered_paths_lock:
@@ -554,6 +587,7 @@ class FfmpegMediaProcessor:
             video_codec="source",
             download_url=download_url,
             audio_codec="source",
+            timing_verification=timing_verification,
         )
 
     def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
@@ -614,6 +648,143 @@ class FfmpegMediaProcessor:
     @staticmethod
     def _run_ffmpeg(args: tuple[str, ...]) -> None:
         subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    @staticmethod
+    def _run_ffmpeg_probe(args: tuple[str, ...]) -> str:
+        try:
+            result = subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        except subprocess.CalledProcessError as exc:
+            stderr = exc.stderr or ""
+            if "matches no streams" in stderr:
+                raise _MissingProbeStream(stderr.strip()) from exc
+            message = stderr.strip() or "ffmpeg probe command failed"
+            raise ValueError(f"rendered clip timing probe failed: {message}") from exc
+        return result.stdout
+
+    def _verify_clip_timing(self, output_path: Path, source_range: TimestampRange) -> ClipTimingVerification:
+        video_timing = self._probe_stream_timing(output_path, "0:v:0", "video")
+        audio_timing = self._probe_stream_timing(output_path, "0:a:0", "audio")
+        timings = tuple(timing for timing in (video_timing, audio_timing) if timing is not None)
+        if not timings:
+            raise ValueError("rendered clip timing verification failed: output contains no audio or video streams")
+
+        requested_duration_ms = source_range.duration_ms
+        measured_duration_ms = max(timing.end_ms for timing in timings) - min(timing.start_ms for timing in timings)
+        duration_offset_ms = measured_duration_ms - requested_duration_ms
+        video_start_offset_ms = video_timing.start_ms if video_timing is not None else None
+        video_end_offset_ms = video_timing.end_ms - requested_duration_ms if video_timing is not None else None
+        audio_start_offset_ms = audio_timing.start_ms if audio_timing is not None else None
+        audio_end_offset_ms = audio_timing.end_ms - requested_duration_ms if audio_timing is not None else None
+        max_audio_video_boundary_skew_ms = (
+            max(abs(video_timing.start_ms - audio_timing.start_ms), abs(video_timing.end_ms - audio_timing.end_ms))
+            if video_timing is not None and audio_timing is not None
+            else None
+        )
+        stream_duration_mismatch_ms = (
+            abs(video_timing.duration_ms - audio_timing.duration_ms)
+            if video_timing is not None and audio_timing is not None
+            else None
+        )
+        verification = ClipTimingVerification(
+            measured_duration_ms=measured_duration_ms,
+            duration_offset_ms=duration_offset_ms,
+            video_start_offset_ms=video_start_offset_ms,
+            video_end_offset_ms=video_end_offset_ms,
+            audio_start_offset_ms=audio_start_offset_ms,
+            audio_end_offset_ms=audio_end_offset_ms,
+            max_audio_video_boundary_skew_ms=max_audio_video_boundary_skew_ms,
+            stream_duration_mismatch_ms=stream_duration_mismatch_ms,
+            tolerance_ms=CLIP_TIMING_TOLERANCE_MS,
+            verified=True,
+        )
+        violations: list[str] = []
+        for label, signed_value in (
+            ("duration offset", duration_offset_ms),
+            ("video start offset", video_start_offset_ms),
+            ("video end offset", video_end_offset_ms),
+            ("audio start offset", audio_start_offset_ms),
+            ("audio end offset", audio_end_offset_ms),
+        ):
+            if signed_value is not None and abs(signed_value) > CLIP_TIMING_TOLERANCE_MS:
+                violations.append(f"{label} {signed_value:+.3f} ms exceeds ±{CLIP_TIMING_TOLERANCE_MS} ms")
+        for label, unsigned_value in (
+            ("maximum audio/video boundary skew", max_audio_video_boundary_skew_ms),
+            ("audio/video stream-duration mismatch", stream_duration_mismatch_ms),
+        ):
+            if unsigned_value is not None and unsigned_value > CLIP_TIMING_TOLERANCE_MS:
+                violations.append(f"{label} {unsigned_value:.3f} ms exceeds {CLIP_TIMING_TOLERANCE_MS} ms")
+        if violations:
+            raise ValueError("rendered clip timing verification failed: " + "; ".join(violations))
+        return verification
+
+    def _probe_stream_timing(self, output_path: Path, stream_specifier: str, label: str) -> _StreamTimingProbe | None:
+        args = (
+            self._ffmpeg_executable,
+            "-v",
+            "error",
+            "-i",
+            str(output_path),
+            "-map",
+            stream_specifier,
+            "-f",
+            "framehash",
+            "-",
+        )
+        try:
+            framehash_output = self._probe_runner(args)
+        except _MissingProbeStream:
+            return None
+        except Exception as exc:
+            raise ValueError(f"rendered clip timing probe failed for {label} stream") from exc
+        return _parse_framehash_timing(framehash_output, label)
+
+def _parse_framehash_timing(framehash_output: str | bytes, label: str) -> _StreamTimingProbe:
+    text = framehash_output.decode("utf-8") if isinstance(framehash_output, bytes) else framehash_output
+    timebase: tuple[int, int] | None = None
+    first_pts: int | None = None
+    last_end_pts: int | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#tb "):
+            _, _, fraction = line.partition(":")
+            numerator_text, separator, denominator_text = fraction.strip().partition("/")
+            if not separator:
+                raise ValueError(f"rendered clip timing probe malformed for {label} stream: bad time base")
+            try:
+                numerator = int(numerator_text)
+                denominator = int(denominator_text)
+            except ValueError as exc:
+                raise ValueError(f"rendered clip timing probe malformed for {label} stream: bad time base") from exc
+            if denominator <= 0:
+                raise ValueError(f"rendered clip timing probe malformed for {label} stream: bad time base")
+            timebase = (numerator, denominator)
+            continue
+        if line.startswith("#"):
+            continue
+        fields = [field.strip() for field in line.split(",")]
+        if len(fields) < 4:
+            raise ValueError(f"rendered clip timing probe malformed for {label} stream: frame row is incomplete")
+        try:
+            pts = int(fields[2])
+            duration = int(fields[3])
+        except ValueError as exc:
+            raise ValueError(f"rendered clip timing probe malformed for {label} stream: frame row is not numeric") from exc
+        if duration <= 0:
+            raise ValueError(f"rendered clip timing probe malformed for {label} stream: non-positive frame duration")
+        if first_pts is None:
+            first_pts = pts
+        last_end_pts = pts + duration
+    if timebase is None:
+        raise ValueError(f"rendered clip timing probe malformed for {label} stream: missing time base")
+    if first_pts is None or last_end_pts is None:
+        raise ValueError(f"rendered clip timing probe malformed for {label} stream: no decoded frames")
+    numerator, denominator = timebase
+    return _StreamTimingProbe(
+        start_ms=first_pts * numerator * 1000 / denominator,
+        end_ms=last_end_pts * numerator * 1000 / denominator,
+    )
 
 
 # Whisper timestamps are expected to be batch-relative, but real responses can

@@ -911,6 +911,7 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
             openai_client=openai_client,
             ffmpeg_executable="ffmpeg-test",
             ffmpeg_runner=recording_ffmpeg_runner,
+            ffmpeg_probe_runner=recording_ffmpeg_probe_runner,
         )
 
         job = pipeline.run(
@@ -1337,6 +1338,20 @@ class RecordingProductionResponses:
 def recording_ffmpeg_runner(args: tuple[str, ...]) -> None:
     with open(args[-1], "wb") as file_obj:
         file_obj.write(f"ffmpeg:{' '.join(args)}".encode())
+
+
+def recording_ffmpeg_probe_runner(args: tuple[str, ...]) -> str:
+    stream_specifier = args[args.index("-map") + 1]
+    if stream_specifier not in ("0:v:0", "0:a:0"):
+        raise AssertionError(f"unexpected stream probe {stream_specifier}")
+    return (
+        "#format: frame checksums\n"
+        "#version: 2\n"
+        "#hash: SHA256\n"
+        "#tb 0: 1/1000\n"
+        "#stream#, dts,        pts, duration,     size, hash\n"
+        "0,          0,          0,     2000,     1, abc\n"
+    )
 
 
 if __name__ == "__main__":

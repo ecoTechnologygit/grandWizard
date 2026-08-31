@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import os
 import json
+import subprocess
+from array import array
 import tempfile
 import unittest
 from pathlib import Path
 
 from grand_wizard_backend.adapters import (
+    CLIP_TIMING_TOLERANCE_MS,
     FirebaseAssetStore,
     FirebaseStorageMediaSourceLoader,
     FfmpegMediaProcessor,
@@ -17,12 +21,20 @@ from grand_wizard_backend.adapters import (
 )
 from grand_wizard_backend.domain import (
     AudioBatch,
+    ClipJob,
+    ClipJobState,
+    DeliveryManifest,
+    FullTextOutputArtifact,
+    HighlightTextOutputArtifact,
+    JobStateEvent,
     HighlightId,
     HighlightRange,
     MediaAssetId,
     MediaSource,
     MediaSourceId,
     PlatformId,
+    PlatformHighlightText,
+    WORKFLOW_STATES,
     PlatformTextConfig,
     TimestampRange,
     TranscriptSegment,
@@ -30,6 +42,7 @@ from grand_wizard_backend.domain import (
 )
 from grand_wizard_backend.http_api import route
 from grand_wizard_backend.pipeline import RuntimeConfigurationError, build_runtime_pipeline
+from grand_wizard_backend.serialization import decode_clip_job, to_primitive
 from grand_wizard_backend.ports import (
     AttachNarrationRequest,
     AudioExtractionRequest,
@@ -112,6 +125,7 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
                 temp_dir=temp_dir,
                 ffmpeg_executable="ffmpeg-test",
                 runner=runner,
+                probe_runner=RecordingClipProbe(duration_ms=5_000),
             )
             source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4", duration_ms=65_000)
 
@@ -150,11 +164,17 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
             self.assertEqual(clip.source_range, highlight.source_range)
             self.assertEqual(clip.video_codec, "source")
             self.assertEqual(clip.audio_codec, "source")
+            self.assertIsNotNone(clip.timing_verification)
+            self.assertTrue(clip.timing_verification.verified)
+            self.assertEqual(clip.timing_verification.tolerance_ms, CLIP_TIMING_TOLERANCE_MS)
             self.assertEqual(narrated.source_range, highlight.source_range)
             self.assertEqual(narrated.narration_asset_id, MediaAssetId("narration-01"))
             self.assertIn("-ss", runner.commands[0])
-            self.assertIn("10.000", runner.commands[3])
-            self.assertIn("copy", runner.commands[3])
+            render_args = runner.commands[3]
+            self.assertLess(render_args.index("-i"), render_args.index("-ss"))
+            self.assertIn("libx264", render_args)
+            self.assertIn("aac", render_args)
+            self.assertNotIn("copy", render_args)
 
     def test_temp_media_filenames_stay_safe_for_long_job_ids(self) -> None:
         from grand_wizard_backend.domain import ClipJobId
@@ -170,6 +190,7 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
                 temp_dir=temp_dir,
                 ffmpeg_executable="ffmpeg-test",
                 runner=runner,
+                probe_runner=RecordingClipProbe(duration_ms=1_000),
             )
             long_job_id = ClipJobId("job-" + "long-" * 35)
             source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4", duration_ms=1_000)
@@ -231,6 +252,179 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
                 processor.render_clip(
                     ClipRenderRequest(job_id=clip_job_id(), owner_id="owner-browser", source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=65_000), highlight=highlight)
                 )
+
+    def test_render_fails_closed_when_probe_reports_keyframe_sized_snap(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "source.mp4"
+            source_path.write_bytes(b"source")
+            highlight = HighlightRange(
+                highlight_id=HighlightId("highlight-01"),
+                source_range=TimestampRange(2_350, 6_650),
+                title="Bad snap",
+                reason="Would start on an earlier keyframe",
+                source_segment_ids=(TranscriptSegmentId("seg-01"),),
+            )
+            asset_store = LocalAssetStore()
+            processor = FfmpegMediaProcessor(
+                asset_store,
+                StaticMediaSourceLoader(str(source_path)),
+                temp_dir=temp_dir,
+                ffmpeg_executable="ffmpeg-test",
+                runner=RecordingFfmpegRunner(),
+                probe_runner=RecordingClipProbe(duration_ms=4_300, video_start_ms=-350.0),
+            )
+
+            with self.assertRaisesRegex(ValueError, "timing verification failed"):
+                processor.render_clip(
+                    ClipRenderRequest(
+                        job_id=clip_job_id(),
+                        owner_id="owner-browser",
+                        source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=8_000),
+                        highlight=highlight,
+                    )
+                )
+            with self.assertRaises(KeyError):
+                asset_store.get_bytes(MediaAssetId("job-raw-gameplay-highlight-01-clip"))
+
+    def test_render_fails_closed_when_probe_payload_is_malformed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            source_path = Path(temp_dir) / "source.mp4"
+            source_path.write_bytes(b"source")
+            highlight = HighlightRange(
+                highlight_id=HighlightId("highlight-01"),
+                source_range=TimestampRange(1_000, 2_000),
+                title="Malformed probe",
+                reason="Probe data must fail closed",
+                source_segment_ids=(TranscriptSegmentId("seg-01"),),
+            )
+            asset_store = LocalAssetStore()
+            processor = FfmpegMediaProcessor(
+                asset_store,
+                StaticMediaSourceLoader(str(source_path)),
+                temp_dir=temp_dir,
+                ffmpeg_executable="ffmpeg-test",
+                runner=RecordingFfmpegRunner(),
+                probe_runner=lambda _: "#format: frame checksums\n0, bad\n",
+            )
+
+            with self.assertRaisesRegex(ValueError, "timing probe malformed"):
+                processor.render_clip(
+                    ClipRenderRequest(
+                        job_id=clip_job_id(),
+                        owner_id="owner-browser",
+                        source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=8_000),
+                        highlight=highlight,
+                    )
+                )
+            with self.assertRaises(KeyError):
+                asset_store.get_bytes(MediaAssetId("job-raw-gameplay-highlight-01-clip"))
+
+    def test_render_clip_cuts_non_keyframe_real_media_and_preserves_source_time_payloads(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            ffmpeg_executable = _ffmpeg_executable()
+            source_path = temp_path / "sparse-gop-source.mp4"
+            _write_sparse_gop_fixture(ffmpeg_executable, source_path)
+            asset_store = LocalAssetStore()
+            processor = FfmpegMediaProcessor(
+                asset_store,
+                StaticMediaSourceLoader(str(source_path)),
+                temp_dir=temp_dir,
+                ffmpeg_executable=ffmpeg_executable,
+            )
+            highlight = HighlightRange(
+                highlight_id=HighlightId("highlight-01"),
+                source_range=TimestampRange(2_350, 6_650),
+                title="Between keyframes",
+                reason="Exercises accurate clipping away from GOP boundaries",
+                source_segment_ids=(TranscriptSegmentId("seg-01"), TranscriptSegmentId("seg-02")),
+            )
+            clip = processor.render_clip(
+                ClipRenderRequest(
+                    job_id=clip_job_id(),
+                    owner_id="owner-browser",
+                    source=media_source(f"file://{source_path}", duration_ms=8_000),
+                    highlight=highlight,
+                )
+            )
+
+            self.assertEqual(clip.source_range, highlight.source_range)
+            timing = clip.timing_verification
+            self.assertIsNotNone(timing)
+            self.assertTrue(timing.verified)
+            self.assertEqual(timing.tolerance_ms, CLIP_TIMING_TOLERANCE_MS)
+            self.assertLessEqual(abs(timing.duration_offset_ms), CLIP_TIMING_TOLERANCE_MS)
+            self.assertLessEqual(abs(timing.video_start_offset_ms), CLIP_TIMING_TOLERANCE_MS)
+            self.assertLessEqual(abs(timing.video_end_offset_ms), CLIP_TIMING_TOLERANCE_MS)
+            self.assertLessEqual(abs(timing.audio_start_offset_ms), CLIP_TIMING_TOLERANCE_MS)
+            self.assertLessEqual(abs(timing.audio_end_offset_ms), CLIP_TIMING_TOLERANCE_MS)
+            self.assertLessEqual(timing.max_audio_video_boundary_skew_ms, CLIP_TIMING_TOLERANCE_MS)
+            self.assertLessEqual(timing.stream_duration_mismatch_ms, CLIP_TIMING_TOLERANCE_MS)
+
+            rendered_path = temp_path / "rendered-from-asset.mp4"
+            rendered_path.write_bytes(asset_store.get_bytes(clip.asset_id))
+            first_frame_luma = _first_decoded_luma(ffmpeg_executable, rendered_path, ignore_editlist=True)
+            keyframe_luma = _first_decoded_luma(ffmpeg_executable, source_path, start_ms=2_000)
+            requested_luma = _first_decoded_luma(ffmpeg_executable, source_path, start_ms=2_350)
+            self.assertLess(abs(first_frame_luma - requested_luma), 8)
+            self.assertGreater(abs(first_frame_luma - keyframe_luma), 25)
+
+            source_audio = _decode_audio_samples(ffmpeg_executable, source_path, start_ms=2_000, duration_ms=1_200)
+            clip_audio = _decode_audio_samples(
+                ffmpeg_executable,
+                rendered_path,
+                start_ms=0,
+                duration_ms=750,
+                ignore_editlist=True,
+            )
+            measured_audio_start_ms = _best_audio_source_offset_ms(source_audio, clip_audio, base_source_ms=2_000)
+            self.assertLessEqual(abs(measured_audio_start_ms - highlight.source_range.start_ms), CLIP_TIMING_TOLERANCE_MS)
+
+            transcript = transcript_segment("seg-01", 2_300, 4_100)
+            full_text_output = FullTextOutputArtifact(
+                asset_id=MediaAssetId("full-text"),
+                uri="local://jobs/job-raw-gameplay/full-text.json",
+                transcript_text="The hook lands clearly.",
+                summary="A concise source-time summary.",
+                segment_count=1,
+            )
+            highlight_text = HighlightTextOutputArtifact(
+                highlight_id=highlight.highlight_id,
+                by_platform={
+                    PlatformId("tiktok"): PlatformHighlightText(
+                        platform_id=PlatformId("tiktok"),
+                        headline="Hook",
+                        caption="The original source-time hook lands clearly.",
+                        tags=("#gw",),
+                    )
+                },
+            )
+            job = ClipJob(
+                job_id=clip_job_id(),
+                owner_id="owner-browser",
+                source=media_source(f"file://{source_path}", duration_ms=8_000),
+                state=ClipJobState.DELIVERED,
+                state_history=tuple(JobStateEvent(state, index) for index, state in enumerate(WORKFLOW_STATES)),
+                transcript_segments=(transcript,),
+                highlights=(highlight,),
+                rendered_clips=(clip,),
+                full_text_output=full_text_output,
+                highlight_text_outputs=(highlight_text,),
+                delivery=DeliveryManifest(
+                    clip_assets=(clip,),
+                    full_text_output=full_text_output,
+                    highlight_text_outputs=(highlight_text,),
+                ),
+            )
+            payload = to_primitive(job)
+            decoded = decode_clip_job(payload)
+            self.assertEqual(decoded.highlights[0].source_range, highlight.source_range)
+            self.assertEqual(decoded.highlights[0].source_segment_ids, highlight.source_segment_ids)
+            self.assertEqual(decoded.transcript_segments[0].source_range, transcript.source_range)
+            self.assertEqual(decoded.rendered_clips[0].source_range, highlight.source_range)
+            self.assertEqual(decoded.delivery.clip_assets[0].source_range, highlight.source_range)
+            self.assertEqual(decoded.delivery.highlight_text_outputs[0].by_platform[PlatformId("tiktok")].caption, highlight_text.by_platform[PlatformId("tiktok")].caption)
+            self.assertEqual(decoded.delivery.clip_assets[0].timing_verification, timing)
 
 
 class OpenAITranscriptionBoundaryTests(unittest.TestCase):
@@ -518,6 +712,190 @@ class RecordingFfmpegRunner:
     def __call__(self, args: tuple[str, ...]) -> None:
         self.commands.append(args)
         Path(args[-1]).write_bytes(f"ffmpeg:{' '.join(args)}".encode())
+
+
+class RecordingClipProbe:
+    def __init__(
+        self,
+        *,
+        duration_ms: int,
+        video_start_ms: float = 0.0,
+        video_end_ms: float | None = None,
+        audio_start_ms: float = 0.0,
+        audio_end_ms: float | None = None,
+    ) -> None:
+        self.commands: list[tuple[str, ...]] = []
+        self.duration_ms = duration_ms
+        self.video_start_ms = video_start_ms
+        self.video_end_ms = video_end_ms if video_end_ms is not None else duration_ms
+        self.audio_start_ms = audio_start_ms
+        self.audio_end_ms = audio_end_ms if audio_end_ms is not None else duration_ms
+
+    def __call__(self, args: tuple[str, ...]) -> str:
+        self.commands.append(args)
+        stream_specifier = args[args.index("-map") + 1]
+        if stream_specifier == "0:v:0":
+            return _framehash_text(self.video_start_ms, self.video_end_ms)
+        if stream_specifier == "0:a:0":
+            return _framehash_text(self.audio_start_ms, self.audio_end_ms)
+        raise AssertionError(f"unexpected stream probe {stream_specifier}")
+
+
+def _framehash_text(start_ms: float, end_ms: float) -> str:
+    start_pts = round(start_ms)
+    duration = round(end_ms - start_ms)
+    return (
+        "#format: frame checksums\n"
+        "#version: 2\n"
+        "#hash: SHA256\n"
+        "#tb 0: 1/1000\n"
+        "#stream#, dts,        pts, duration,     size, hash\n"
+        f"0,          {start_pts},          {start_pts},     {duration},     1, abc\n"
+    )
+
+
+def _ffmpeg_executable() -> str:
+    import imageio_ffmpeg
+
+    return str(imageio_ffmpeg.get_ffmpeg_exe())
+
+
+def _write_sparse_gop_fixture(ffmpeg_executable: str, output_path: Path) -> None:
+    video_filter = "nullsrc=size=64x64:rate=30:duration=8,geq=lum='mod(N*3,256)':cb='128':cr='128',format=yuv420p"
+    audio_filter = "anoisesrc=d=8:sample_rate=48000:amplitude=0.4:color=white:seed=12345"
+    subprocess.run(
+        (
+            ffmpeg_executable,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            video_filter,
+            "-f",
+            "lavfi",
+            "-i",
+            audio_filter,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "60",
+            "-keyint_min",
+            "60",
+            "-sc_threshold",
+            "0",
+            "-bf",
+            "0",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "12",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ),
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+
+
+def _first_decoded_luma(
+    ffmpeg_executable: str,
+    media_path: Path,
+    *,
+    start_ms: int | None = None,
+    ignore_editlist: bool = False,
+) -> float:
+    args = [ffmpeg_executable, "-v", "error"]
+    if ignore_editlist:
+        args.extend(("-ignore_editlist", "1"))
+    if start_ms is not None:
+        args.extend(("-ss", f"{start_ms / 1000:.3f}"))
+    args.extend(("-i", str(media_path), "-map", "0:v:0", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"))
+    result = subprocess.run(tuple(args), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if not result.stdout:
+        raise AssertionError("decoded frame was empty")
+    return sum(result.stdout) / len(result.stdout)
+
+
+def _decode_audio_samples(
+    ffmpeg_executable: str,
+    media_path: Path,
+    *,
+    start_ms: int,
+    duration_ms: int,
+    ignore_editlist: bool = False,
+    sample_rate_hz: int = 8_000,
+) -> list[int]:
+    args = [ffmpeg_executable, "-v", "error"]
+    if ignore_editlist:
+        args.extend(("-ignore_editlist", "1"))
+    args.extend(
+        (
+            "-ss",
+            f"{start_ms / 1000:.3f}",
+            "-t",
+            f"{duration_ms / 1000:.3f}",
+            "-i",
+            str(media_path),
+            "-map",
+            "0:a:0",
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "-ac",
+            "1",
+            "-ar",
+            str(sample_rate_hz),
+            "-",
+        )
+    )
+    result = subprocess.run(tuple(args), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    samples = array("h")
+    samples.frombytes(result.stdout)
+    if os.sys.byteorder != "little":
+        samples.byteswap()
+    return list(samples)
+
+
+def _best_audio_source_offset_ms(
+    source_samples: list[int],
+    clip_samples: list[int],
+    *,
+    base_source_ms: int,
+    sample_rate_hz: int = 8_000,
+) -> float:
+    window_size = min(2_400, len(source_samples), len(clip_samples))
+    if window_size <= 0:
+        raise AssertionError("audio marker samples were empty")
+    stride = 4
+    downsample = 2
+    clip_window = clip_samples[:window_size:downsample]
+    clip_mean = sum(clip_window) / len(clip_window)
+    centered_clip = [sample - clip_mean for sample in clip_window]
+    best_score: float | None = None
+    best_offset = 0
+    for offset in range(0, len(source_samples) - window_size, stride):
+        source_window = source_samples[offset : offset + window_size : downsample]
+        source_mean = sum(source_window) / len(source_window)
+        score = sum((source_window[index] - source_mean) * centered_clip[index] for index in range(len(centered_clip)))
+        if best_score is None or score > best_score:
+            best_score = score
+            best_offset = offset
+    return base_source_ms + best_offset * 1000 / sample_rate_hz
 
 
 class RecordingTranscriptionOpenAIClient:

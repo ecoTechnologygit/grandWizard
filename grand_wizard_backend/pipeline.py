@@ -239,6 +239,7 @@ def build_runtime_pipeline(
     storage_bucket: object | None = None,
     openai_client: object | None = None,
     ffmpeg_runner: Callable[[tuple[str, ...]], None] | None = None,
+    ffmpeg_probe_runner: Callable[[tuple[str, ...]], str] | None = None,
     ffmpeg_executable: str | None = None,
     platform_registry: PlatformRegistry | None = None,
     id_generator: OpaqueIdGenerator | None = None,
@@ -265,6 +266,7 @@ def build_runtime_pipeline(
                 temp_dir=temp_dir,
                 ffmpeg_executable=ffmpeg_executable or _ffmpeg_executable(),
                 runner=ffmpeg_runner,
+                probe_runner=ffmpeg_probe_runner,
             ),
             transcriber=OpenAIWhisperTranscriptionService(
                 actual_openai_client,

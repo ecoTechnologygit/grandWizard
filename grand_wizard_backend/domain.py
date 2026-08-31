@@ -153,6 +153,28 @@ class HighlightRange:
 
 
 @dataclass(frozen=True, slots=True)
+class ClipTimingVerification:
+    """Measured clip timing relative to the requested source range.
+
+    Boundary offset fields are signed milliseconds: measured source-relative
+    boundary minus the requested highlight boundary. Positive start offsets
+    mean the emitted stream begins late; negative end offsets mean it ends
+    early.
+    """
+
+    measured_duration_ms: float
+    duration_offset_ms: float
+    video_start_offset_ms: float | None
+    video_end_offset_ms: float | None
+    audio_start_offset_ms: float | None
+    audio_end_offset_ms: float | None
+    max_audio_video_boundary_skew_ms: float | None
+    stream_duration_mismatch_ms: float | None
+    tolerance_ms: int
+    verified: bool
+
+
+@dataclass(frozen=True, slots=True)
 class RenderedClipAsset:
     asset_id: MediaAssetId
     highlight_id: HighlightId
@@ -165,6 +187,7 @@ class RenderedClipAsset:
     audio_codec: str
     narration_asset_id: MediaAssetId | None = None
     download_url: str | None = None
+    timing_verification: ClipTimingVerification | None = None
 
     def __post_init__(self) -> None:
         if self.byte_size <= 0:

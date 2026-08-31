@@ -6,6 +6,7 @@ from typing import Any, Mapping
 from .domain import (
     AudioBatch,
     ClipJob,
+    ClipTimingVerification,
     ClipJobId,
     ClipJobState,
     DeliveryManifest,
@@ -124,7 +125,26 @@ def _decode_rendered_clip(payload: Mapping[str, Any]) -> RenderedClipAsset:
         audio_codec=_str(payload, "audio_codec"),
         narration_asset_id=MediaAssetId(str(narration_asset_id)) if narration_asset_id else None,
         download_url=str(payload["download_url"]) if payload.get("download_url") else None,
+        timing_verification=_decode_clip_timing(payload.get("timing_verification")),
     )
+
+def _decode_clip_timing(payload: object) -> ClipTimingVerification | None:
+    if payload is None:
+        return None
+    mapping = _ensure_mapping(payload)
+    return ClipTimingVerification(
+        measured_duration_ms=_float(mapping, "measured_duration_ms"),
+        duration_offset_ms=_float(mapping, "duration_offset_ms"),
+        video_start_offset_ms=_optional_float(mapping, "video_start_offset_ms"),
+        video_end_offset_ms=_optional_float(mapping, "video_end_offset_ms"),
+        audio_start_offset_ms=_optional_float(mapping, "audio_start_offset_ms"),
+        audio_end_offset_ms=_optional_float(mapping, "audio_end_offset_ms"),
+        max_audio_video_boundary_skew_ms=_optional_float(mapping, "max_audio_video_boundary_skew_ms"),
+        stream_duration_mismatch_ms=_optional_float(mapping, "stream_duration_mismatch_ms"),
+        tolerance_ms=_int(mapping, "tolerance_ms"),
+        verified=_bool(mapping, "verified"),
+    )
+
 
 
 def _decode_full_text_output(payload: object) -> FullTextOutputArtifact | None:
@@ -203,6 +223,28 @@ def _int(payload: Mapping[str, Any], key: str) -> int:
     value = payload[key]
     if not isinstance(value, int):
         raise ValueError(f"{key} must be an integer")
+    return value
+
+def _float(payload: Mapping[str, Any], key: str) -> float:
+    value = payload[key]
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ValueError(f"{key} must be a number")
+    return float(value)
+
+
+def _optional_float(payload: Mapping[str, Any], key: str) -> float | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise ValueError(f"{key} must be a number when provided")
+    return float(value)
+
+
+def _bool(payload: Mapping[str, Any], key: str) -> bool:
+    value = payload[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be a boolean")
     return value
 
 
