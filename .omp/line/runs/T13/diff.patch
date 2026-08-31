@@ -1,0 +1,1386 @@
+a7b3081 T13: verify source-relative clip boundaries
+8edaf8c T13: verify accurate production clip timing
+
+diff --git a/.omp/line/runs/T13/decision.md b/.omp/line/runs/T13/decision.md
+new file mode 100644
+index 0000000..11f9a53
+--- /dev/null
++++ b/.omp/line/runs/T13/decision.md
+@@ -0,0 +1,16 @@
++# T13 rework decision
++
++## Decision
++Render verification now determines the source stream set before rendering and verifies the rendered output against that source-derived contract after ffmpeg finishes and before upload.
++
++For timing, the output container timeline is still probed for stream duration and skew, but signed boundary offsets are now source-relative. When a real ffmpeg binary is available, verification decodes the first emitted output content with edit lists ignored, matches it against the requested source timeline around the requested boundary, and records the matched source offset. End offsets are derived from that source-relative start plus the probed rendered stream duration. This catches a render whose output PTS was reset to zero after starting on the previous keyframe, because the first decoded output content matches the earlier source boundary even though the rendered duration and reset output PTS look valid.
++
++## Tradeoffs
++- Content boundary matching is intentionally narrow: it samples the start boundary plus probed durations instead of scanning the entire clip. That keeps verification bounded while covering the failure mode under review: source-relative start drift hidden by `setpts`/`asetpts` and duration-only probes.
++- Video matching uses small grayscale boundary frames and audio matching uses low-rate mono correlation. This tolerates re-encoding differences while avoiding large decoded buffers.
++- Fake unit probes fall back to timestamp probes when no runnable ffmpeg executable exists, preserving deterministic non-ffmpeg tests while real fixture regressions exercise the production verification path.
++
++## Alternatives rejected
++- Removing `setpts`/`asetpts` or preserving source PTS in the delivered MP4 would make verification easier but risks changing playback/container semantics beyond the task and reviewer scope.
++- Trusting only output PTS plus duration was the rejected behavior: it cannot distinguish an accurate cut from a keyframe-snapped cut whose PTS was reset.
++- Requiring exact frame hashes between source and output was rejected because production render re-encodes with lossy codecs, so decoded bytes need not match exactly.
+diff --git a/.omp/line/runs/T13/handoff.md b/.omp/line/runs/T13/handoff.md
+new file mode 100644
+index 0000000..1e79e30
+--- /dev/null
++++ b/.omp/line/runs/T13/handoff.md
+@@ -0,0 +1,7 @@
++# T13 handoff
++
++- `FfmpegMediaProcessor.render_clip` probes the source stream set before rendering and fails after ffmpeg if any expected retained stream is absent from the output.
++- Clip timing offsets in `ClipTimingVerification` are source-relative; output reset PTS is no longer trusted for start/end offsets.
++- Real ffmpeg verification decodes boundary content with output edit lists ignored to catch hidden pre-roll/keyframe snaps before upload.
++- Fake `ffmpeg-test` paths fall back to framehash timestamp probes so deterministic adapter unit tests remain lightweight.
++- Focused coverage lives in `tests/test_production_media_pipeline.py::FfmpegMediaProcessorTests`.
+diff --git a/.omp/line/runs/T13/plan.md b/.omp/line/runs/T13/plan.md
+new file mode 100644
+index 0000000..568b90b
+--- /dev/null
++++ b/.omp/line/runs/T13/plan.md
+@@ -0,0 +1,18 @@
++# T13 rework plan
++
++## Approach
++- Keep all work inside `/Users/nahomamanuel/grandWizard/.omp/line/worktrees/T13` on branch `line/T13`.
++- Inspect the existing T13 implementation in `grand_wizard_backend/adapters.py` and its focused production media tests to understand current render verification and fixtures.
++- Fix reviewer must-fix #1 at the production verification source: make render verification measure output boundaries against source timeline/content rather than the reset output timeline, with signed offsets preserving pre-roll/edit-list behavior and failing the known 350 ms keyframe snap before upload.
++- Fix reviewer must-fix #2 by determining the source stream set, requiring every retained source stream to exist in the rendered output, and failing closed with a clear render error if expected audio/video is missing.
++- Preserve original T13 acceptance criteria: 40 ms tolerance, post-ffmpeg probe before upload, malformed probe fail-closed behavior, immutable source-time metadata, retained audio/video tracks, and serialization/delivery compatibility.
++
++## Files expected to touch
++- `grand_wizard_backend/adapters.py`
++- `tests/test_production_media_pipeline.py`
++- Run artifacts: `.omp/line/runs/T13/{plan,decision,handoff}.md`
++
++## Focused test plan
++- Run focused production media tests covering T13 render verification and serialization/delivery contracts.
++- Add/adjust regression tests so a keyframe-snapped render fails through the production verification path before upload and a both-stream source losing one expected stream does not upload or return a clip.
++- Run only the touched focused test module/test selections, not project-wide suites.
+diff --git a/grand_wizard_backend/adapters.py b/grand_wizard_backend/adapters.py
+index ede244e..413d1f5 100644
+--- a/grand_wizard_backend/adapters.py
++++ b/grand_wizard_backend/adapters.py
+@@ -1,11 +1,14 @@
+ from __future__ import annotations
+ 
++from array import array
+ import hashlib
+ import json
+ import subprocess
++import shutil
++import sys
+ from threading import Lock
+ import tempfile
+-from dataclasses import replace
++from dataclasses import dataclass, replace
+ from io import BytesIO
+ from pathlib import Path
+ from urllib.parse import quote
+@@ -16,6 +19,7 @@ from .domain import (
+     AudioBatch,
+     ClipJob,
+     ClipJobId,
++    ClipTimingVerification,
+     ClipJobState,
+     DeliveryManifest,
+     FullTextOutputArtifact,
+@@ -58,6 +62,29 @@ from .identifiers import OpaqueIdGenerator, generated_id
+ from .serialization import to_primitive
+ 
+ 
++CLIP_TIMING_TOLERANCE_MS = 40
++BOUNDARY_CONTENT_SEARCH_RADIUS_MS = 1_000
++VIDEO_BOUNDARY_SEARCH_STEP_MS = 20
++VIDEO_BOUNDARY_PROBE_PIXELS = 32
++AUDIO_BOUNDARY_PROBE_DURATION_MS = 500
++AUDIO_BOUNDARY_PROBE_SAMPLE_RATE_HZ = 8_000
++
++
++
++@dataclass(frozen=True, slots=True)
++class _StreamTimingProbe:
++    start_ms: float
++    end_ms: float
++
++    @property
++    def duration_ms(self) -> float:
++        return self.end_ms - self.start_ms
++
++
++class _MissingProbeStream(ValueError):
++    pass
++
++
+ class LocalJobStateStore:
+     def __init__(self) -> None:
+         self._jobs: dict[ClipJobId, ClipJob] = {}
+@@ -454,6 +481,7 @@ class FfmpegMediaProcessor:
+         temp_dir: str | None = None,
+         ffmpeg_executable: str = "ffmpeg",
+         runner: Callable[[tuple[str, ...]], None] | None = None,
++        probe_runner: Callable[[tuple[str, ...]], str] | None = None,
+         audio_sample_rate_hz: int = 16_000,
+     ) -> None:
+         self._asset_store = asset_store
+@@ -461,6 +489,7 @@ class FfmpegMediaProcessor:
+         self._temp_dir = Path(temp_dir or tempfile.gettempdir())
+         self._ffmpeg_executable = ffmpeg_executable
+         self._runner = runner or self._run_ffmpeg
++        self._probe_runner = probe_runner or self._run_ffmpeg_probe
+         self._audio_sample_rate_hz = audio_sample_rate_hz
+         self._rendered_paths: dict[MediaAssetId, str] = {}
+         self._rendered_paths_lock = Lock()
+@@ -514,6 +543,8 @@ class FfmpegMediaProcessor:
+         loaded = self._source_loader.load_source(
+             MediaSourceLoadRequest(job_id=request.job_id, owner_id=request.owner_id, source=request.source)
+         )
++        source_path = Path(loaded.local_path)
++        expected_streams = self._probe_retained_source_streams(source_path)
+         clip_dir = self._job_temp_dir(request.job_id, "clips")
+         asset_id = MediaAssetId(f"{request.job_id.value}-{request.highlight.highlight_id.value}-clip")
+         output_path = clip_dir / _temp_asset_filename(asset_id, ".mp4")
+@@ -521,24 +552,37 @@ class FfmpegMediaProcessor:
+         args = (
+             self._ffmpeg_executable,
+             "-y",
++            "-i",
++            str(source_path),
+             "-ss",
+             _seconds(source_range.start_ms),
+             "-t",
+             _seconds(source_range.duration_ms),
+-            "-i",
+-            loaded.local_path,
+             "-map",
+             "0:v:0?",
+             "-map",
+             "0:a:0?",
+-            "-c",
+-            "copy",
++            "-vf",
++            "setpts=PTS-STARTPTS",
++            "-af",
++            "asetpts=PTS-STARTPTS",
++            "-c:v",
++            "libx264",
++            "-pix_fmt",
++            "yuv420p",
++            "-preset",
++            "veryfast",
++            "-crf",
++            "18",
++            "-c:a",
++            "aac",
+             "-movflags",
+             "+faststart",
+             str(output_path),
+         )
+         self._runner(args)
+         _require_non_empty_file(output_path, "rendered clip")
++        timing_verification = self._verify_clip_timing(source_path, output_path, source_range, expected_streams)
+         uri = self._asset_store.put_file(asset_id, "video/mp4", str(output_path))
+         download_url = _asset_download_url(self._asset_store, uri)
+         with self._rendered_paths_lock:
+@@ -554,6 +598,7 @@ class FfmpegMediaProcessor:
+             video_codec="source",
+             download_url=download_url,
+             audio_codec="source",
++            timing_verification=timing_verification,
+         )
+ 
+     def attach_narration(self, request: AttachNarrationRequest) -> RenderedClipAsset:
+@@ -615,6 +660,406 @@ class FfmpegMediaProcessor:
+     def _run_ffmpeg(args: tuple[str, ...]) -> None:
+         subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+ 
++    @staticmethod
++    def _run_ffmpeg_probe(args: tuple[str, ...]) -> str:
++        try:
++            result = subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
++        except subprocess.CalledProcessError as exc:
++            stderr = exc.stderr or ""
++            if "matches no streams" in stderr:
++                raise _MissingProbeStream(stderr.strip()) from exc
++            message = stderr.strip() or "ffmpeg probe command failed"
++            raise ValueError(f"rendered clip timing probe failed: {message}") from exc
++        return result.stdout
++
++    def _probe_retained_source_streams(self, source_path: Path) -> frozenset[str]:
++        streams = frozenset(
++            stream_kind
++            for stream_kind, stream_specifier in (("video", "0:v:0"), ("audio", "0:a:0"))
++            if self._probe_stream_exists(source_path, stream_specifier, f"source {stream_kind}")
++        )
++        if not streams:
++            raise ValueError("source media contains no retained audio or video streams")
++        return streams
++
++    def _probe_stream_exists(self, media_path: Path, stream_specifier: str, label: str) -> bool:
++        frame_limit_flag = "-frames:v" if stream_specifier.startswith("0:v") else "-frames:a"
++        args = (
++            self._ffmpeg_executable,
++            "-v",
++            "error",
++            "-i",
++            str(media_path),
++            "-map",
++            stream_specifier,
++            frame_limit_flag,
++            "1",
++            "-f",
++            "framehash",
++            "-",
++        )
++        try:
++            framehash_output = self._probe_runner(args)
++        except _MissingProbeStream:
++            return False
++        except Exception as exc:
++            raise ValueError(f"source stream probe failed for {label} stream") from exc
++        _parse_framehash_timing(framehash_output, label)
++        return True
++
++    def _verify_clip_timing(
++        self,
++        source_path: Path,
++        output_path: Path,
++        source_range: TimestampRange,
++        expected_streams: frozenset[str],
++    ) -> ClipTimingVerification:
++        output_video_timing = self._probe_stream_timing(output_path, "0:v:0", "video", ignore_editlist=True)
++        output_audio_timing = self._probe_stream_timing(output_path, "0:a:0", "audio", ignore_editlist=True)
++        output_timings = {"video": output_video_timing, "audio": output_audio_timing}
++        missing_streams = tuple(
++            stream_kind for stream_kind in ("video", "audio") if stream_kind in expected_streams and output_timings[stream_kind] is None
++        )
++        if missing_streams:
++            missing_list = " and ".join(missing_streams)
++            raise ValueError(f"rendered clip timing verification failed: output missing expected {missing_list} stream")
++        timings = tuple(timing for stream_kind, timing in output_timings.items() if stream_kind in expected_streams and timing is not None)
++        if not timings:
++            raise ValueError("rendered clip timing verification failed: output contains no expected audio or video streams")
++
++        requested_duration_ms = source_range.duration_ms
++        source_relative_boundaries: dict[str, tuple[float, float]] = {}
++        for stream_kind, output_timing in output_timings.items():
++            if stream_kind not in expected_streams or output_timing is None:
++                continue
++            start_offset_ms = self._measure_stream_start_offset_ms(
++                source_path,
++                output_path,
++                source_range,
++                stream_kind,
++                output_timing,
++            )
++            end_offset_ms = start_offset_ms + output_timing.duration_ms - requested_duration_ms
++            source_relative_boundaries[stream_kind] = (
++                source_range.start_ms + start_offset_ms,
++                source_range.end_ms + end_offset_ms,
++            )
++
++        measured_duration_ms = max(end_ms for _, end_ms in source_relative_boundaries.values()) - min(
++            start_ms for start_ms, _ in source_relative_boundaries.values()
++        )
++        duration_offset_ms = measured_duration_ms - requested_duration_ms
++        video_start_offset_ms = (
++            source_relative_boundaries["video"][0] - source_range.start_ms if "video" in source_relative_boundaries else None
++        )
++        video_end_offset_ms = (
++            source_relative_boundaries["video"][1] - source_range.end_ms if "video" in source_relative_boundaries else None
++        )
++        audio_start_offset_ms = (
++            source_relative_boundaries["audio"][0] - source_range.start_ms if "audio" in source_relative_boundaries else None
++        )
++        audio_end_offset_ms = (
++            source_relative_boundaries["audio"][1] - source_range.end_ms if "audio" in source_relative_boundaries else None
++        )
++        max_audio_video_boundary_skew_ms = (
++            max(
++                abs(source_relative_boundaries["video"][0] - source_relative_boundaries["audio"][0]),
++                abs(source_relative_boundaries["video"][1] - source_relative_boundaries["audio"][1]),
++            )
++            if "video" in source_relative_boundaries and "audio" in source_relative_boundaries
++            else None
++        )
++        stream_duration_mismatch_ms = (
++            abs(output_video_timing.duration_ms - output_audio_timing.duration_ms)
++            if output_video_timing is not None and output_audio_timing is not None and {"video", "audio"}.issubset(expected_streams)
++            else None
++        )
++        verification = ClipTimingVerification(
++            measured_duration_ms=measured_duration_ms,
++            duration_offset_ms=duration_offset_ms,
++            video_start_offset_ms=video_start_offset_ms,
++            video_end_offset_ms=video_end_offset_ms,
++            audio_start_offset_ms=audio_start_offset_ms,
++            audio_end_offset_ms=audio_end_offset_ms,
++            max_audio_video_boundary_skew_ms=max_audio_video_boundary_skew_ms,
++            stream_duration_mismatch_ms=stream_duration_mismatch_ms,
++            tolerance_ms=CLIP_TIMING_TOLERANCE_MS,
++            verified=True,
++        )
++        violations: list[str] = []
++        for label, signed_value in (
++            ("duration offset", duration_offset_ms),
++            ("video start offset", video_start_offset_ms),
++            ("video end offset", video_end_offset_ms),
++            ("audio start offset", audio_start_offset_ms),
++            ("audio end offset", audio_end_offset_ms),
++        ):
++            if signed_value is not None and abs(signed_value) > CLIP_TIMING_TOLERANCE_MS:
++                violations.append(f"{label} {signed_value:+.3f} ms exceeds ±{CLIP_TIMING_TOLERANCE_MS} ms")
++        for label, unsigned_value in (
++            ("maximum audio/video boundary skew", max_audio_video_boundary_skew_ms),
++            ("audio/video stream-duration mismatch", stream_duration_mismatch_ms),
++        ):
++            if unsigned_value is not None and unsigned_value > CLIP_TIMING_TOLERANCE_MS:
++                violations.append(f"{label} {unsigned_value:.3f} ms exceeds {CLIP_TIMING_TOLERANCE_MS} ms")
++        if violations:
++            raise ValueError("rendered clip timing verification failed: " + "; ".join(violations))
++        return verification
++
++    def _measure_stream_start_offset_ms(
++        self,
++        source_path: Path,
++        output_path: Path,
++        source_range: TimestampRange,
++        stream_kind: str,
++        output_timing: _StreamTimingProbe,
++    ) -> float:
++        if not self._can_probe_content_boundaries():
++            return output_timing.start_ms
++        try:
++            if stream_kind == "video":
++                return self._match_video_start_offset_ms(source_path, output_path, source_range.start_ms)
++            if stream_kind == "audio":
++                return self._match_audio_start_offset_ms(source_path, output_path, source_range.start_ms)
++        except Exception as exc:
++            raise ValueError(f"rendered clip timing probe failed for {stream_kind} source boundary") from exc
++        raise ValueError(f"unknown retained stream kind {stream_kind!r}")
++
++    def _can_probe_content_boundaries(self) -> bool:
++        return Path(self._ffmpeg_executable).exists() or shutil.which(self._ffmpeg_executable) is not None
++
++    def _match_video_start_offset_ms(self, source_path: Path, output_path: Path, requested_start_ms: int) -> float:
++        output_frame = self._decode_video_frame(output_path, 0, ignore_editlist=True)
++        best_offset_ms = 0.0
++        best_score: float | None = None
++        for offset_ms in range(-BOUNDARY_CONTENT_SEARCH_RADIUS_MS, BOUNDARY_CONTENT_SEARCH_RADIUS_MS + 1, VIDEO_BOUNDARY_SEARCH_STEP_MS):
++            candidate_ms = max(0, requested_start_ms + offset_ms)
++            source_frame = self._decode_video_frame(source_path, candidate_ms, ignore_editlist=False)
++            score = _mean_squared_byte_error(output_frame, source_frame)
++            signed_offset_ms = candidate_ms - requested_start_ms
++            if best_score is None or score < best_score or (
++                abs(score - best_score) <= max(1.0, best_score * 0.03) and abs(signed_offset_ms) < abs(best_offset_ms)
++            ):
++                best_score = score
++                best_offset_ms = float(signed_offset_ms)
++        return best_offset_ms
++
++    def _decode_video_frame(self, media_path: Path, timestamp_ms: float, *, ignore_editlist: bool) -> bytes:
++        args = [self._ffmpeg_executable, "-v", "error"]
++        if ignore_editlist:
++            args.extend(("-ignore_editlist", "1"))
++        args.extend(
++            (
++                "-ss",
++                _seconds(int(max(0, timestamp_ms))),
++                "-i",
++                str(media_path),
++                "-map",
++                "0:v:0",
++                "-frames:v",
++                "1",
++                "-vf",
++                f"scale={VIDEO_BOUNDARY_PROBE_PIXELS}:{VIDEO_BOUNDARY_PROBE_PIXELS},format=gray",
++                "-f",
++                "rawvideo",
++                "-",
++            )
++        )
++        frame = self._run_ffmpeg_probe_bytes(tuple(args))
++        expected_size = VIDEO_BOUNDARY_PROBE_PIXELS * VIDEO_BOUNDARY_PROBE_PIXELS
++        if len(frame) < expected_size:
++            raise ValueError("video boundary probe decoded no frame")
++        return frame[:expected_size]
++
++    def _match_audio_start_offset_ms(self, source_path: Path, output_path: Path, requested_start_ms: int) -> float:
++        output_samples = self._decode_audio_samples(
++            output_path,
++            start_ms=0,
++            duration_ms=AUDIO_BOUNDARY_PROBE_DURATION_MS,
++            ignore_editlist=True,
++        )
++        window_start_ms = max(0, requested_start_ms - BOUNDARY_CONTENT_SEARCH_RADIUS_MS)
++        window_duration_ms = AUDIO_BOUNDARY_PROBE_DURATION_MS + BOUNDARY_CONTENT_SEARCH_RADIUS_MS * 2
++        source_samples = self._decode_audio_samples(
++            source_path,
++            start_ms=window_start_ms,
++            duration_ms=window_duration_ms,
++            ignore_editlist=False,
++        )
++        matched_source_ms = _best_audio_source_offset_ms(
++            source_samples,
++            output_samples,
++            base_source_ms=window_start_ms,
++            sample_rate_hz=AUDIO_BOUNDARY_PROBE_SAMPLE_RATE_HZ,
++        )
++        return matched_source_ms - requested_start_ms
++
++    def _decode_audio_samples(
++        self,
++        media_path: Path,
++        *,
++        start_ms: int,
++        duration_ms: int,
++        ignore_editlist: bool,
++    ) -> list[int]:
++        args = [self._ffmpeg_executable, "-v", "error"]
++        if ignore_editlist:
++            args.extend(("-ignore_editlist", "1"))
++        args.extend(
++            (
++                "-ss",
++                _seconds(max(0, start_ms)),
++                "-t",
++                _seconds(duration_ms),
++                "-i",
++                str(media_path),
++                "-map",
++                "0:a:0",
++                "-f",
++                "s16le",
++                "-acodec",
++                "pcm_s16le",
++                "-ac",
++                "1",
++                "-ar",
++                str(AUDIO_BOUNDARY_PROBE_SAMPLE_RATE_HZ),
++                "-",
++            )
++        )
++        payload = self._run_ffmpeg_probe_bytes(tuple(args))
++        samples = array("h")
++        samples.frombytes(payload)
++        if sys.byteorder != "little":
++            samples.byteswap()
++        if not samples:
++            raise ValueError("audio boundary probe decoded no samples")
++        return list(samples)
++
++    def _run_ffmpeg_probe_bytes(self, args: tuple[str, ...]) -> bytes:
++        try:
++            result = subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++        except subprocess.CalledProcessError as exc:
++            stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
++            if "matches no streams" in stderr:
++                raise _MissingProbeStream(stderr.strip()) from exc
++            message = stderr.strip() or "ffmpeg boundary probe command failed"
++            raise ValueError(f"rendered clip timing probe failed: {message}") from exc
++        return result.stdout
++
++    def _probe_stream_timing(
++        self,
++        output_path: Path,
++        stream_specifier: str,
++        label: str,
++        *,
++        ignore_editlist: bool = False,
++    ) -> _StreamTimingProbe | None:
++        args = [self._ffmpeg_executable, "-v", "error"]
++        if ignore_editlist:
++            args.extend(("-ignore_editlist", "1"))
++        args.extend(
++            (
++                "-i",
++                str(output_path),
++                "-map",
++                stream_specifier,
++                "-f",
++                "framehash",
++                "-",
++            )
++        )
++        try:
++            framehash_output = self._probe_runner(tuple(args))
++        except _MissingProbeStream:
++            return None
++        except Exception as exc:
++            raise ValueError(f"rendered clip timing probe failed for {label} stream") from exc
++        return _parse_framehash_timing(framehash_output, label)
++
++
++def _mean_squared_byte_error(left: bytes, right: bytes) -> float:
++    if len(left) != len(right):
++        raise ValueError("video boundary probe frame sizes do not match")
++    if not left:
++        raise ValueError("video boundary probe frame is empty")
++    return sum((left[index] - right[index]) ** 2 for index in range(len(left))) / len(left)
++
++
++def _best_audio_source_offset_ms(
++    source_samples: list[int],
++    output_samples: list[int],
++    *,
++    base_source_ms: int,
++    sample_rate_hz: int,
++) -> float:
++    window_size = min(2_400, len(source_samples), len(output_samples))
++    if window_size <= 0:
++        raise ValueError("audio boundary probe samples were empty")
++    stride = 4
++    downsample = 2
++    output_window = output_samples[:window_size:downsample]
++    output_mean = sum(output_window) / len(output_window)
++    centered_output = [sample - output_mean for sample in output_window]
++    best_score: float | None = None
++    best_offset = 0
++    for offset in range(0, len(source_samples) - window_size + 1, stride):
++        source_window = source_samples[offset : offset + window_size : downsample]
++        source_mean = sum(source_window) / len(source_window)
++        score = sum((source_window[index] - source_mean) * centered_output[index] for index in range(len(centered_output)))
++        if best_score is None or score > best_score:
++            best_score = score
++            best_offset = offset
++    return base_source_ms + best_offset * 1000 / sample_rate_hz
++
++
++def _parse_framehash_timing(framehash_output: str | bytes, label: str) -> _StreamTimingProbe:
++    text = framehash_output.decode("utf-8") if isinstance(framehash_output, bytes) else framehash_output
++    timebase: tuple[int, int] | None = None
++    first_pts: int | None = None
++    last_end_pts: int | None = None
++    for raw_line in text.splitlines():
++        line = raw_line.strip()
++        if not line:
++            continue
++        if line.startswith("#tb "):
++            _, _, fraction = line.partition(":")
++            numerator_text, separator, denominator_text = fraction.strip().partition("/")
++            if not separator:
++                raise ValueError(f"rendered clip timing probe malformed for {label} stream: bad time base")
++            try:
++                numerator = int(numerator_text)
++                denominator = int(denominator_text)
++            except ValueError as exc:
++                raise ValueError(f"rendered clip timing probe malformed for {label} stream: bad time base") from exc
++            if denominator <= 0:
++                raise ValueError(f"rendered clip timing probe malformed for {label} stream: bad time base")
++            timebase = (numerator, denominator)
++            continue
++        if line.startswith("#"):
++            continue
++        fields = [field.strip() for field in line.split(",")]
++        if len(fields) < 4:
++            raise ValueError(f"rendered clip timing probe malformed for {label} stream: frame row is incomplete")
++        try:
++            pts = int(fields[2])
++            duration = int(fields[3])
++        except ValueError as exc:
++            raise ValueError(f"rendered clip timing probe malformed for {label} stream: frame row is not numeric") from exc
++        if duration <= 0:
++            raise ValueError(f"rendered clip timing probe malformed for {label} stream: non-positive frame duration")
++        if first_pts is None:
++            first_pts = pts
++        last_end_pts = pts + duration
++    if timebase is None:
++        raise ValueError(f"rendered clip timing probe malformed for {label} stream: missing time base")
++    if first_pts is None or last_end_pts is None:
++        raise ValueError(f"rendered clip timing probe malformed for {label} stream: no decoded frames")
++    numerator, denominator = timebase
++    return _StreamTimingProbe(
++        start_ms=first_pts * numerator * 1000 / denominator,
++        end_ms=last_end_pts * numerator * 1000 / denominator,
++    )
++
+ 
+ # Whisper timestamps are expected to be batch-relative, but real responses can
+ # drift past an extracted batch boundary or occasionally come back as source-
+diff --git a/grand_wizard_backend/domain.py b/grand_wizard_backend/domain.py
+index e7389b9..790f649 100644
+--- a/grand_wizard_backend/domain.py
++++ b/grand_wizard_backend/domain.py
+@@ -152,6 +152,28 @@ class HighlightRange:
+             raise ValueError("highlight must reference transcript segments")
+ 
+ 
++@dataclass(frozen=True, slots=True)
++class ClipTimingVerification:
++    """Measured clip timing relative to the requested source range.
++
++    Boundary offset fields are signed milliseconds: measured source-relative
++    boundary minus the requested highlight boundary. Positive start offsets
++    mean the emitted stream begins late; negative end offsets mean it ends
++    early.
++    """
++
++    measured_duration_ms: float
++    duration_offset_ms: float
++    video_start_offset_ms: float | None
++    video_end_offset_ms: float | None
++    audio_start_offset_ms: float | None
++    audio_end_offset_ms: float | None
++    max_audio_video_boundary_skew_ms: float | None
++    stream_duration_mismatch_ms: float | None
++    tolerance_ms: int
++    verified: bool
++
++
+ @dataclass(frozen=True, slots=True)
+ class RenderedClipAsset:
+     asset_id: MediaAssetId
+@@ -165,6 +187,7 @@ class RenderedClipAsset:
+     audio_codec: str
+     narration_asset_id: MediaAssetId | None = None
+     download_url: str | None = None
++    timing_verification: ClipTimingVerification | None = None
+ 
+     def __post_init__(self) -> None:
+         if self.byte_size <= 0:
+diff --git a/grand_wizard_backend/pipeline.py b/grand_wizard_backend/pipeline.py
+index fd172db..39c0971 100644
+--- a/grand_wizard_backend/pipeline.py
++++ b/grand_wizard_backend/pipeline.py
+@@ -239,6 +239,7 @@ def build_runtime_pipeline(
+     storage_bucket: object | None = None,
+     openai_client: object | None = None,
+     ffmpeg_runner: Callable[[tuple[str, ...]], None] | None = None,
++    ffmpeg_probe_runner: Callable[[tuple[str, ...]], str] | None = None,
+     ffmpeg_executable: str | None = None,
+     platform_registry: PlatformRegistry | None = None,
+     id_generator: OpaqueIdGenerator | None = None,
+@@ -265,6 +266,7 @@ def build_runtime_pipeline(
+                 temp_dir=temp_dir,
+                 ffmpeg_executable=ffmpeg_executable or _ffmpeg_executable(),
+                 runner=ffmpeg_runner,
++                probe_runner=ffmpeg_probe_runner,
+             ),
+             transcriber=OpenAIWhisperTranscriptionService(
+                 actual_openai_client,
+diff --git a/grand_wizard_backend/serialization.py b/grand_wizard_backend/serialization.py
+index 6884007..0f246f3 100644
+--- a/grand_wizard_backend/serialization.py
++++ b/grand_wizard_backend/serialization.py
+@@ -6,6 +6,7 @@ from typing import Any, Mapping
+ from .domain import (
+     AudioBatch,
+     ClipJob,
++    ClipTimingVerification,
+     ClipJobId,
+     ClipJobState,
+     DeliveryManifest,
+@@ -124,8 +125,27 @@ def _decode_rendered_clip(payload: Mapping[str, Any]) -> RenderedClipAsset:
+         audio_codec=_str(payload, "audio_codec"),
+         narration_asset_id=MediaAssetId(str(narration_asset_id)) if narration_asset_id else None,
+         download_url=str(payload["download_url"]) if payload.get("download_url") else None,
++        timing_verification=_decode_clip_timing(payload.get("timing_verification")),
+     )
+ 
++def _decode_clip_timing(payload: object) -> ClipTimingVerification | None:
++    if payload is None:
++        return None
++    mapping = _ensure_mapping(payload)
++    return ClipTimingVerification(
++        measured_duration_ms=_float(mapping, "measured_duration_ms"),
++        duration_offset_ms=_float(mapping, "duration_offset_ms"),
++        video_start_offset_ms=_optional_float(mapping, "video_start_offset_ms"),
++        video_end_offset_ms=_optional_float(mapping, "video_end_offset_ms"),
++        audio_start_offset_ms=_optional_float(mapping, "audio_start_offset_ms"),
++        audio_end_offset_ms=_optional_float(mapping, "audio_end_offset_ms"),
++        max_audio_video_boundary_skew_ms=_optional_float(mapping, "max_audio_video_boundary_skew_ms"),
++        stream_duration_mismatch_ms=_optional_float(mapping, "stream_duration_mismatch_ms"),
++        tolerance_ms=_int(mapping, "tolerance_ms"),
++        verified=_bool(mapping, "verified"),
++    )
++
++
+ 
+ def _decode_full_text_output(payload: object) -> FullTextOutputArtifact | None:
+     if payload is None:
+@@ -205,6 +225,28 @@ def _int(payload: Mapping[str, Any], key: str) -> int:
+         raise ValueError(f"{key} must be an integer")
+     return value
+ 
++def _float(payload: Mapping[str, Any], key: str) -> float:
++    value = payload[key]
++    if not isinstance(value, (int, float)) or isinstance(value, bool):
++        raise ValueError(f"{key} must be a number")
++    return float(value)
++
++
++def _optional_float(payload: Mapping[str, Any], key: str) -> float | None:
++    value = payload.get(key)
++    if value is None:
++        return None
++    if not isinstance(value, (int, float)) or isinstance(value, bool):
++        raise ValueError(f"{key} must be a number when provided")
++    return float(value)
++
++
++def _bool(payload: Mapping[str, Any], key: str) -> bool:
++    value = payload[key]
++    if not isinstance(value, bool):
++        raise ValueError(f"{key} must be a boolean")
++    return value
++
+ 
+ def _ensure_mapping(value: object) -> Mapping[str, Any]:
+     if not isinstance(value, Mapping):
+diff --git a/tests/test_http_api.py b/tests/test_http_api.py
+index 70da37c..b64ccec 100644
+--- a/tests/test_http_api.py
++++ b/tests/test_http_api.py
+@@ -911,6 +911,7 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+             openai_client=openai_client,
+             ffmpeg_executable="ffmpeg-test",
+             ffmpeg_runner=recording_ffmpeg_runner,
++            ffmpeg_probe_runner=recording_ffmpeg_probe_runner,
+         )
+ 
+         job = pipeline.run(
+@@ -1339,5 +1340,19 @@ def recording_ffmpeg_runner(args: tuple[str, ...]) -> None:
+         file_obj.write(f"ffmpeg:{' '.join(args)}".encode())
+ 
+ 
++def recording_ffmpeg_probe_runner(args: tuple[str, ...]) -> str:
++    stream_specifier = args[args.index("-map") + 1]
++    if stream_specifier not in ("0:v:0", "0:a:0"):
++        raise AssertionError(f"unexpected stream probe {stream_specifier}")
++    return (
++        "#format: frame checksums\n"
++        "#version: 2\n"
++        "#hash: SHA256\n"
++        "#tb 0: 1/1000\n"
++        "#stream#, dts,        pts, duration,     size, hash\n"
++        "0,          0,          0,     2000,     1, abc\n"
++    )
++
++
+ if __name__ == "__main__":
+     unittest.main()
+diff --git a/tests/test_production_media_pipeline.py b/tests/test_production_media_pipeline.py
+index 90cc542..11513fd 100644
+--- a/tests/test_production_media_pipeline.py
++++ b/tests/test_production_media_pipeline.py
+@@ -1,11 +1,15 @@
+ from __future__ import annotations
+ 
++import os
+ import json
++import subprocess
++from array import array
+ import tempfile
+ import unittest
+ from pathlib import Path
+ 
+ from grand_wizard_backend.adapters import (
++    CLIP_TIMING_TOLERANCE_MS,
+     FirebaseAssetStore,
+     FirebaseStorageMediaSourceLoader,
+     FfmpegMediaProcessor,
+@@ -17,12 +21,20 @@ from grand_wizard_backend.adapters import (
+ )
+ from grand_wizard_backend.domain import (
+     AudioBatch,
++    ClipJob,
++    ClipJobState,
++    DeliveryManifest,
++    FullTextOutputArtifact,
++    HighlightTextOutputArtifact,
++    JobStateEvent,
+     HighlightId,
+     HighlightRange,
+     MediaAssetId,
+     MediaSource,
+     MediaSourceId,
+     PlatformId,
++    PlatformHighlightText,
++    WORKFLOW_STATES,
+     PlatformTextConfig,
+     TimestampRange,
+     TranscriptSegment,
+@@ -30,6 +42,7 @@ from grand_wizard_backend.domain import (
+ )
+ from grand_wizard_backend.http_api import route
+ from grand_wizard_backend.pipeline import RuntimeConfigurationError, build_runtime_pipeline
++from grand_wizard_backend.serialization import decode_clip_job, to_primitive
+ from grand_wizard_backend.ports import (
+     AttachNarrationRequest,
+     AudioExtractionRequest,
+@@ -112,6 +125,7 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
+                 temp_dir=temp_dir,
+                 ffmpeg_executable="ffmpeg-test",
+                 runner=runner,
++                probe_runner=RecordingClipProbe(duration_ms=5_000),
+             )
+             source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4", duration_ms=65_000)
+ 
+@@ -150,11 +164,17 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
+             self.assertEqual(clip.source_range, highlight.source_range)
+             self.assertEqual(clip.video_codec, "source")
+             self.assertEqual(clip.audio_codec, "source")
++            self.assertIsNotNone(clip.timing_verification)
++            self.assertTrue(clip.timing_verification.verified)
++            self.assertEqual(clip.timing_verification.tolerance_ms, CLIP_TIMING_TOLERANCE_MS)
+             self.assertEqual(narrated.source_range, highlight.source_range)
+             self.assertEqual(narrated.narration_asset_id, MediaAssetId("narration-01"))
+             self.assertIn("-ss", runner.commands[0])
+-            self.assertIn("10.000", runner.commands[3])
+-            self.assertIn("copy", runner.commands[3])
++            render_args = runner.commands[3]
++            self.assertLess(render_args.index("-i"), render_args.index("-ss"))
++            self.assertIn("libx264", render_args)
++            self.assertIn("aac", render_args)
++            self.assertNotIn("copy", render_args)
+ 
+     def test_temp_media_filenames_stay_safe_for_long_job_ids(self) -> None:
+         from grand_wizard_backend.domain import ClipJobId
+@@ -170,6 +190,7 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
+                 temp_dir=temp_dir,
+                 ffmpeg_executable="ffmpeg-test",
+                 runner=runner,
++                probe_runner=RecordingClipProbe(duration_ms=1_000),
+             )
+             long_job_id = ClipJobId("job-" + "long-" * 35)
+             source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4", duration_ms=1_000)
+@@ -232,6 +253,248 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
+                     ClipRenderRequest(job_id=clip_job_id(), owner_id="owner-browser", source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=65_000), highlight=highlight)
+                 )
+ 
++    def test_render_fails_closed_when_probe_reports_keyframe_sized_snap(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            source_path = Path(temp_dir) / "source.mp4"
++            source_path.write_bytes(b"source")
++            highlight = HighlightRange(
++                highlight_id=HighlightId("highlight-01"),
++                source_range=TimestampRange(2_350, 6_650),
++                title="Bad snap",
++                reason="Would start on an earlier keyframe",
++                source_segment_ids=(TranscriptSegmentId("seg-01"),),
++            )
++            asset_store = LocalAssetStore()
++            processor = FfmpegMediaProcessor(
++                asset_store,
++                StaticMediaSourceLoader(str(source_path)),
++                temp_dir=temp_dir,
++                ffmpeg_executable="ffmpeg-test",
++                runner=RecordingFfmpegRunner(),
++                probe_runner=RecordingClipProbe(duration_ms=4_300, video_start_ms=-350.0),
++            )
++
++            with self.assertRaisesRegex(ValueError, "timing verification failed"):
++                processor.render_clip(
++                    ClipRenderRequest(
++                        job_id=clip_job_id(),
++                        owner_id="owner-browser",
++                        source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=8_000),
++                        highlight=highlight,
++                    )
++                )
++            with self.assertRaises(KeyError):
++                asset_store.get_bytes(MediaAssetId("job-raw-gameplay-highlight-01-clip"))
++
++
++    def test_render_fails_closed_when_rendered_content_starts_on_keyframe_snap(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            temp_path = Path(temp_dir)
++            ffmpeg_executable = _ffmpeg_executable()
++            source_path = temp_path / "sparse-gop-source.mp4"
++            _write_sparse_gop_fixture(ffmpeg_executable, source_path)
++            asset_store = LocalAssetStore()
++            processor = FfmpegMediaProcessor(
++                asset_store,
++                StaticMediaSourceLoader(str(source_path)),
++                temp_dir=temp_dir,
++                ffmpeg_executable=ffmpeg_executable,
++                runner=KeyframeSnappingFfmpegRunner(ffmpeg_executable, snapped_start_ms=2_000),
++            )
++            highlight = HighlightRange(
++                highlight_id=HighlightId("highlight-01"),
++                source_range=TimestampRange(2_350, 6_650),
++                title="Bad snap",
++                reason="Would start on an earlier keyframe",
++                source_segment_ids=(TranscriptSegmentId("seg-01"),),
++            )
++
++            with self.assertRaisesRegex(ValueError, "video start offset .*exceeds"):
++                processor.render_clip(
++                    ClipRenderRequest(
++                        job_id=clip_job_id(),
++                        owner_id="owner-browser",
++                        source=media_source(f"file://{source_path}", duration_ms=8_000),
++                        highlight=highlight,
++                    )
++                )
++            with self.assertRaises(KeyError):
++                asset_store.get_bytes(MediaAssetId("job-raw-gameplay-highlight-01-clip"))
++
++    def test_render_fails_closed_when_expected_audio_stream_is_missing_from_output(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            temp_path = Path(temp_dir)
++            ffmpeg_executable = _ffmpeg_executable()
++            source_path = temp_path / "source-with-audio-and-video.mp4"
++            _write_sparse_gop_fixture(ffmpeg_executable, source_path)
++            asset_store = LocalAssetStore()
++            processor = FfmpegMediaProcessor(
++                asset_store,
++                StaticMediaSourceLoader(str(source_path)),
++                temp_dir=temp_dir,
++                ffmpeg_executable=ffmpeg_executable,
++                runner=DroppingAudioFfmpegRunner(ffmpeg_executable),
++            )
++            highlight = HighlightRange(
++                highlight_id=HighlightId("highlight-01"),
++                source_range=TimestampRange(2_350, 6_650),
++                title="Dropped audio",
++                reason="Output must keep retained source streams",
++                source_segment_ids=(TranscriptSegmentId("seg-01"),),
++            )
++
++            with self.assertRaisesRegex(ValueError, "output missing expected audio stream"):
++                processor.render_clip(
++                    ClipRenderRequest(
++                        job_id=clip_job_id(),
++                        owner_id="owner-browser",
++                        source=media_source(f"file://{source_path}", duration_ms=8_000),
++                        highlight=highlight,
++                    )
++                )
++            with self.assertRaises(KeyError):
++                asset_store.get_bytes(MediaAssetId("job-raw-gameplay-highlight-01-clip"))
++
++    def test_render_fails_closed_when_probe_payload_is_malformed(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            source_path = Path(temp_dir) / "source.mp4"
++            source_path.write_bytes(b"source")
++            highlight = HighlightRange(
++                highlight_id=HighlightId("highlight-01"),
++                source_range=TimestampRange(1_000, 2_000),
++                title="Malformed probe",
++                reason="Probe data must fail closed",
++                source_segment_ids=(TranscriptSegmentId("seg-01"),),
++            )
++            asset_store = LocalAssetStore()
++            processor = FfmpegMediaProcessor(
++                asset_store,
++                StaticMediaSourceLoader(str(source_path)),
++                temp_dir=temp_dir,
++                ffmpeg_executable="ffmpeg-test",
++                runner=RecordingFfmpegRunner(),
++                probe_runner=lambda _: "#format: frame checksums\n0, bad\n",
++            )
++
++            with self.assertRaisesRegex(ValueError, "timing probe malformed"):
++                processor.render_clip(
++                    ClipRenderRequest(
++                        job_id=clip_job_id(),
++                        owner_id="owner-browser",
++                        source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4", duration_ms=8_000),
++                        highlight=highlight,
++                    )
++                )
++            with self.assertRaises(KeyError):
++                asset_store.get_bytes(MediaAssetId("job-raw-gameplay-highlight-01-clip"))
++
++    def test_render_clip_cuts_non_keyframe_real_media_and_preserves_source_time_payloads(self) -> None:
++        with tempfile.TemporaryDirectory() as temp_dir:
++            temp_path = Path(temp_dir)
++            ffmpeg_executable = _ffmpeg_executable()
++            source_path = temp_path / "sparse-gop-source.mp4"
++            _write_sparse_gop_fixture(ffmpeg_executable, source_path)
++            asset_store = LocalAssetStore()
++            processor = FfmpegMediaProcessor(
++                asset_store,
++                StaticMediaSourceLoader(str(source_path)),
++                temp_dir=temp_dir,
++                ffmpeg_executable=ffmpeg_executable,
++            )
++            highlight = HighlightRange(
++                highlight_id=HighlightId("highlight-01"),
++                source_range=TimestampRange(2_350, 6_650),
++                title="Between keyframes",
++                reason="Exercises accurate clipping away from GOP boundaries",
++                source_segment_ids=(TranscriptSegmentId("seg-01"), TranscriptSegmentId("seg-02")),
++            )
++            clip = processor.render_clip(
++                ClipRenderRequest(
++                    job_id=clip_job_id(),
++                    owner_id="owner-browser",
++                    source=media_source(f"file://{source_path}", duration_ms=8_000),
++                    highlight=highlight,
++                )
++            )
++
++            self.assertEqual(clip.source_range, highlight.source_range)
++            timing = clip.timing_verification
++            self.assertIsNotNone(timing)
++            self.assertTrue(timing.verified)
++            self.assertEqual(timing.tolerance_ms, CLIP_TIMING_TOLERANCE_MS)
++            self.assertLessEqual(abs(timing.duration_offset_ms), CLIP_TIMING_TOLERANCE_MS)
++            self.assertLessEqual(abs(timing.video_start_offset_ms), CLIP_TIMING_TOLERANCE_MS)
++            self.assertLessEqual(abs(timing.video_end_offset_ms), CLIP_TIMING_TOLERANCE_MS)
++            self.assertLessEqual(abs(timing.audio_start_offset_ms), CLIP_TIMING_TOLERANCE_MS)
++            self.assertLessEqual(abs(timing.audio_end_offset_ms), CLIP_TIMING_TOLERANCE_MS)
++            self.assertLessEqual(timing.max_audio_video_boundary_skew_ms, CLIP_TIMING_TOLERANCE_MS)
++            self.assertLessEqual(timing.stream_duration_mismatch_ms, CLIP_TIMING_TOLERANCE_MS)
++
++            rendered_path = temp_path / "rendered-from-asset.mp4"
++            rendered_path.write_bytes(asset_store.get_bytes(clip.asset_id))
++            first_frame_luma = _first_decoded_luma(ffmpeg_executable, rendered_path, ignore_editlist=True)
++            keyframe_luma = _first_decoded_luma(ffmpeg_executable, source_path, start_ms=2_000)
++            requested_luma = _first_decoded_luma(ffmpeg_executable, source_path, start_ms=2_350)
++            self.assertLess(abs(first_frame_luma - requested_luma), 8)
++            self.assertGreater(abs(first_frame_luma - keyframe_luma), 25)
++
++            source_audio = _decode_audio_samples(ffmpeg_executable, source_path, start_ms=2_000, duration_ms=1_200)
++            clip_audio = _decode_audio_samples(
++                ffmpeg_executable,
++                rendered_path,
++                start_ms=0,
++                duration_ms=750,
++                ignore_editlist=True,
++            )
++            measured_audio_start_ms = _best_audio_source_offset_ms(source_audio, clip_audio, base_source_ms=2_000)
++            self.assertLessEqual(abs(measured_audio_start_ms - highlight.source_range.start_ms), CLIP_TIMING_TOLERANCE_MS)
++
++            transcript = transcript_segment("seg-01", 2_300, 4_100)
++            full_text_output = FullTextOutputArtifact(
++                asset_id=MediaAssetId("full-text"),
++                uri="local://jobs/job-raw-gameplay/full-text.json",
++                transcript_text="The hook lands clearly.",
++                summary="A concise source-time summary.",
++                segment_count=1,
++            )
++            highlight_text = HighlightTextOutputArtifact(
++                highlight_id=highlight.highlight_id,
++                by_platform={
++                    PlatformId("tiktok"): PlatformHighlightText(
++                        platform_id=PlatformId("tiktok"),
++                        headline="Hook",
++                        caption="The original source-time hook lands clearly.",
++                        tags=("#gw",),
++                    )
++                },
++            )
++            job = ClipJob(
++                job_id=clip_job_id(),
++                owner_id="owner-browser",
++                source=media_source(f"file://{source_path}", duration_ms=8_000),
++                state=ClipJobState.DELIVERED,
++                state_history=tuple(JobStateEvent(state, index) for index, state in enumerate(WORKFLOW_STATES)),
++                transcript_segments=(transcript,),
++                highlights=(highlight,),
++                rendered_clips=(clip,),
++                full_text_output=full_text_output,
++                highlight_text_outputs=(highlight_text,),
++                delivery=DeliveryManifest(
++                    clip_assets=(clip,),
++                    full_text_output=full_text_output,
++                    highlight_text_outputs=(highlight_text,),
++                ),
++            )
++            payload = to_primitive(job)
++            decoded = decode_clip_job(payload)
++            self.assertEqual(decoded.highlights[0].source_range, highlight.source_range)
++            self.assertEqual(decoded.highlights[0].source_segment_ids, highlight.source_segment_ids)
++            self.assertEqual(decoded.transcript_segments[0].source_range, transcript.source_range)
++            self.assertEqual(decoded.rendered_clips[0].source_range, highlight.source_range)
++            self.assertEqual(decoded.delivery.clip_assets[0].source_range, highlight.source_range)
++            self.assertEqual(decoded.delivery.highlight_text_outputs[0].by_platform[PlatformId("tiktok")].caption, highlight_text.by_platform[PlatformId("tiktok")].caption)
++            self.assertEqual(decoded.delivery.clip_assets[0].timing_verification, timing)
++
+ 
+ class OpenAITranscriptionBoundaryTests(unittest.TestCase):
+     def test_whisper_payload_and_batch_offset_math_are_deterministic(self) -> None:
+@@ -520,6 +783,287 @@ class RecordingFfmpegRunner:
+         Path(args[-1]).write_bytes(f"ffmpeg:{' '.join(args)}".encode())
+ 
+ 
++
++class KeyframeSnappingFfmpegRunner:
++    def __init__(self, ffmpeg_executable: str, *, snapped_start_ms: int) -> None:
++        self.ffmpeg_executable = ffmpeg_executable
++        self.snapped_start_ms = snapped_start_ms
++        self.commands: list[tuple[str, ...]] = []
++
++    def __call__(self, args: tuple[str, ...]) -> None:
++        self.commands.append(args)
++        source_path = args[args.index("-i") + 1]
++        duration = args[args.index("-t") + 1]
++        output_path = args[-1]
++        subprocess.run(
++            (
++                self.ffmpeg_executable,
++                "-y",
++                "-v",
++                "error",
++                "-ss",
++                f"{self.snapped_start_ms / 1000:.3f}",
++                "-i",
++                source_path,
++                "-t",
++                duration,
++                "-map",
++                "0:v:0?",
++                "-map",
++                "0:a:0?",
++                "-vf",
++                "setpts=PTS-STARTPTS",
++                "-af",
++                "asetpts=PTS-STARTPTS",
++                "-c:v",
++                "libx264",
++                "-pix_fmt",
++                "yuv420p",
++                "-preset",
++                "veryfast",
++                "-crf",
++                "18",
++                "-c:a",
++                "aac",
++                "-movflags",
++                "+faststart",
++                output_path,
++            ),
++            check=True,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++        )
++
++
++class DroppingAudioFfmpegRunner:
++    def __init__(self, ffmpeg_executable: str) -> None:
++        self.ffmpeg_executable = ffmpeg_executable
++        self.commands: list[tuple[str, ...]] = []
++
++    def __call__(self, args: tuple[str, ...]) -> None:
++        self.commands.append(args)
++        source_path = args[args.index("-i") + 1]
++        start = args[args.index("-ss") + 1]
++        duration = args[args.index("-t") + 1]
++        output_path = args[-1]
++        subprocess.run(
++            (
++                self.ffmpeg_executable,
++                "-y",
++                "-v",
++                "error",
++                "-i",
++                source_path,
++                "-ss",
++                start,
++                "-t",
++                duration,
++                "-map",
++                "0:v:0",
++                "-an",
++                "-vf",
++                "setpts=PTS-STARTPTS",
++                "-c:v",
++                "libx264",
++                "-pix_fmt",
++                "yuv420p",
++                "-preset",
++                "veryfast",
++                "-crf",
++                "18",
++                "-movflags",
++                "+faststart",
++                output_path,
++            ),
++            check=True,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE,
++        )
++
++class RecordingClipProbe:
++    def __init__(
++        self,
++        *,
++        duration_ms: int,
++        video_start_ms: float = 0.0,
++        video_end_ms: float | None = None,
++        audio_start_ms: float = 0.0,
++        audio_end_ms: float | None = None,
++    ) -> None:
++        self.commands: list[tuple[str, ...]] = []
++        self.duration_ms = duration_ms
++        self.video_start_ms = video_start_ms
++        self.video_end_ms = video_end_ms if video_end_ms is not None else duration_ms
++        self.audio_start_ms = audio_start_ms
++        self.audio_end_ms = audio_end_ms if audio_end_ms is not None else duration_ms
++
++    def __call__(self, args: tuple[str, ...]) -> str:
++        self.commands.append(args)
++        stream_specifier = args[args.index("-map") + 1]
++        if stream_specifier == "0:v:0":
++            return _framehash_text(self.video_start_ms, self.video_end_ms)
++        if stream_specifier == "0:a:0":
++            return _framehash_text(self.audio_start_ms, self.audio_end_ms)
++        raise AssertionError(f"unexpected stream probe {stream_specifier}")
++
++
++def _framehash_text(start_ms: float, end_ms: float) -> str:
++    start_pts = round(start_ms)
++    duration = round(end_ms - start_ms)
++    return (
++        "#format: frame checksums\n"
++        "#version: 2\n"
++        "#hash: SHA256\n"
++        "#tb 0: 1/1000\n"
++        "#stream#, dts,        pts, duration,     size, hash\n"
++        f"0,          {start_pts},          {start_pts},     {duration},     1, abc\n"
++    )
++
++
++def _ffmpeg_executable() -> str:
++    import imageio_ffmpeg
++
++    return str(imageio_ffmpeg.get_ffmpeg_exe())
++
++
++def _write_sparse_gop_fixture(ffmpeg_executable: str, output_path: Path) -> None:
++    video_filter = "nullsrc=size=64x64:rate=30:duration=8,geq=lum='mod(N*3,256)':cb='128':cr='128',format=yuv420p"
++    audio_filter = "anoisesrc=d=8:sample_rate=48000:amplitude=0.4:color=white:seed=12345"
++    subprocess.run(
++        (
++            ffmpeg_executable,
++            "-y",
++            "-f",
++            "lavfi",
++            "-i",
++            video_filter,
++            "-f",
++            "lavfi",
++            "-i",
++            audio_filter,
++            "-map",
++            "0:v:0",
++            "-map",
++            "1:a:0",
++            "-c:v",
++            "libx264",
++            "-pix_fmt",
++            "yuv420p",
++            "-g",
++            "60",
++            "-keyint_min",
++            "60",
++            "-sc_threshold",
++            "0",
++            "-bf",
++            "0",
++            "-preset",
++            "veryfast",
++            "-crf",
++            "12",
++            "-c:a",
++            "aac",
++            "-ar",
++            "48000",
++            "-ac",
++            "1",
++            "-movflags",
++            "+faststart",
++            str(output_path),
++        ),
++        check=True,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++    )
++
++
++def _first_decoded_luma(
++    ffmpeg_executable: str,
++    media_path: Path,
++    *,
++    start_ms: int | None = None,
++    ignore_editlist: bool = False,
++) -> float:
++    args = [ffmpeg_executable, "-v", "error"]
++    if ignore_editlist:
++        args.extend(("-ignore_editlist", "1"))
++    if start_ms is not None:
++        args.extend(("-ss", f"{start_ms / 1000:.3f}"))
++    args.extend(("-i", str(media_path), "-map", "0:v:0", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"))
++    result = subprocess.run(tuple(args), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++    if not result.stdout:
++        raise AssertionError("decoded frame was empty")
++    return sum(result.stdout) / len(result.stdout)
++
++
++def _decode_audio_samples(
++    ffmpeg_executable: str,
++    media_path: Path,
++    *,
++    start_ms: int,
++    duration_ms: int,
++    ignore_editlist: bool = False,
++    sample_rate_hz: int = 8_000,
++) -> list[int]:
++    args = [ffmpeg_executable, "-v", "error"]
++    if ignore_editlist:
++        args.extend(("-ignore_editlist", "1"))
++    args.extend(
++        (
++            "-ss",
++            f"{start_ms / 1000:.3f}",
++            "-t",
++            f"{duration_ms / 1000:.3f}",
++            "-i",
++            str(media_path),
++            "-map",
++            "0:a:0",
++            "-f",
++            "s16le",
++            "-acodec",
++            "pcm_s16le",
++            "-ac",
++            "1",
++            "-ar",
++            str(sample_rate_hz),
++            "-",
++        )
++    )
++    result = subprocess.run(tuple(args), check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++    samples = array("h")
++    samples.frombytes(result.stdout)
++    if os.sys.byteorder != "little":
++        samples.byteswap()
++    return list(samples)
++
++
++def _best_audio_source_offset_ms(
++    source_samples: list[int],
++    clip_samples: list[int],
++    *,
++    base_source_ms: int,
++    sample_rate_hz: int = 8_000,
++) -> float:
++    window_size = min(2_400, len(source_samples), len(clip_samples))
++    if window_size <= 0:
++        raise AssertionError("audio marker samples were empty")
++    stride = 4
++    downsample = 2
++    clip_window = clip_samples[:window_size:downsample]
++    clip_mean = sum(clip_window) / len(clip_window)
++    centered_clip = [sample - clip_mean for sample in clip_window]
++    best_score: float | None = None
++    best_offset = 0
++    for offset in range(0, len(source_samples) - window_size, stride):
++        source_window = source_samples[offset : offset + window_size : downsample]
++        source_mean = sum(source_window) / len(source_window)
++        score = sum((source_window[index] - source_mean) * centered_clip[index] for index in range(len(centered_clip)))
++        if best_score is None or score > best_score:
++            best_score = score
++            best_offset = offset
++    return base_source_ms + best_offset * 1000 / sample_rate_hz
++
++
+ class RecordingTranscriptionOpenAIClient:
+     def __init__(self, segments: list[dict] | None = None) -> None:
+         self.requests: list[dict] = []
