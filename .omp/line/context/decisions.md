@@ -13,3 +13,4 @@ T8 — Clamp only narrow Whisper batch-boundary drift at the transcription adapt
 T9 — Default clips keep original video and audio without generated narration — owner wants short-form source clips plus platform captions, so TTS/mux narration is no longer on the production path.
 T9 — Reuse persisted clip_jobs for owner-scoped delivered-results library — avoids duplicating delivery payloads while binding every result/read/advance path to the authenticated owner scope.
 T11 — Use UUIDv4-style opaque upload/job IDs behind an injectable generator seam — prevents same-metadata uploads/jobs from overwriting each other while preserving owner-scoped paths and readable filenames.
+T14 — Treat backend `failed` job payloads as browser-terminal processing errors — stops infinite advance loops while preserving delivered-result fetching and safe owner-visible failure text.
