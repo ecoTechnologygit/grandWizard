@@ -653,6 +653,13 @@ class OpenAIResponsesValidationTests(unittest.TestCase):
 
         self.assertEqual(result.full_text_output.summary, "A concise summary.")
         self.assertIn(b"Short caption", asset_store.get_bytes(result.full_text_output.asset_id))
+        self.assertEqual(result.full_text_output.download_url, result.full_text_output.uri)
+        artifact_payload = json.loads(asset_store.get_bytes(result.full_text_output.asset_id))
+        self.assertEqual(artifact_payload["summary"], "A concise summary.")
+        self.assertEqual(artifact_payload["transcript_text"], "The hook lands clearly.")
+        self.assertEqual(artifact_payload["segments"][0]["start_ms"], 1_000)
+        self.assertEqual(artifact_payload["highlights"][0]["id"], "highlight-01")
+        self.assertEqual(artifact_payload["platform_copy"]["highlight-01"]["tiktok"]["caption"], "Short caption")
 
         invalid_payloads = (
             {"full_transcript_summary": "Bad", "highlights": [{"id": "highlight-01", "platforms": {"instagram": {"headline": "x", "caption": "x", "tags": []}}}]},
@@ -671,6 +678,64 @@ class OpenAIResponsesValidationTests(unittest.TestCase):
                         )
                     )
 
+
+    def test_text_generator_derives_browser_download_url_for_firebase_sidecar_and_tolerates_unavailable_urls(self) -> None:
+        source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4")
+        segment = transcript_segment("seg-01", 1_000, 4_000)
+        highlight = HighlightRange(
+            highlight_id=HighlightId("highlight-01"),
+            source_range=TimestampRange(1_000, 4_000),
+            title="Hook",
+            reason="Good",
+            source_segment_ids=(TranscriptSegmentId("seg-01"),),
+        )
+        config = PlatformTextConfig(
+            platform_id=PlatformId("tiktok"),
+            display_name="TikTok",
+            prompt_description="Short hook",
+            max_caption_chars=20,
+            headline_required=True,
+            hashtag_style="2 tags",
+        )
+        response_payload = {
+            "full_transcript_summary": "A concise summary.",
+            "highlights": [
+                {
+                    "id": "highlight-01",
+                    "platforms": {"tiktok": {"headline": "Hook", "caption": "Short caption", "tags": ["#gw"]}},
+                }
+            ],
+        }
+        request = TextGenerationRequest(
+            job_id=clip_job_id(),
+            source=source,
+            transcript_segments=(segment,),
+            highlights=(highlight,),
+            platform_configs=(config,),
+        )
+        firebase_store = FirebaseAssetStore(RecordingBucket("grand-wizard-test.appspot.com"))
+        firebase_result = OpenAIResponsesTextGenerationService(
+            RecordingResponsesClient(response_payload),
+            firebase_store,
+            model="gpt-test",
+        ).generate(request)
+
+        self.assertTrue(firebase_result.full_text_output.download_url.startswith("https://firebasestorage.googleapis.com/"))
+        self.assertIn("grand-wizard%2Fjob-raw-gameplay-full-text", firebase_result.full_text_output.download_url)
+        firebase_payload = json.loads(firebase_store.get_bytes(firebase_result.full_text_output.asset_id))
+        self.assertEqual(firebase_payload["platform_copy"]["highlight-01"]["tiktok"]["caption"], "Short caption")
+
+        for store in (NonBrowserDownloadAssetStore(), FailingDownloadUrlAssetStore()):
+            with self.subTest(store=store.__class__.__name__):
+                result = OpenAIResponsesTextGenerationService(
+                    RecordingResponsesClient(response_payload),
+                    store,
+                    model="gpt-test",
+                ).generate(request)
+
+                self.assertIsNone(result.full_text_output.download_url)
+                self.assertTrue(result.full_text_output.uri.startswith("local://assets/"))
+                self.assertIn(b"Short caption", store.get_bytes(result.full_text_output.asset_id))
 
 class ProductionConfigurationFailureTests(unittest.TestCase):
     def test_missing_openai_key_fails_closed_without_token_leakage(self) -> None:
@@ -763,6 +828,15 @@ class RecordingBlob:
         self.content_type = content_type
         self.data = file_obj.read()
 
+
+class NonBrowserDownloadAssetStore(LocalAssetStore):
+    def download_url(self, uri: str) -> str:
+        return "gs://private-bucket/grand-wizard/job-raw-gameplay-full-text"
+
+
+class FailingDownloadUrlAssetStore(LocalAssetStore):
+    def download_url(self, uri: str) -> str:
+        raise RuntimeError("token service unavailable")
 
 class StaticMediaSourceLoader:
     def __init__(self, local_path: str) -> None:

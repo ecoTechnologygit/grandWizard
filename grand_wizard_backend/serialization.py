@@ -157,6 +157,7 @@ def _decode_full_text_output(payload: object) -> FullTextOutputArtifact | None:
         transcript_text=_str(mapping, "transcript_text"),
         summary=_str(mapping, "summary"),
         segment_count=_int(mapping, "segment_count"),
+        download_url=str(mapping["download_url"]) if mapping.get("download_url") else None,
     )
 
 

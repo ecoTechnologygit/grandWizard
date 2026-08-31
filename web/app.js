@@ -390,6 +390,7 @@
       renderClips(clips, highlights),
       "</article>",
       "<article class=\"result-card result-card--wide\"><h3>Transcript and summary</h3>",
+      renderFullTextDownload(fullText, job),
       "<p>" + escapeHtml(fullText.summary || "No summary returned.") + "</p>",
       "<div class=\"transcript-box\">" + escapeHtml(fullText.transcript_text || "No transcript returned.") + "</div>",
       "</article>",
@@ -412,6 +413,25 @@
       renderMetric("Content type", contentType) +
       access +
       "</article>";
+  }
+
+  function renderFullTextDownload(fullText, job) {
+    var downloadUrl = fullText && fullText.download_url;
+    if (isBrowserReadableUrl(downloadUrl)) {
+      var safeUrl = String(downloadUrl).trim();
+      return "<a class=\"download-link\" href=\"" + escapeHtml(safeUrl) + "\" download=\"" + escapeHtml(transcriptMetadataFilename(job)) + "\" target=\"_blank\" rel=\"noopener\">Download transcript/metadata</a>";
+    }
+    return "<span class=\"download-link download-link--disabled\">Transcript/metadata download unavailable</span>";
+  }
+
+  function isBrowserReadableUrl(value) {
+    return typeof value === "string" && /^(https?:|file:|local:)/.test(value.trim());
+  }
+
+  function transcriptMetadataFilename(job) {
+    var rawJobId = String((job && job.job_id) || "grand-wizard");
+    var safeJobId = rawJobId.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "grand-wizard";
+    return safeJobId + "-transcript-metadata.json";
   }
 
   function renderLibrary(target, payload, onSelect) {

@@ -1316,42 +1316,28 @@ class OpenAIResponsesTextGenerationService:
         if set(outputs_by_id) != highlight_ids:
             raise ValueError("OpenAI text output must include copy for every highlight")
         transcript_text = " ".join(segment.text for segment in request.transcript_segments)
-        artifact_payload = {
-            "source_uri": request.source.original_uri,
-            "summary": summary,
-            "transcript_text": transcript_text,
-            "segments": [_segment_payload(segment) for segment in request.transcript_segments],
-            "highlights": [
-                {
-                    "id": highlight.highlight_id.value,
-                    "start_ms": highlight.source_range.start_ms,
-                    "end_ms": highlight.source_range.end_ms,
-                    "title": highlight.title,
-                    "reason": highlight.reason,
-                    "segment_ids": [segment_id.value for segment_id in highlight.source_segment_ids],
-                }
-                for highlight in request.highlights
-            ],
-            "platform_copy": {
-                highlight_id: {
-                    platform_id.value: to_primitive(platform_text)
-                    for platform_id, platform_text in output.by_platform.items()
-                }
-                for highlight_id, output in outputs_by_id.items()
-            },
-        }
+        artifact_payload = _full_text_artifact_payload(
+            source=request.source,
+            summary=summary,
+            transcript_text=transcript_text,
+            transcript_segments=request.transcript_segments,
+            highlights=request.highlights,
+            highlight_outputs_by_id=outputs_by_id,
+        )
         asset_id = MediaAssetId(f"{request.job_id.value}-full-text")
         uri = self._asset_store.put_bytes(
             asset_id,
             "application/json",
             json.dumps(artifact_payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
         )
+        download_url = _asset_download_url(self._asset_store, uri)
         full_output = FullTextOutputArtifact(
             asset_id=asset_id,
             uri=uri,
             transcript_text=transcript_text,
             summary=summary,
             segment_count=len(request.transcript_segments),
+            download_url=download_url,
         )
         ordered_outputs = tuple(outputs_by_id[highlight.highlight_id.value] for highlight in request.highlights)
         return TextGenerationResult(full_output, ordered_outputs)
@@ -1552,6 +1538,40 @@ def _segment_payload(segment: TranscriptSegment) -> dict[str, object]:
         "confidence": segment.confidence,
     }
 
+def _full_text_artifact_payload(
+    *,
+    source: MediaSource,
+    summary: str,
+    transcript_text: str,
+    transcript_segments: tuple[TranscriptSegment, ...],
+    highlights: tuple[HighlightRange, ...],
+    highlight_outputs_by_id: Mapping[str, HighlightTextOutputArtifact],
+) -> dict[str, object]:
+    return {
+        "source_uri": source.original_uri,
+        "summary": summary,
+        "transcript_text": transcript_text,
+        "segments": [_segment_payload(segment) for segment in transcript_segments],
+        "highlights": [
+            {
+                "id": highlight.highlight_id.value,
+                "start_ms": highlight.source_range.start_ms,
+                "end_ms": highlight.source_range.end_ms,
+                "title": highlight.title,
+                "reason": highlight.reason,
+                "segment_ids": [segment_id.value for segment_id in highlight.source_segment_ids],
+            }
+            for highlight in highlights
+        ],
+        "platform_copy": {
+            highlight_id: {
+                platform_id.value: to_primitive(platform_text)
+                for platform_id, platform_text in output.by_platform.items()
+            }
+            for highlight_id, output in highlight_outputs_by_id.items()
+        },
+    }
+
 
 def _validated_segment_ids(value: object, known_segments: Mapping[str, TranscriptSegment]) -> tuple[TranscriptSegmentId, ...]:
     if not isinstance(value, list) or not value:
@@ -1608,10 +1628,15 @@ def _parse_gs_uri(uri: str) -> tuple[str, str] | None:
 
 def _asset_download_url(asset_store: Any, uri: str) -> str | None:
     download_url = getattr(asset_store, "download_url", None)
-    if callable(download_url):
-        return str(download_url(uri))
-    if uri.startswith(("http://", "https://", "file://", "local://")):
-        return uri
+    try:
+        raw_url = download_url(uri) if callable(download_url) else uri
+    except Exception:
+        return None
+    if not isinstance(raw_url, str):
+        return None
+    candidate = raw_url.strip()
+    if candidate.startswith(("http://", "https://", "file://", "local://")):
+        return candidate
     return None
 
 
@@ -1761,17 +1786,14 @@ class DeterministicNarrationService:
 
 
 class DeterministicTextGenerationService:
+    def __init__(self, asset_store: AssetStore) -> None:
+        self._asset_store = asset_store
+
     def generate(self, request: TextGenerationRequest) -> TextGenerationResult:
         if not request.platform_configs:
             raise ValueError("platform configs are required")
         transcript_text = " ".join(segment.text for segment in request.transcript_segments)
-        full_output = FullTextOutputArtifact(
-            asset_id=MediaAssetId(f"{request.job_id.value}-full-text"),
-            uri=f"local://jobs/{request.job_id.value}/full-text.json",
-            transcript_text=transcript_text,
-            summary=f"{request.source.filename}: {len(request.highlights)} highlight selected from {len(request.transcript_segments)} transcript segments.",
-            segment_count=len(request.transcript_segments),
-        )
+        summary = f"{request.source.filename}: {len(request.highlights)} highlight selected from {len(request.transcript_segments)} transcript segments."
         highlight_outputs: list[HighlightTextOutputArtifact] = []
         for highlight in request.highlights:
             by_platform: dict[Any, PlatformHighlightText] = {}
@@ -1786,6 +1808,32 @@ class DeterministicTextGenerationService:
             highlight_outputs.append(
                 HighlightTextOutputArtifact(highlight_id=highlight.highlight_id, by_platform=by_platform)
             )
+        outputs_by_id = {output.highlight_id.value: output for output in highlight_outputs}
+        asset_id = MediaAssetId(f"{request.job_id.value}-full-text")
+        uri = self._asset_store.put_bytes(
+            asset_id,
+            "application/json",
+            json.dumps(
+                _full_text_artifact_payload(
+                    source=request.source,
+                    summary=summary,
+                    transcript_text=transcript_text,
+                    transcript_segments=request.transcript_segments,
+                    highlights=request.highlights,
+                    highlight_outputs_by_id=outputs_by_id,
+                ),
+                sort_keys=True,
+                ensure_ascii=False,
+            ).encode("utf-8"),
+        )
+        full_output = FullTextOutputArtifact(
+            asset_id=asset_id,
+            uri=uri,
+            transcript_text=transcript_text,
+            summary=summary,
+            segment_count=len(request.transcript_segments),
+            download_url=_asset_download_url(self._asset_store, uri),
+        )
         return TextGenerationResult(full_output, tuple(highlight_outputs))
 
     @staticmethod

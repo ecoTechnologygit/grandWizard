@@ -223,6 +223,7 @@ class FullTextOutputArtifact:
     transcript_text: str
     summary: str
     segment_count: int
+    download_url: str | None = None
 
     def __post_init__(self) -> None:
         if self.segment_count <= 0:

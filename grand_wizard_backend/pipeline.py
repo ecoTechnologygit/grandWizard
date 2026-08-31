@@ -424,7 +424,7 @@ def _build_deterministic_pipeline(
             media_processor=DeterministicMediaProcessor(asset_store),
             transcriber=DeterministicTranscriptionService(),
             highlight_selector=DeterministicHighlightSelector(),
-            text_generator=DeterministicTextGenerationService(),
+            text_generator=DeterministicTextGenerationService(asset_store),
             delivery=LocalDeliveryService(),
             platform_registry=platform_registry or default_platform_registry(),
             id_generator=id_generator,

@@ -7,7 +7,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from threading import Thread
 
-from grand_wizard_backend.domain import ClipJobId, ClipJobState, PlatformId
+from grand_wizard_backend.domain import ClipJobId, ClipJobState, MediaAssetId, PlatformId
 from grand_wizard_backend.http_api import route
 from grand_wizard_backend.pipeline import (
     RuntimeConfigurationError,
@@ -130,6 +130,14 @@ class JobHttpApiTests(unittest.TestCase):
         manifest = json.loads(delivery.body)
         self.assertEqual(manifest, delivered["delivery"])
         self.assertEqual(manifest["clip_assets"][0]["source_range"], delivered["highlights"][0]["source_range"])
+        full_text_output = delivered["full_text_output"]
+        self.assertEqual(full_text_output["download_url"], f"local://assets/{job_id}-full-text")
+        self.assertEqual(manifest["full_text_output"]["download_url"], full_text_output["download_url"])
+        sidecar_payload = json.loads(self.pipeline.asset_store.get_bytes(MediaAssetId(full_text_output["asset_id"])))
+        self.assertEqual(sidecar_payload["summary"], full_text_output["summary"])
+        self.assertEqual(sidecar_payload["transcript_text"], full_text_output["transcript_text"])
+        self.assertEqual(sidecar_payload["segments"][0]["text"], "Opening context sets up the source footage.")
+        self.assertIn("Milestone reaction: The transcript marks this range as the strongest standalone posting hook.", sidecar_payload["platform_copy"]["highlight-01"]["tiktok"]["caption"])
 
 
     def test_delivered_job_library_is_owner_scoped_delivered_only_and_newest_first(self) -> None:
@@ -335,6 +343,11 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertEqual(result["source_video"]["filename"], "source-available.mp4")
         self.assertEqual(result["source_video"]["download_url"], "local://uploads/owner-browser/source-available.mp4")
         self.assertIsNone(result["source_video"]["unavailable_reason"])
+        self.assertEqual(result["delivery"]["full_text_output"]["download_url"], delivered["full_text_output"]["download_url"])
+        self.assertEqual(result["job"]["full_text_output"]["download_url"], delivered["full_text_output"]["download_url"])
+        cross_owner_body = cross_owner.body.decode()
+        self.assertNotIn(delivered["full_text_output"]["download_url"], cross_owner_body)
+        self.assertNotIn(delivered["full_text_output"]["summary"], cross_owner_body)
         self.assertEqual(cross_owner.status.value, 404)
         self.assertEqual(json.loads(cross_owner.body), {"error": "not found"})
 
@@ -465,8 +478,10 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertTrue(first_assets.isdisjoint(second_assets))
         self.assertTrue(delivered[0]["audio_batches"][0]["uri"].endswith("/job-opaque-001-audio-00"))
         self.assertTrue(delivered[1]["audio_batches"][0]["uri"].endswith("/job-opaque-002-audio-00"))
-        self.assertEqual(delivered[0]["full_text_output"]["uri"], "local://jobs/job-opaque-001/full-text.json")
-        self.assertEqual(delivered[1]["full_text_output"]["uri"], "local://jobs/job-opaque-002/full-text.json")
+        self.assertEqual(delivered[0]["full_text_output"]["uri"], "local://assets/job-opaque-001-full-text")
+        self.assertEqual(delivered[1]["full_text_output"]["uri"], "local://assets/job-opaque-002-full-text")
+        self.assertEqual(delivered[0]["full_text_output"]["download_url"], "local://assets/job-opaque-001-full-text")
+        self.assertEqual(delivered[1]["full_text_output"]["download_url"], "local://assets/job-opaque-002-full-text")
         self.assertEqual(delivered[0]["rendered_clips"][0]["filename"], "raw-gameplay-highlight-01.mp4")
         self.assertEqual(delivered[1]["rendered_clips"][0]["filename"], "raw-gameplay-highlight-01.mp4")
         round_tripped = [to_primitive(decode_clip_job(job)) for job in delivered]
@@ -476,6 +491,18 @@ class JobHttpApiTests(unittest.TestCase):
             [job["delivery"]["full_text_output"]["asset_id"] for job in round_tripped],
             ["job-opaque-001-full-text", "job-opaque-002-full-text"],
         )
+        legacy_payload = json.loads(json.dumps(delivered[0]))
+        del legacy_payload["full_text_output"]["download_url"]
+        del legacy_payload["delivery"]["full_text_output"]["download_url"]
+        legacy_round_trip = to_primitive(decode_clip_job(legacy_payload))
+        self.assertIsNone(legacy_round_trip["full_text_output"]["download_url"])
+        self.assertIsNone(legacy_round_trip["delivery"]["full_text_output"]["download_url"])
+        nullable_payload = json.loads(json.dumps(delivered[1]))
+        nullable_payload["full_text_output"]["download_url"] = None
+        nullable_payload["delivery"]["full_text_output"]["download_url"] = None
+        nullable_round_trip = to_primitive(decode_clip_job(nullable_payload))
+        self.assertIsNone(nullable_round_trip["full_text_output"]["download_url"])
+        self.assertIsNone(nullable_round_trip["delivery"]["full_text_output"]["download_url"])
 
     def test_default_upload_session_ids_are_uuid4(self) -> None:
         response = route(
@@ -935,6 +962,11 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
         self.assertEqual(openai_client.speech_requests, [])
         self.assertGreaterEqual(len(bucket.blobs), 3)
         self.assertTrue(all(name.startswith(("grand-wizard/", "uploads/")) for name in bucket.blobs))
+        self.assertIsNotNone(job.full_text_output)
+        self.assertTrue(job.full_text_output.download_url.startswith("https://firebasestorage.googleapis.com/"))
+        self.assertIn("grand-wizard%2F", job.full_text_output.download_url)
+        self.assertNotIn("gs://", job.full_text_output.download_url)
+        self.assertEqual(job.delivery.full_text_output.download_url, job.full_text_output.download_url)
 
         result_response = route(
             "GET",
@@ -943,11 +975,14 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
             AUTH_HEADERS,
             settings,
         )
-        source_video = json.loads(result_response.body)["source_video"]
+        result_payload = json.loads(result_response.body)
+        source_video = result_payload["source_video"]
         self.assertEqual(result_response.status.value, 200)
         self.assertTrue(source_video["download_url"].startswith("https://firebasestorage.googleapis.com/"))
         self.assertIn("uploads%2Fowner-browser%2Fsession%2Fraw-gameplay.mp4", source_video["download_url"])
         self.assertIsNone(source_video["unavailable_reason"])
+        self.assertEqual(result_payload["delivery"]["full_text_output"]["download_url"], job.full_text_output.download_url)
+        self.assertEqual(result_payload["job"]["full_text_output"]["download_url"], job.full_text_output.download_url)
 
     def test_production_upload_session_uses_firebase_storage_resumable_boundary(self) -> None:
         settings = RuntimeSettings.from_env(

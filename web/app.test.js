@@ -273,7 +273,7 @@ async function testWorkflowContract() {
         },
         delivery: {
           clip_assets: [{ filename: "opening-hook.mp4", download_url: "https://storage.example/opening-hook.mp4?token=abc", byte_size: 1000, video_codec: "h264", audio_codec: "aac", source_range: { start_ms: 1000, end_ms: 9000 } }],
-          full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 },
+          full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: "https://storage.example/full-text.json?token=full" },
           highlight_text_outputs: [{ highlight_id: "highlight-1", by_platform: { tiktok: { platform_id: "tiktok", headline: "Opening hook", caption: "Post this hook", tags: ["#clip"] } } }]
         },
         source_video: { filename: "match-film.mov", content_type: "video/quicktime", download_url: "https://storage.example/source.mov?token=source", unavailable_reason: null }
@@ -570,7 +570,7 @@ async function testUiDeliveredWorkflowRendering() {
       resultCalls += 1;
       return response(200, {
         job: { job_id: "job-ui-delivered", owner_id: "owner-browser", state: "delivered", source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" }, highlights: [] },
-        delivery: { clip_assets: [], full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 }, highlight_text_outputs: [] },
+        delivery: { clip_assets: [], full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: "https://storage.example/full-text.json?token=ui" }, highlight_text_outputs: [] },
         source_video: null
       });
     }
@@ -606,7 +606,7 @@ async function testRenderDownloadLinks() {
     },
     delivery: {
       clip_assets: [{ filename: "opening-hook.mp4", download_url: "https://storage.example/opening-hook.mp4?token=abc", byte_size: 1000, video_codec: "h264", audio_codec: "aac", source_range: { start_ms: 1000, end_ms: 9000 } }],
-      full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 },
+      full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: "https://storage.example/full-text.json?token=a&owner=owner-browser" },
       highlight_text_outputs: []
     },
     source_video: { filename: "match-film.mov", content_type: "video/quicktime", download_url: "https://storage.example/source.mov?token=source", unavailable_reason: null }
@@ -618,6 +618,47 @@ async function testRenderDownloadLinks() {
   assert.match(target.innerHTML, />clips_ready</);
   assert.match(target.innerHTML, />Open source video<\/a>/);
   assert.match(target.innerHTML, /href="https:\/\/storage\.example\/source\.mov\?token=source"/);
+  assert.match(target.innerHTML, /href="https:\/\/storage\.example\/full-text\.json\?token=a&amp;owner=owner-browser"/);
+  assert.match(target.innerHTML, /download="job-123-transcript-metadata\.json"/);
+  assert.match(target.innerHTML, />Download transcript\/metadata<\/a>/);
+  assert.match(target.innerHTML, /Tight summary/);
+  assert.match(target.innerHTML, /Full transcript/);
+}
+
+async function testRenderUnavailableFullTextDownload() {
+  const unavailableCases = [
+    { label: "null", artifact: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: null } },
+    { label: "blank", artifact: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: "   " } },
+    { label: "internal", artifact: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, uri: "gs://private-bucket/full-text.json", download_url: "gs://private-bucket/full-text.json" } }
+  ];
+  unavailableCases.forEach((testCase) => {
+    const target = {
+      className: "",
+      innerHTML: "",
+      querySelectorAll: () => []
+    };
+    app.renderResults(target, {
+      job: {
+        job_id: "job-123",
+        state: "delivered",
+        source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
+        highlights: []
+      },
+      delivery: {
+        clip_assets: [],
+        full_text_output: testCase.artifact,
+        highlight_text_outputs: []
+      },
+      source_video: null
+    });
+
+    assert.match(target.innerHTML, /Transcript\/metadata download unavailable/);
+    assert.match(target.innerHTML, /Tight summary/);
+    assert.match(target.innerHTML, /Full transcript/);
+    assert.doesNotMatch(target.innerHTML, /Download transcript\/metadata<\/a>/);
+    assert.doesNotMatch(target.innerHTML, /href=/);
+    assert.doesNotMatch(target.innerHTML, /gs:\/\/private-bucket/);
+  });
 }
 
 async function testLibraryFetchRenderAndUnavailableSource() {
@@ -773,6 +814,7 @@ async function main() {
   await testUiDeliveredWorkflowRendering();
   await testRenderDownloadLinks();
   await testLibraryFetchRenderAndUnavailableSource();
+  await testRenderUnavailableFullTextDownload();
   await testSafeErrorStages();
   console.log("web console contract smoke passed");
 }
