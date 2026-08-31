@@ -804,6 +804,46 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertEqual(missing_delete.status.value, 404)
         self.assertEqual(json.loads(relisted.body)["templates"], [])
 
+    def test_job_create_rejects_payload_owner_before_foreign_template_resolution(self) -> None:
+        pipeline = build_local_pipeline(
+            id_generator=id_sequence(
+                "template-rival-secret",
+                "source-leak-attempt",
+                "job-leak-attempt",
+            )
+        )
+        pipeline_factory = lambda: pipeline
+        foreign_template = pipeline.create_caption_template(
+            owner_id="other-owner",
+            display_name="Rival secret style",
+            platform_label="TikTok",
+            caption_style_prompt="Leaked prompt that must never appear in create errors.",
+            display_label="Secret caption",
+        )
+
+        response = route(
+            "POST",
+            "/jobs",
+            pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                create_payload(
+                    owner_id="other-owner",
+                    source_uri="local://uploads/other-owner/private-source.mp4",
+                    caption_template_ids=[foreign_template.template_id.value],
+                )
+            ),
+        )
+
+        self.assertEqual(response.status.value, 404)
+        self.assertEqual(json.loads(response.body), {"error": "not found"})
+        body_text = response.body.decode()
+        self.assertNotIn(foreign_template.template_id.value, body_text)
+        self.assertNotIn("Rival secret style", body_text)
+        self.assertNotIn("Leaked prompt", body_text)
+        self.assertNotIn("other-owner", body_text)
+
     def test_selected_caption_templates_drive_generation_and_persisted_delivery(self) -> None:
         pipeline = build_local_pipeline(
             id_generator=id_sequence(
@@ -884,7 +924,10 @@ class JobHttpApiTests(unittest.TestCase):
 
         self.assertEqual(injection_attempt.status.value, 400)
         self.assertIn("unsupported job request field", json.loads(injection_attempt.body)["message"])
-        self.assertEqual(wrong_owner_select.status.value, 400)
+        self.assertEqual(wrong_owner_select.status.value, 404)
+        self.assertEqual(json.loads(wrong_owner_select.body), {"error": "not found"})
+        self.assertNotIn(first_id, wrong_owner_select.body.decode())
+        self.assertNotIn("other-owner", wrong_owner_select.body.decode())
         self.assertEqual(create.status.value, 201)
         created = json.loads(create.body)
         self.assertEqual(created["job_id"], "job-template-driven")

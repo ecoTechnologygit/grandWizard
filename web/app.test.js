@@ -193,6 +193,45 @@ function makeElement(overrides = {}) {
   element.attributes = attributes;
   return element;
 }
+
+function makeTemplateListElement() {
+  const target = makeElement();
+  let html = "";
+  let editButtons = [];
+  let deleteButtons = [];
+  function buttonsFrom(attribute, value) {
+    const pattern = new RegExp(attribute + "=\"([^\"]+)\"", "g");
+    const buttons = [];
+    let match = pattern.exec(value);
+    while (match) {
+      const attributes = {};
+      attributes[attribute] = match[1];
+      buttons.push(makeElement({ attributes }));
+      match = pattern.exec(value);
+    }
+    return buttons;
+  }
+  Object.defineProperty(target, "innerHTML", {
+    configurable: true,
+    get: () => html,
+    set: (value) => {
+      html = String(value);
+      editButtons = buttonsFrom("data-edit-template", html);
+      deleteButtons = buttonsFrom("data-delete-template", html);
+    }
+  });
+  target.querySelectorAll = (selector) => {
+    if (selector === "[data-edit-template]") {
+      return editButtons;
+    }
+    if (selector === "[data-delete-template]") {
+      return deleteButtons;
+    }
+    return [];
+  };
+  return target;
+}
+
 function makeUiFixture(fetchImpl, options = {}) {
   const storageData = options.storageData || {};
   const storage = options.storage || {
@@ -244,8 +283,8 @@ function makeUiFixture(fetchImpl, options = {}) {
     "cancel-caption-template-edit": makeElement({ hidden: true }),
     "load-caption-templates": makeElement(),
     "caption-template-error": makeElement({ hidden: true }),
-    "caption-template-list": makeElement(),
-    "job-template-list": makeElement()
+    "caption-template-list": options.captionTemplateList || makeElement(),
+    "job-template-list": options.jobTemplateList || makeElement()
   };
   const platformInputs = [makeElement({ checked: true, value: "tiktok" })];
   const templateInputs = options.templateInputs || [];
@@ -887,20 +926,34 @@ async function testCaptionTemplateApiContracts() {
 
 async function testSettingsTemplateCrudUx() {
   const calls = [];
+  let failNextDelete = true;
   let templates = [];
   const fetchImpl = async (url, options) => {
     calls.push({ url, options });
     if (url.endsWith("/caption-templates") && options.method === "POST") {
       const body = JSON.parse(options.body);
-      templates = [Object.assign({ template_id: "template-created", owner_id: "owner-browser" }, body)];
+      templates = [Object.assign({ template_id: "template-created", owner_id: "owner-browser", created_at: "created-at" }, body)];
       return response(201, templates[0]);
+    }
+    if (url.endsWith("/caption-templates/template-created?owner_id=owner-browser") && options.method === "PUT") {
+      const body = JSON.parse(options.body);
+      templates = [Object.assign({}, templates[0], body, { template_id: "template-created", owner_id: "owner-browser", updated_at: "updated-at" })];
+      return response(200, templates[0]);
+    }
+    if (url.endsWith("/caption-templates/template-created?owner_id=owner-browser") && options.method === "DELETE") {
+      if (failNextDelete) {
+        failNextDelete = false;
+        return response(503, { error: "template store unavailable", message: "try again later" });
+      }
+      templates = [];
+      return response(200, { deleted: true });
     }
     if (url.endsWith("/caption-templates?owner_id=owner-browser") && options.method === "GET") {
       return response(200, { templates });
     }
     return response(404, { error: "not found" });
   };
-  const fixture = makeUiFixture(fetchImpl);
+  const fixture = makeUiFixture(fetchImpl, { captionTemplateList: makeTemplateListElement() });
   try {
     fixture.elements["caption-template-name"].value = "High energy";
     fixture.elements["caption-template-platform"].value = "TikTok";
@@ -909,13 +962,70 @@ async function testSettingsTemplateCrudUx() {
     fixture.elements["save-caption-template"].dispatch("click");
     await waitFor("template list render", () => fixture.elements["caption-template-list"].innerHTML.indexOf("High energy") >= 0);
 
+    assert.equal(calls[0].url, "https://backend.example/caption-templates");
+    assert.equal(calls[0].options.method, "POST");
     assert.equal(JSON.parse(calls[0].options.body).caption_style_prompt, "Write one energetic caption.");
     assert.equal(calls[1].url, "https://backend.example/caption-templates?owner_id=owner-browser");
+    assert.equal(calls[1].options.method, "GET");
     assert.match(fixture.elements["job-template-list"].innerHTML, /template-created/);
     assert.match(fixture.elements["job-template-list"].innerHTML, /High energy/);
     assert.equal(Object.values(fixture.storageData).some((value) => String(value).includes("Write one energetic caption")), false);
     assert.equal(fixture.elements["save-caption-template"].textContent, "Create template");
     assert.equal(fixture.elements["caption-template-prompt"].value, "");
+
+    const editButtons = fixture.elements["caption-template-list"].querySelectorAll("[data-edit-template]");
+    assert.equal(editButtons.length, 1);
+    editButtons[0].dispatch("click");
+    assert.equal(fixture.elements["caption-template-id"].value, "template-created");
+    assert.equal(fixture.elements["caption-template-name"].value, "High energy");
+    assert.equal(fixture.elements["caption-template-platform"].value, "TikTok");
+    assert.equal(fixture.elements["caption-template-display-label"].value, "Hook caption");
+    assert.equal(fixture.elements["caption-template-prompt"].value, "Write one energetic caption.");
+    assert.equal(fixture.elements["save-caption-template"].textContent, "Update template");
+    assert.equal(fixture.elements["cancel-caption-template-edit"].hidden, false);
+
+    fixture.elements["caption-template-name"].value = "Calm recap";
+    fixture.elements["caption-template-platform"].value = "Newsletter";
+    fixture.elements["caption-template-display-label"].value = "Recap caption";
+    fixture.elements["caption-template-prompt"].value = "Write calmly.";
+    fixture.elements["save-caption-template"].dispatch("click");
+    await waitFor("template list update", () => fixture.elements["caption-template-list"].innerHTML.indexOf("Calm recap") >= 0);
+
+    assert.equal(calls[2].url, "https://backend.example/caption-templates/template-created?owner_id=owner-browser");
+    assert.equal(calls[2].options.method, "PUT");
+    assert.deepEqual(JSON.parse(calls[2].options.body), {
+      owner_id: "owner-browser",
+      display_name: "Calm recap",
+      platform_label: "Newsletter",
+      display_label: "Recap caption",
+      caption_style_prompt: "Write calmly."
+    });
+    assert.equal(calls[3].url, "https://backend.example/caption-templates?owner_id=owner-browser");
+    assert.equal(calls[3].options.method, "GET");
+    assert.match(fixture.elements["job-template-list"].innerHTML, /template-created/);
+    assert.match(fixture.elements["job-template-list"].innerHTML, /Calm recap/);
+    assert.doesNotMatch(fixture.elements["job-template-list"].innerHTML, /High energy/);
+    assert.equal(fixture.elements["save-caption-template"].textContent, "Create template");
+    assert.equal(fixture.elements["caption-template-id"].value, "");
+
+    const deleteButtons = fixture.elements["caption-template-list"].querySelectorAll("[data-delete-template]");
+    assert.equal(deleteButtons.length, 1);
+    deleteButtons[0].dispatch("click");
+    await waitFor("template delete error", () => fixture.elements["caption-template-error"].hidden === false);
+    assert.equal(calls[4].url, "https://backend.example/caption-templates/template-created?owner_id=owner-browser");
+    assert.equal(calls[4].options.method, "DELETE");
+    assert.match(fixture.elements["caption-template-error"].textContent, /caption template request: template store unavailable: try again later/);
+    assert.match(fixture.elements["caption-template-list"].innerHTML, /Calm recap/);
+    assert.match(fixture.elements["job-template-list"].innerHTML, /template-created/);
+
+    deleteButtons[0].dispatch("click");
+    await waitFor("template list delete", () => fixture.elements["caption-template-list"].innerHTML.indexOf("No backend caption templates") >= 0);
+    assert.equal(calls[5].url, "https://backend.example/caption-templates/template-created?owner_id=owner-browser");
+    assert.equal(calls[5].options.method, "DELETE");
+    assert.equal(calls[6].url, "https://backend.example/caption-templates?owner_id=owner-browser");
+    assert.equal(calls[6].options.method, "GET");
+    assert.match(fixture.elements["job-template-list"].innerHTML, /Default platform captions will be generated/);
+    assert.doesNotMatch(fixture.elements["job-template-list"].innerHTML, /template-created/);
   } finally {
     fixture.restore();
   }

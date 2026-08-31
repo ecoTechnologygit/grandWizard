@@ -35,3 +35,12 @@
 - Run the new local-server caption-template test directly.
 - Re-run the focused caption-template CRUD/owner isolation and selected-template job/delivery tests touched by T20.
 - Re-run the dependency-free website contract tests to verify Settings CRUD/select behavior remains intact.
+
+## Rework 2 approach
+- Fix job creation owner scoping at the HTTP boundary so authenticated requests cannot submit a different payload `owner_id` and reach selected-template resolution.
+- Add a backend regression proving a RuntimeSettings owner cannot create a job using another owner's existing template ID and that the error does not leak the foreign template prompt/snapshot.
+- Expand the Settings UI test to drive edit/update and delete through rendered controls, asserting backend `PUT`/`DELETE`, refreshed template list/selection state, and safe UI error recovery.
+
+## Rework 2 focused test plan
+- Run the targeted backend HTTP API regression(s) for wrong-owner selected-template creation.
+- Run `node web/app.test.js` to cover Settings template CRUD/select UX through the dependency-free UI path.

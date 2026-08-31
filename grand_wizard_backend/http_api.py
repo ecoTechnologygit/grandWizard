@@ -94,7 +94,7 @@ def route(
 
     make_pipeline = pipeline_factory or _default_pipeline_factory(runtime_settings)
     if normalized_method == "POST" and normalized_path == "/jobs":
-        return _create_job(make_pipeline, body)
+        return _create_job(make_pipeline, runtime_settings.owner_id, body)
     if normalized_method == "GET" and normalized_path == "/jobs":
         return _list_delivered_jobs(make_pipeline, runtime_settings.owner_id, query_params)
     if normalized_method == "POST" and normalized_path == "/jobs/sample":
@@ -262,12 +262,17 @@ def _delete_caption_template(
     return HttpJsonResponse(HTTPStatus.OK, {"deleted": True})
 
 
-def _create_job(pipeline_factory: Callable[[], ClipPipeline], body: bytes | str | None) -> HttpJsonResponse:
+def _create_job(pipeline_factory: Callable[[], ClipPipeline], authenticated_owner_id: str, body: bytes | str | None) -> HttpJsonResponse:
     request_payload = _json_payload(body)
     if isinstance(request_payload, HttpJsonResponse):
         return request_payload
+    owner_id = _authenticated_owner_scope_from_payload(request_payload, authenticated_owner_id)
+    if isinstance(owner_id, HttpJsonResponse):
+        return owner_id
     try:
         request = _create_request_from_payload(request_payload)
+        if request.owner_id != owner_id:
+            return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
         job = pipeline_factory().create(request)
     except RuntimeConfigurationError as exc:
         return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
