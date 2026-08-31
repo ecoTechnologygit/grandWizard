@@ -459,7 +459,6 @@ class _MaterializedFirebaseSource:
     identity: _FirebaseSourceIdentity
     local_size: int
     local_sha256: str
-    local_mtime_ns: int
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -529,7 +528,6 @@ class FirebaseStorageMediaSourceLoader:
             identity=identity,
             local_size=stat.st_size,
             local_sha256=local_sha256,
-            local_mtime_ns=stat.st_mtime_ns,
         )
         partial_metadata_path.write_text(json.dumps(materialized.to_json(), sort_keys=True), encoding="utf-8")
         partial_metadata_path.replace(metadata_path)
@@ -555,8 +553,6 @@ class FirebaseStorageMediaSourceLoader:
             return False
         if stored_metadata != materialized.to_json():
             return False
-        if stat.st_mtime_ns == materialized.local_mtime_ns:
-            return True
         return _file_sha256(local_path) == materialized.local_sha256
 
     def _source_identity(
@@ -566,14 +562,15 @@ class FirebaseStorageMediaSourceLoader:
         blob_name: str,
         blob: Any,
     ) -> _FirebaseSourceIdentity:
+        generation = _metadata_value(getattr(blob, "generation", None))
         return _FirebaseSourceIdentity(
             job_id=request.job_id.value,
             owner_id=request.owner_id,
             source_id=request.source.source_id.value,
             bucket_name=bucket_name,
             blob_name=blob_name,
-            generation=_metadata_value(getattr(blob, "generation", None)),
-            freshness=self._blob_freshness_signal(blob),
+            generation=generation,
+            freshness=None if generation is not None else self._blob_freshness_signal(blob),
         )
 
     @staticmethod
@@ -585,16 +582,10 @@ class FirebaseStorageMediaSourceLoader:
     @staticmethod
     def _blob_freshness_signal(blob: Any) -> str | None:
         fields: list[str] = []
-        for name in ("size", "crc32c", "md5_hash", "etag", "updated"):
+        for name in ("size", "crc32c", "md5_hash"):
             value = _metadata_value(getattr(blob, name, None))
             if value is not None:
                 fields.append(f"{name}={value}")
-        custom_metadata = getattr(blob, "metadata", None)
-        if isinstance(custom_metadata, Mapping):
-            for name in ("size", "crc32c", "md5_hash", "sha256", "checksum"):
-                value = _metadata_value(custom_metadata.get(name))
-                if value is not None:
-                    fields.append(f"metadata.{name}={value}")
         return "|".join(fields) if fields else None
 
     def _validated_blob_name(self, request: MediaSourceLoadRequest) -> tuple[str, str]:

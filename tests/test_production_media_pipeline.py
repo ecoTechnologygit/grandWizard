@@ -86,6 +86,33 @@ class FirebaseProductionStorageTests(unittest.TestCase):
             self.assertEqual(metadata["identity"]["generation"], "1")
             self.assertEqual(bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"].downloads, 1)
 
+    def test_generation_identity_ignores_metadata_only_freshness_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bucket = RecordingBucket("grand-wizard-test.appspot.com")
+            source_blob = RecordingBlob(data=b"video-source", generation="source-generation-01")
+            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = source_blob
+            loader = FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir)
+            request = MediaSourceLoadRequest(
+                job_id=clip_job_id(),
+                owner_id="owner-browser",
+                source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4"),
+            )
+
+            loaded = loader.load_source(request)
+            metadata = json.loads(Path(f"{loaded.local_path}.source.json").read_text())
+            self.assertEqual(metadata["identity"]["generation"], "source-generation-01")
+            self.assertIsNone(metadata["identity"]["freshness"])
+
+            source_blob.etag = "metadata-only-etag"
+            source_blob.updated = "metadata-only-update"
+            source_blob.metadata = {"checksum": "metadata-only-checksum"}
+
+            reused = loader.load_source(request)
+
+            self.assertEqual(reused.local_path, loaded.local_path)
+            self.assertEqual(Path(reused.local_path).read_bytes(), b"video-source")
+            self.assertEqual(source_blob.downloads, 1)
+
     def test_ffmpeg_extraction_and_render_reuse_one_verified_firebase_source(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             bucket = RecordingBucket("grand-wizard-test.appspot.com")
@@ -125,6 +152,30 @@ class FirebaseProductionStorageTests(unittest.TestCase):
             clip_source_path = runner.commands[1][runner.commands[1].index("-i") + 1]
             self.assertEqual(audio_source_path, clip_source_path)
             self.assertEqual(Path(audio_source_path).read_bytes(), b"video-source")
+
+    def test_loader_refreshes_same_size_stale_source_with_restored_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bucket = RecordingBucket("grand-wizard-test.appspot.com")
+            source_blob = RecordingBlob(data=b"source", generation="source-generation-01")
+            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = source_blob
+            loader = FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir)
+            request = MediaSourceLoadRequest(
+                job_id=clip_job_id(),
+                owner_id="owner-browser",
+                source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4"),
+            )
+
+            loaded = loader.load_source(request)
+            materialized_path = Path(loaded.local_path)
+            original_stat = materialized_path.stat()
+            materialized_path.write_bytes(b"staled")
+            os.utime(materialized_path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+
+            refreshed = loader.load_source(request)
+
+            self.assertEqual(refreshed.local_path, loaded.local_path)
+            self.assertEqual(materialized_path.read_bytes(), b"source")
+            self.assertEqual(source_blob.downloads, 2)
 
     def test_loader_refreshes_missing_empty_or_stale_materialized_source_before_reuse(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
