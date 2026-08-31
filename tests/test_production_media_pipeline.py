@@ -286,6 +286,75 @@ class FfmpegMediaProcessorTests(unittest.TestCase):
             with self.assertRaises(KeyError):
                 asset_store.get_bytes(MediaAssetId("job-raw-gameplay-highlight-01-clip"))
 
+
+    def test_render_fails_closed_when_rendered_content_starts_on_keyframe_snap(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            ffmpeg_executable = _ffmpeg_executable()
+            source_path = temp_path / "sparse-gop-source.mp4"
+            _write_sparse_gop_fixture(ffmpeg_executable, source_path)
+            asset_store = LocalAssetStore()
+            processor = FfmpegMediaProcessor(
+                asset_store,
+                StaticMediaSourceLoader(str(source_path)),
+                temp_dir=temp_dir,
+                ffmpeg_executable=ffmpeg_executable,
+                runner=KeyframeSnappingFfmpegRunner(ffmpeg_executable, snapped_start_ms=2_000),
+            )
+            highlight = HighlightRange(
+                highlight_id=HighlightId("highlight-01"),
+                source_range=TimestampRange(2_350, 6_650),
+                title="Bad snap",
+                reason="Would start on an earlier keyframe",
+                source_segment_ids=(TranscriptSegmentId("seg-01"),),
+            )
+
+            with self.assertRaisesRegex(ValueError, "video start offset .*exceeds"):
+                processor.render_clip(
+                    ClipRenderRequest(
+                        job_id=clip_job_id(),
+                        owner_id="owner-browser",
+                        source=media_source(f"file://{source_path}", duration_ms=8_000),
+                        highlight=highlight,
+                    )
+                )
+            with self.assertRaises(KeyError):
+                asset_store.get_bytes(MediaAssetId("job-raw-gameplay-highlight-01-clip"))
+
+    def test_render_fails_closed_when_expected_audio_stream_is_missing_from_output(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            temp_path = Path(temp_dir)
+            ffmpeg_executable = _ffmpeg_executable()
+            source_path = temp_path / "source-with-audio-and-video.mp4"
+            _write_sparse_gop_fixture(ffmpeg_executable, source_path)
+            asset_store = LocalAssetStore()
+            processor = FfmpegMediaProcessor(
+                asset_store,
+                StaticMediaSourceLoader(str(source_path)),
+                temp_dir=temp_dir,
+                ffmpeg_executable=ffmpeg_executable,
+                runner=DroppingAudioFfmpegRunner(ffmpeg_executable),
+            )
+            highlight = HighlightRange(
+                highlight_id=HighlightId("highlight-01"),
+                source_range=TimestampRange(2_350, 6_650),
+                title="Dropped audio",
+                reason="Output must keep retained source streams",
+                source_segment_ids=(TranscriptSegmentId("seg-01"),),
+            )
+
+            with self.assertRaisesRegex(ValueError, "output missing expected audio stream"):
+                processor.render_clip(
+                    ClipRenderRequest(
+                        job_id=clip_job_id(),
+                        owner_id="owner-browser",
+                        source=media_source(f"file://{source_path}", duration_ms=8_000),
+                        highlight=highlight,
+                    )
+                )
+            with self.assertRaises(KeyError):
+                asset_store.get_bytes(MediaAssetId("job-raw-gameplay-highlight-01-clip"))
+
     def test_render_fails_closed_when_probe_payload_is_malformed(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             source_path = Path(temp_dir) / "source.mp4"
@@ -713,6 +782,103 @@ class RecordingFfmpegRunner:
         self.commands.append(args)
         Path(args[-1]).write_bytes(f"ffmpeg:{' '.join(args)}".encode())
 
+
+
+class KeyframeSnappingFfmpegRunner:
+    def __init__(self, ffmpeg_executable: str, *, snapped_start_ms: int) -> None:
+        self.ffmpeg_executable = ffmpeg_executable
+        self.snapped_start_ms = snapped_start_ms
+        self.commands: list[tuple[str, ...]] = []
+
+    def __call__(self, args: tuple[str, ...]) -> None:
+        self.commands.append(args)
+        source_path = args[args.index("-i") + 1]
+        duration = args[args.index("-t") + 1]
+        output_path = args[-1]
+        subprocess.run(
+            (
+                self.ffmpeg_executable,
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                f"{self.snapped_start_ms / 1000:.3f}",
+                "-i",
+                source_path,
+                "-t",
+                duration,
+                "-map",
+                "0:v:0?",
+                "-map",
+                "0:a:0?",
+                "-vf",
+                "setpts=PTS-STARTPTS",
+                "-af",
+                "asetpts=PTS-STARTPTS",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "18",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "+faststart",
+                output_path,
+            ),
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+
+class DroppingAudioFfmpegRunner:
+    def __init__(self, ffmpeg_executable: str) -> None:
+        self.ffmpeg_executable = ffmpeg_executable
+        self.commands: list[tuple[str, ...]] = []
+
+    def __call__(self, args: tuple[str, ...]) -> None:
+        self.commands.append(args)
+        source_path = args[args.index("-i") + 1]
+        start = args[args.index("-ss") + 1]
+        duration = args[args.index("-t") + 1]
+        output_path = args[-1]
+        subprocess.run(
+            (
+                self.ffmpeg_executable,
+                "-y",
+                "-v",
+                "error",
+                "-i",
+                source_path,
+                "-ss",
+                start,
+                "-t",
+                duration,
+                "-map",
+                "0:v:0",
+                "-an",
+                "-vf",
+                "setpts=PTS-STARTPTS",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "18",
+                "-movflags",
+                "+faststart",
+                output_path,
+            ),
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
 
 class RecordingClipProbe:
     def __init__(

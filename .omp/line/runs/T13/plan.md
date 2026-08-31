@@ -1,20 +1,18 @@
-# T13 plan
+# T13 rework plan
 
 ## Approach
-- Add a named `CLIP_TIMING_TOLERANCE_MS = 40` contract and a structured render timing verification dataclass in `grand_wizard_backend/domain.py`.
-- Change `FfmpegMediaProcessor.render_clip` to accurate trim on the requested source timeline by decoding from the input start, using output-side trim duration, re-encoding video/audio, preserving optional source streams, and avoiding stream copy for highlight clips.
-- After ffmpeg render succeeds and before any upload/asset return, run `ffprobe` packet/frame JSON via the same injected executable path/runner conventions; compute signed source-relative boundary offsets, duration error, A/V boundary skew, and stream-duration mismatch; fail closed on malformed probe data or values outside 40 ms.
-- Keep deterministic/local processors from claiming timing verification by leaving the new timing field `None` unless a real production probe has succeeded.
-- Extend serialization decode to round-trip new timing metadata with backward-compatible missing-field handling.
-- Add a real-media regression in `tests/test_production_media_pipeline.py` that generates a fixed-rate audio+video fixture with sparse GOPs, renders a non-keyframe highlight, decodes/probes the output, and asserts timing/source metadata invariants. Update existing recording-runner assertions to expect re-encode/probe command shape without requiring real media.
+- Keep all work inside `/Users/nahomamanuel/grandWizard/.omp/line/worktrees/T13` on branch `line/T13`.
+- Inspect the existing T13 implementation in `grand_wizard_backend/adapters.py` and its focused production media tests to understand current render verification and fixtures.
+- Fix reviewer must-fix #1 at the production verification source: make render verification measure output boundaries against source timeline/content rather than the reset output timeline, with signed offsets preserving pre-roll/edit-list behavior and failing the known 350 ms keyframe snap before upload.
+- Fix reviewer must-fix #2 by determining the source stream set, requiring every retained source stream to exist in the rendered output, and failing closed with a clear render error if expected audio/video is missing.
+- Preserve original T13 acceptance criteria: 40 ms tolerance, post-ffmpeg probe before upload, malformed probe fail-closed behavior, immutable source-time metadata, retained audio/video tracks, and serialization/delivery compatibility.
 
-## Files to touch
-- `grand_wizard_backend/domain.py`
+## Files expected to touch
 - `grand_wizard_backend/adapters.py`
-- `grand_wizard_backend/serialization.py`
 - `tests/test_production_media_pipeline.py`
-- Run artifacts under `.omp/line/runs/T13/`
+- Run artifacts: `.omp/line/runs/T13/{plan,decision,handoff}.md`
 
 ## Focused test plan
-- Run the focused production media test module/class after implementation: `python -m unittest tests.test_production_media_pipeline.FfmpegMediaProcessorTests`.
-- If serialization coverage is added outside that class, run only the corresponding focused test method/class.
+- Run focused production media tests covering T13 render verification and serialization/delivery contracts.
+- Add/adjust regression tests so a keyframe-snapped render fails through the production verification path before upload and a both-stream source losing one expected stream does not upload or return a clip.
+- Run only the touched focused test module/test selections, not project-wide suites.

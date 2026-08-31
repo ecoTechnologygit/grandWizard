@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from array import array
 import hashlib
 import json
 import subprocess
+import shutil
+import sys
 from threading import Lock
 import tempfile
 from dataclasses import dataclass, replace
@@ -60,6 +63,12 @@ from .serialization import to_primitive
 
 
 CLIP_TIMING_TOLERANCE_MS = 40
+BOUNDARY_CONTENT_SEARCH_RADIUS_MS = 1_000
+VIDEO_BOUNDARY_SEARCH_STEP_MS = 20
+VIDEO_BOUNDARY_PROBE_PIXELS = 32
+AUDIO_BOUNDARY_PROBE_DURATION_MS = 500
+AUDIO_BOUNDARY_PROBE_SAMPLE_RATE_HZ = 8_000
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -534,6 +543,8 @@ class FfmpegMediaProcessor:
         loaded = self._source_loader.load_source(
             MediaSourceLoadRequest(job_id=request.job_id, owner_id=request.owner_id, source=request.source)
         )
+        source_path = Path(loaded.local_path)
+        expected_streams = self._probe_retained_source_streams(source_path)
         clip_dir = self._job_temp_dir(request.job_id, "clips")
         asset_id = MediaAssetId(f"{request.job_id.value}-{request.highlight.highlight_id.value}-clip")
         output_path = clip_dir / _temp_asset_filename(asset_id, ".mp4")
@@ -542,7 +553,7 @@ class FfmpegMediaProcessor:
             self._ffmpeg_executable,
             "-y",
             "-i",
-            loaded.local_path,
+            str(source_path),
             "-ss",
             _seconds(source_range.start_ms),
             "-t",
@@ -571,7 +582,7 @@ class FfmpegMediaProcessor:
         )
         self._runner(args)
         _require_non_empty_file(output_path, "rendered clip")
-        timing_verification = self._verify_clip_timing(output_path, source_range)
+        timing_verification = self._verify_clip_timing(source_path, output_path, source_range, expected_streams)
         uri = self._asset_store.put_file(asset_id, "video/mp4", str(output_path))
         download_url = _asset_download_url(self._asset_store, uri)
         with self._rendered_paths_lock:
@@ -661,28 +672,106 @@ class FfmpegMediaProcessor:
             raise ValueError(f"rendered clip timing probe failed: {message}") from exc
         return result.stdout
 
-    def _verify_clip_timing(self, output_path: Path, source_range: TimestampRange) -> ClipTimingVerification:
-        video_timing = self._probe_stream_timing(output_path, "0:v:0", "video")
-        audio_timing = self._probe_stream_timing(output_path, "0:a:0", "audio")
-        timings = tuple(timing for timing in (video_timing, audio_timing) if timing is not None)
+    def _probe_retained_source_streams(self, source_path: Path) -> frozenset[str]:
+        streams = frozenset(
+            stream_kind
+            for stream_kind, stream_specifier in (("video", "0:v:0"), ("audio", "0:a:0"))
+            if self._probe_stream_exists(source_path, stream_specifier, f"source {stream_kind}")
+        )
+        if not streams:
+            raise ValueError("source media contains no retained audio or video streams")
+        return streams
+
+    def _probe_stream_exists(self, media_path: Path, stream_specifier: str, label: str) -> bool:
+        frame_limit_flag = "-frames:v" if stream_specifier.startswith("0:v") else "-frames:a"
+        args = (
+            self._ffmpeg_executable,
+            "-v",
+            "error",
+            "-i",
+            str(media_path),
+            "-map",
+            stream_specifier,
+            frame_limit_flag,
+            "1",
+            "-f",
+            "framehash",
+            "-",
+        )
+        try:
+            framehash_output = self._probe_runner(args)
+        except _MissingProbeStream:
+            return False
+        except Exception as exc:
+            raise ValueError(f"source stream probe failed for {label} stream") from exc
+        _parse_framehash_timing(framehash_output, label)
+        return True
+
+    def _verify_clip_timing(
+        self,
+        source_path: Path,
+        output_path: Path,
+        source_range: TimestampRange,
+        expected_streams: frozenset[str],
+    ) -> ClipTimingVerification:
+        output_video_timing = self._probe_stream_timing(output_path, "0:v:0", "video", ignore_editlist=True)
+        output_audio_timing = self._probe_stream_timing(output_path, "0:a:0", "audio", ignore_editlist=True)
+        output_timings = {"video": output_video_timing, "audio": output_audio_timing}
+        missing_streams = tuple(
+            stream_kind for stream_kind in ("video", "audio") if stream_kind in expected_streams and output_timings[stream_kind] is None
+        )
+        if missing_streams:
+            missing_list = " and ".join(missing_streams)
+            raise ValueError(f"rendered clip timing verification failed: output missing expected {missing_list} stream")
+        timings = tuple(timing for stream_kind, timing in output_timings.items() if stream_kind in expected_streams and timing is not None)
         if not timings:
-            raise ValueError("rendered clip timing verification failed: output contains no audio or video streams")
+            raise ValueError("rendered clip timing verification failed: output contains no expected audio or video streams")
 
         requested_duration_ms = source_range.duration_ms
-        measured_duration_ms = max(timing.end_ms for timing in timings) - min(timing.start_ms for timing in timings)
+        source_relative_boundaries: dict[str, tuple[float, float]] = {}
+        for stream_kind, output_timing in output_timings.items():
+            if stream_kind not in expected_streams or output_timing is None:
+                continue
+            start_offset_ms = self._measure_stream_start_offset_ms(
+                source_path,
+                output_path,
+                source_range,
+                stream_kind,
+                output_timing,
+            )
+            end_offset_ms = start_offset_ms + output_timing.duration_ms - requested_duration_ms
+            source_relative_boundaries[stream_kind] = (
+                source_range.start_ms + start_offset_ms,
+                source_range.end_ms + end_offset_ms,
+            )
+
+        measured_duration_ms = max(end_ms for _, end_ms in source_relative_boundaries.values()) - min(
+            start_ms for start_ms, _ in source_relative_boundaries.values()
+        )
         duration_offset_ms = measured_duration_ms - requested_duration_ms
-        video_start_offset_ms = video_timing.start_ms if video_timing is not None else None
-        video_end_offset_ms = video_timing.end_ms - requested_duration_ms if video_timing is not None else None
-        audio_start_offset_ms = audio_timing.start_ms if audio_timing is not None else None
-        audio_end_offset_ms = audio_timing.end_ms - requested_duration_ms if audio_timing is not None else None
+        video_start_offset_ms = (
+            source_relative_boundaries["video"][0] - source_range.start_ms if "video" in source_relative_boundaries else None
+        )
+        video_end_offset_ms = (
+            source_relative_boundaries["video"][1] - source_range.end_ms if "video" in source_relative_boundaries else None
+        )
+        audio_start_offset_ms = (
+            source_relative_boundaries["audio"][0] - source_range.start_ms if "audio" in source_relative_boundaries else None
+        )
+        audio_end_offset_ms = (
+            source_relative_boundaries["audio"][1] - source_range.end_ms if "audio" in source_relative_boundaries else None
+        )
         max_audio_video_boundary_skew_ms = (
-            max(abs(video_timing.start_ms - audio_timing.start_ms), abs(video_timing.end_ms - audio_timing.end_ms))
-            if video_timing is not None and audio_timing is not None
+            max(
+                abs(source_relative_boundaries["video"][0] - source_relative_boundaries["audio"][0]),
+                abs(source_relative_boundaries["video"][1] - source_relative_boundaries["audio"][1]),
+            )
+            if "video" in source_relative_boundaries and "audio" in source_relative_boundaries
             else None
         )
         stream_duration_mismatch_ms = (
-            abs(video_timing.duration_ms - audio_timing.duration_ms)
-            if video_timing is not None and audio_timing is not None
+            abs(output_video_timing.duration_ms - output_audio_timing.duration_ms)
+            if output_video_timing is not None and output_audio_timing is not None and {"video", "audio"}.issubset(expected_streams)
             else None
         )
         verification = ClipTimingVerification(
@@ -717,26 +806,211 @@ class FfmpegMediaProcessor:
             raise ValueError("rendered clip timing verification failed: " + "; ".join(violations))
         return verification
 
-    def _probe_stream_timing(self, output_path: Path, stream_specifier: str, label: str) -> _StreamTimingProbe | None:
-        args = (
-            self._ffmpeg_executable,
-            "-v",
-            "error",
-            "-i",
-            str(output_path),
-            "-map",
-            stream_specifier,
-            "-f",
-            "framehash",
-            "-",
+    def _measure_stream_start_offset_ms(
+        self,
+        source_path: Path,
+        output_path: Path,
+        source_range: TimestampRange,
+        stream_kind: str,
+        output_timing: _StreamTimingProbe,
+    ) -> float:
+        if not self._can_probe_content_boundaries():
+            return output_timing.start_ms
+        try:
+            if stream_kind == "video":
+                return self._match_video_start_offset_ms(source_path, output_path, source_range.start_ms)
+            if stream_kind == "audio":
+                return self._match_audio_start_offset_ms(source_path, output_path, source_range.start_ms)
+        except Exception as exc:
+            raise ValueError(f"rendered clip timing probe failed for {stream_kind} source boundary") from exc
+        raise ValueError(f"unknown retained stream kind {stream_kind!r}")
+
+    def _can_probe_content_boundaries(self) -> bool:
+        return Path(self._ffmpeg_executable).exists() or shutil.which(self._ffmpeg_executable) is not None
+
+    def _match_video_start_offset_ms(self, source_path: Path, output_path: Path, requested_start_ms: int) -> float:
+        output_frame = self._decode_video_frame(output_path, 0, ignore_editlist=True)
+        best_offset_ms = 0.0
+        best_score: float | None = None
+        for offset_ms in range(-BOUNDARY_CONTENT_SEARCH_RADIUS_MS, BOUNDARY_CONTENT_SEARCH_RADIUS_MS + 1, VIDEO_BOUNDARY_SEARCH_STEP_MS):
+            candidate_ms = max(0, requested_start_ms + offset_ms)
+            source_frame = self._decode_video_frame(source_path, candidate_ms, ignore_editlist=False)
+            score = _mean_squared_byte_error(output_frame, source_frame)
+            signed_offset_ms = candidate_ms - requested_start_ms
+            if best_score is None or score < best_score or (
+                abs(score - best_score) <= max(1.0, best_score * 0.03) and abs(signed_offset_ms) < abs(best_offset_ms)
+            ):
+                best_score = score
+                best_offset_ms = float(signed_offset_ms)
+        return best_offset_ms
+
+    def _decode_video_frame(self, media_path: Path, timestamp_ms: float, *, ignore_editlist: bool) -> bytes:
+        args = [self._ffmpeg_executable, "-v", "error"]
+        if ignore_editlist:
+            args.extend(("-ignore_editlist", "1"))
+        args.extend(
+            (
+                "-ss",
+                _seconds(int(max(0, timestamp_ms))),
+                "-i",
+                str(media_path),
+                "-map",
+                "0:v:0",
+                "-frames:v",
+                "1",
+                "-vf",
+                f"scale={VIDEO_BOUNDARY_PROBE_PIXELS}:{VIDEO_BOUNDARY_PROBE_PIXELS},format=gray",
+                "-f",
+                "rawvideo",
+                "-",
+            )
+        )
+        frame = self._run_ffmpeg_probe_bytes(tuple(args))
+        expected_size = VIDEO_BOUNDARY_PROBE_PIXELS * VIDEO_BOUNDARY_PROBE_PIXELS
+        if len(frame) < expected_size:
+            raise ValueError("video boundary probe decoded no frame")
+        return frame[:expected_size]
+
+    def _match_audio_start_offset_ms(self, source_path: Path, output_path: Path, requested_start_ms: int) -> float:
+        output_samples = self._decode_audio_samples(
+            output_path,
+            start_ms=0,
+            duration_ms=AUDIO_BOUNDARY_PROBE_DURATION_MS,
+            ignore_editlist=True,
+        )
+        window_start_ms = max(0, requested_start_ms - BOUNDARY_CONTENT_SEARCH_RADIUS_MS)
+        window_duration_ms = AUDIO_BOUNDARY_PROBE_DURATION_MS + BOUNDARY_CONTENT_SEARCH_RADIUS_MS * 2
+        source_samples = self._decode_audio_samples(
+            source_path,
+            start_ms=window_start_ms,
+            duration_ms=window_duration_ms,
+            ignore_editlist=False,
+        )
+        matched_source_ms = _best_audio_source_offset_ms(
+            source_samples,
+            output_samples,
+            base_source_ms=window_start_ms,
+            sample_rate_hz=AUDIO_BOUNDARY_PROBE_SAMPLE_RATE_HZ,
+        )
+        return matched_source_ms - requested_start_ms
+
+    def _decode_audio_samples(
+        self,
+        media_path: Path,
+        *,
+        start_ms: int,
+        duration_ms: int,
+        ignore_editlist: bool,
+    ) -> list[int]:
+        args = [self._ffmpeg_executable, "-v", "error"]
+        if ignore_editlist:
+            args.extend(("-ignore_editlist", "1"))
+        args.extend(
+            (
+                "-ss",
+                _seconds(max(0, start_ms)),
+                "-t",
+                _seconds(duration_ms),
+                "-i",
+                str(media_path),
+                "-map",
+                "0:a:0",
+                "-f",
+                "s16le",
+                "-acodec",
+                "pcm_s16le",
+                "-ac",
+                "1",
+                "-ar",
+                str(AUDIO_BOUNDARY_PROBE_SAMPLE_RATE_HZ),
+                "-",
+            )
+        )
+        payload = self._run_ffmpeg_probe_bytes(tuple(args))
+        samples = array("h")
+        samples.frombytes(payload)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        if not samples:
+            raise ValueError("audio boundary probe decoded no samples")
+        return list(samples)
+
+    def _run_ffmpeg_probe_bytes(self, args: tuple[str, ...]) -> bytes:
+        try:
+            result = subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as exc:
+            stderr = (exc.stderr or b"").decode("utf-8", errors="replace")
+            if "matches no streams" in stderr:
+                raise _MissingProbeStream(stderr.strip()) from exc
+            message = stderr.strip() or "ffmpeg boundary probe command failed"
+            raise ValueError(f"rendered clip timing probe failed: {message}") from exc
+        return result.stdout
+
+    def _probe_stream_timing(
+        self,
+        output_path: Path,
+        stream_specifier: str,
+        label: str,
+        *,
+        ignore_editlist: bool = False,
+    ) -> _StreamTimingProbe | None:
+        args = [self._ffmpeg_executable, "-v", "error"]
+        if ignore_editlist:
+            args.extend(("-ignore_editlist", "1"))
+        args.extend(
+            (
+                "-i",
+                str(output_path),
+                "-map",
+                stream_specifier,
+                "-f",
+                "framehash",
+                "-",
+            )
         )
         try:
-            framehash_output = self._probe_runner(args)
+            framehash_output = self._probe_runner(tuple(args))
         except _MissingProbeStream:
             return None
         except Exception as exc:
             raise ValueError(f"rendered clip timing probe failed for {label} stream") from exc
         return _parse_framehash_timing(framehash_output, label)
+
+
+def _mean_squared_byte_error(left: bytes, right: bytes) -> float:
+    if len(left) != len(right):
+        raise ValueError("video boundary probe frame sizes do not match")
+    if not left:
+        raise ValueError("video boundary probe frame is empty")
+    return sum((left[index] - right[index]) ** 2 for index in range(len(left))) / len(left)
+
+
+def _best_audio_source_offset_ms(
+    source_samples: list[int],
+    output_samples: list[int],
+    *,
+    base_source_ms: int,
+    sample_rate_hz: int,
+) -> float:
+    window_size = min(2_400, len(source_samples), len(output_samples))
+    if window_size <= 0:
+        raise ValueError("audio boundary probe samples were empty")
+    stride = 4
+    downsample = 2
+    output_window = output_samples[:window_size:downsample]
+    output_mean = sum(output_window) / len(output_window)
+    centered_output = [sample - output_mean for sample in output_window]
+    best_score: float | None = None
+    best_offset = 0
+    for offset in range(0, len(source_samples) - window_size + 1, stride):
+        source_window = source_samples[offset : offset + window_size : downsample]
+        source_mean = sum(source_window) / len(source_window)
+        score = sum((source_window[index] - source_mean) * centered_output[index] for index in range(len(centered_output)))
+        if best_score is None or score > best_score:
+            best_score = score
+            best_offset = offset
+    return base_source_ms + best_offset * 1000 / sample_rate_hz
+
 
 def _parse_framehash_timing(framehash_output: str | bytes, label: str) -> _StreamTimingProbe:
     text = framehash_output.decode("utf-8") if isinstance(framehash_output, bytes) else framehash_output

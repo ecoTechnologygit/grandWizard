@@ -1,12 +1,16 @@
-# T13 decision
+# T13 rework decision
 
-Accurate production clipping now decodes from the requested source timeline and re-encodes the selected video/audio streams instead of combining input-side `-ss` with stream copy. The ffmpeg command keeps optional source streams with `-map 0:v:0?` / `-map 0:a:0?`, uses output-side `-ss` and `-t`, resets output PTS with `setpts`/`asetpts`, encodes video with H.264 and audio with AAC, and keeps the asset metadata source range unchanged.
+## Decision
+Render verification now determines the source stream set before rendering and verifies the rendered output against that source-derived contract after ffmpeg finishes and before upload.
 
-The render path verifies timing before upload by decoding ffmpeg `framehash` probes for video and audio. `framehash` is used instead of `ffprobe` because the deployed dependency injects a bundled ffmpeg executable but not a bundled ffprobe binary. The verification records signed boundary offsets relative to the requested range, measured duration and duration offset, A/V boundary skew, stream-duration mismatch, the 40 ms tolerance, and the verified outcome. Any malformed probe, missing media stream set, or out-of-tolerance value raises before `put_file`, so failed renders cannot be uploaded or returned.
+For timing, the output container timeline is still probed for stream duration and skew, but signed boundary offsets are now source-relative. When a real ffmpeg binary is available, verification decodes the first emitted output content with edit lists ignored, matches it against the requested source timeline around the requested boundary, and records the matched source offset. End offsets are derived from that source-relative start plus the probed rendered stream duration. This catches a render whose output PTS was reset to zero after starting on the previous keyframe, because the first decoded output content matches the earlier source boundary even though the rendered duration and reset output PTS look valid.
 
-`RenderedClipAsset` owns the optional timing verification contract so Firebase/delivery serialization exposes production measurements while deterministic local adapters remain valid with `timing_verification=None`; persisted assets without the new field still decode as before.
+## Tradeoffs
+- Content boundary matching is intentionally narrow: it samples the start boundary plus probed durations instead of scanning the entire clip. That keeps verification bounded while covering the failure mode under review: source-relative start drift hidden by `setpts`/`asetpts` and duration-only probes.
+- Video matching uses small grayscale boundary frames and audio matching uses low-rate mono correlation. This tolerates re-encoding differences while avoiding large decoded buffers.
+- Fake unit probes fall back to timestamp probes when no runnable ffmpeg executable exists, preserving deterministic non-ffmpeg tests while real fixture regressions exercise the production verification path.
 
-Rejected alternatives:
-- Keep stream copy and trust edit lists: deterministic probes can show hidden pre-roll when edit lists are ignored, and this preserves the keyframe-snap failure mode.
-- Round highlight boundaries to keyframes: violates timestamp correctness and would rewrite the selected source range.
-- Require ffprobe: `imageio-ffmpeg` supplies ffmpeg only in this environment, so an ffmpeg packet/frame probe keeps CI and production injection aligned.
+## Alternatives rejected
+- Removing `setpts`/`asetpts` or preserving source PTS in the delivered MP4 would make verification easier but risks changing playback/container semantics beyond the task and reviewer scope.
+- Trusting only output PTS plus duration was the rejected behavior: it cannot distinguish an accurate cut from a keyframe-snapped cut whose PTS was reset.
+- Requiring exact frame hashes between source and output was rejected because production render re-encodes with lossy codecs, so decoded bytes need not match exactly.

@@ -1,8 +1,7 @@
 # T13 handoff
 
-- Production `FfmpegMediaProcessor.render_clip` now re-encodes highlight cuts; do not reintroduce stream-copy clipping for selected highlights.
-- `CLIP_TIMING_TOLERANCE_MS` is 40 ms and is enforced before asset upload.
-- `RenderedClipAsset.timing_verification` is optional: production ffmpeg renders populate it, deterministic local media remains `None`.
-- Timing offsets are signed relative to the requested source range; positive starts are late, negative ends are early.
-- The regression fixture decodes with edit lists ignored to catch hidden keyframe pre-roll that normal playback may mask.
-- `build_runtime_pipeline` accepts `ffmpeg_probe_runner` for deterministic injected production tests.
+- `FfmpegMediaProcessor.render_clip` probes the source stream set before rendering and fails after ffmpeg if any expected retained stream is absent from the output.
+- Clip timing offsets in `ClipTimingVerification` are source-relative; output reset PTS is no longer trusted for start/end offsets.
+- Real ffmpeg verification decodes boundary content with output edit lists ignored to catch hidden pre-roll/keyframe snaps before upload.
+- Fake `ffmpeg-test` paths fall back to framehash timestamp probes so deterministic adapter unit tests remain lightweight.
+- Focused coverage lives in `tests/test_production_media_pipeline.py::FfmpegMediaProcessorTests`.
