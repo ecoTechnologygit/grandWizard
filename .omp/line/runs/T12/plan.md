@@ -1,5 +1,11 @@
 # Plan
 
+
+## Rework plan
+- Compare `line/T12` with current `main` and the landing conflict around `grand_wizard_backend/pipeline.py`.
+- Preserve T12 checkpoint/idempotency semantics while incorporating the landed main-side pipeline changes that conflicted.
+- Run only focused deterministic tests covering pipeline checkpoint/retry/reload behavior affected by the rebase.
+- Update `decision.md`/`handoff.md` only if conflict resolution changes the prior T12 guidance.
 ## Approach
 - Inspect the existing domain, pipeline, ports, adapters, serialization, and targeted tests for current workflow state transitions and persisted output shapes.
 - Make each expensive `ClipPipeline.advance` boundary write its typed result and durable asset references to the `ClipJob` before invoking the next processor/service.
