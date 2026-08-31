@@ -2,6 +2,8 @@
 
 const assert = require("node:assert/strict");
 const app = require("./app.js");
+const fs = require("node:fs");
+const path = require("node:path");
 
 function response(status, payload) {
   return {
@@ -23,6 +25,116 @@ async function rejectsStage(stage, fn) {
     assert.equal(err.message.includes("Traceback"), false);
     return true;
   });
+}
+
+async function boundedRejects(label, fn, validator) {
+  let timeoutId = null;
+  const timeout = new Promise((_resolve, reject) => {
+    timeoutId = setTimeout(() => reject(new Error(label + " did not settle in time")), 100);
+  });
+  try {
+    await Promise.race([assert.rejects(fn, validator), timeout]);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+function makeClassList() {
+  const names = new Set();
+  return {
+    add: (...items) => { items.forEach((item) => names.add(item)); },
+    remove: (...items) => { items.forEach((item) => names.delete(item)); },
+    contains: (item) => names.has(item),
+    toString: () => Array.from(names).join(" ")
+  };
+}
+
+function makeElement(overrides = {}) {
+  const listeners = {};
+  const element = Object.assign({
+    value: "",
+    checked: false,
+    files: null,
+    disabled: false,
+    hidden: false,
+    className: "",
+    innerHTML: "",
+    textContent: "",
+    classList: makeClassList(),
+    addEventListener: (event, handler) => { listeners[event] = handler; },
+    dispatch: (event, payload) => listeners[event](payload),
+    focus: () => {},
+    getAttribute: () => "",
+    querySelector: () => null,
+    querySelectorAll: () => []
+  }, overrides);
+  return element;
+}
+
+function makeUiFixture(fetchImpl) {
+  const stepNames = ["upload-session", "direct-upload", "job-create", "job-process", "delivery-fetch"];
+  const steps = Object.fromEntries(stepNames.map((name) => [name, makeElement({ stepName: name })]));
+  const submit = makeElement();
+  const elements = {
+    "backend-url": makeElement({ value: "https://backend.example" }),
+    "owner-token": makeElement({ value: "fixture-owner-token" }),
+    "owner-id": makeElement({ value: "owner-browser" }),
+    "save-settings": makeElement(),
+    "clip-form": makeElement(),
+    "video-file": makeElement({ files: [makeFile()] }),
+    "duration-seconds": makeElement({ value: "61" }),
+    "content-type": makeElement({ value: "video/quicktime" }),
+    "file-summary": makeElement(),
+    "metadata-state": makeElement(),
+    "run-steps": makeElement({
+      querySelector: (selector) => {
+        const match = selector.match(/^\[data-step="([^"]+)"\]$/);
+        return match ? steps[match[1]] || null : null;
+      },
+      querySelectorAll: (selector) => selector === "li" ? Object.values(steps) : []
+    }),
+    "error-card": makeElement({ hidden: true }),
+    "load-library": makeElement(),
+    "library": makeElement(),
+    "results": makeElement()
+  };
+  const platformInputs = [makeElement({ checked: true, value: "tiktok" })];
+  const document = {
+    getElementById: (id) => elements[id],
+    querySelector: (selector) => selector === ".submit-button" ? submit : null,
+    querySelectorAll: (selector) => selector === "input[name=\"platform\"]" ? platformInputs : []
+  };
+  const originalFetch = global.fetch;
+  const originalStorage = global.localStorage;
+  global.fetch = fetchImpl;
+  global.localStorage = {
+    getItem: () => "",
+    setItem: () => {}
+  };
+  app.init(document);
+  elements["backend-url"].value = "https://backend.example";
+  elements["owner-token"].value = "fixture-owner-token";
+  elements["owner-id"].value = "owner-browser";
+  return {
+    elements,
+    steps,
+    submit,
+    restore: () => {
+      global.fetch = originalFetch;
+      global.localStorage = originalStorage;
+    }
+  };
+}
+
+async function waitFor(label, predicate) {
+  const deadline = Date.now() + 200;
+  while (Date.now() < deadline) {
+    if (predicate()) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error(label + " did not happen in time");
 }
 
 async function testPayloadBuilders() {
@@ -63,6 +175,7 @@ async function testWorkflowContract() {
   const calls = [];
   const file = makeFile();
   let advanceCalls = 0;
+  const progressEvents = [];
   const fetchImpl = async (url, options) => {
     calls.push({ url, options });
     if (url.endsWith("/uploads")) {
@@ -133,7 +246,8 @@ async function testWorkflowContract() {
     contentType: "video/quicktime",
     durationMs: 61000,
     platformIds: ["tiktok", "youtube_shorts"],
-    fetchImpl
+    fetchImpl,
+    progress: (step, state) => { progressEvents.push([step, state]); }
   });
 
   assert.equal(result.job.job_id, "job-123");
@@ -175,6 +289,223 @@ async function testWorkflowContract() {
   assert.equal(calls[4].url, "https://backend.example/jobs/job-123/advance");
   assert.equal(calls[5].url, "https://backend.example/jobs/job-123/result?owner_id=owner-browser");
   assert.equal(calls[5].options.method, "GET");
+  assert.deepEqual(progressEvents.filter(([step, state]) => step === "job-process" && state === "done"), [["job-process", "done"]]);
+  assert.deepEqual(progressEvents.filter(([step, state]) => step === "delivery-fetch" && state === "done"), [["delivery-fetch", "done"]]);
+}
+
+async function testFailedAdvanceIsTerminal() {
+  const calls = [];
+  const file = makeFile();
+  let advanceCalls = 0;
+  let resultCalls = 0;
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (url.endsWith("/uploads")) {
+      return response(201, { source_uri: "gs://bucket/raw.mov", filename: "raw.mov", content_type: "video/quicktime", upload: { method: "PUT", url: "https://storage.example/session", headers: {} } });
+    }
+    if (url === "https://storage.example/session") {
+      return response(200);
+    }
+    if (url.endsWith("/jobs")) {
+      return response(201, { job_id: "job-failed", owner_id: "owner-browser", state: "created" });
+    }
+    if (url.endsWith("/jobs/job-failed/advance")) {
+      advanceCalls += 1;
+      if (advanceCalls > 1) {
+        throw new Error("unexpected second advance");
+      }
+      return response(200, {
+        job_id: "job-failed",
+        owner_id: "owner-browser",
+        state: "failed",
+        failure_reason: "Renderer rejected <b>unsafe</b>\u0000input",
+        owner_token: "fixture-owner-token",
+        trace: "Traceback"
+      });
+    }
+    if (url.endsWith("/jobs/job-failed/result?owner_id=owner-browser")) {
+      resultCalls += 1;
+      throw new Error("unexpected result fetch");
+    }
+    return response(404, { error: "not found" });
+  };
+
+  await boundedRejects("failed advance", () => app.runWorkflow({
+    backendUrl: "https://backend.example",
+    ownerToken: "fixture-owner-token",
+    ownerId: "owner-browser",
+    file,
+    contentType: "video/quicktime",
+    durationMs: 61000,
+    platformIds: ["tiktok"],
+    fetchImpl
+  }), (err) => {
+    assert.equal(err instanceof app.ConsoleError, true);
+    assert.equal(err.stage, "job-process");
+    assert.equal(err.message, "Processing failed: Renderer rejected <b>unsafe</b> input");
+    assert.equal(err.message.includes("fixture-owner-token"), false);
+    assert.equal(err.message.includes("Traceback"), false);
+    return true;
+  });
+  assert.equal(advanceCalls, 1);
+  assert.equal(resultCalls, 0);
+  assert.equal(calls.filter((call) => call.url.endsWith("/jobs/job-failed/advance")).length, 1);
+}
+
+async function testFailedCreatedJobIsTerminal() {
+  const file = makeFile();
+  let advanceCalls = 0;
+  let resultCalls = 0;
+  const fetchImpl = async (url) => {
+    if (url.endsWith("/uploads")) {
+      return response(201, { source_uri: "gs://bucket/raw.mov", filename: "raw.mov", content_type: "video/quicktime", upload: { method: "PUT", url: "https://storage.example/session", headers: {} } });
+    }
+    if (url === "https://storage.example/session") {
+      return response(200);
+    }
+    if (url.endsWith("/jobs")) {
+      return response(201, { job_id: "job-pre-failed", owner_id: "owner-browser", state: "failed", failure_reason: "Transcription provider quota expired" });
+    }
+    if (url.endsWith("/advance")) {
+      advanceCalls += 1;
+      throw new Error("unexpected advance");
+    }
+    if (url.indexOf("/result?") >= 0) {
+      resultCalls += 1;
+      throw new Error("unexpected result fetch");
+    }
+    return response(404, { error: "not found" });
+  };
+
+  await boundedRejects("pre-failed job", () => app.runWorkflow({
+    backendUrl: "https://backend.example",
+    ownerToken: "fixture-owner-token",
+    ownerId: "owner-browser",
+    file,
+    contentType: "video/quicktime",
+    durationMs: 61000,
+    platformIds: ["tiktok"],
+    fetchImpl
+  }), (err) => {
+    assert.equal(err.stage, "job-process");
+    assert.equal(err.message, "Processing failed: Transcription provider quota expired");
+    return true;
+  });
+  assert.equal(advanceCalls, 0);
+  assert.equal(resultCalls, 0);
+}
+
+async function testBlankFailureReasonUsesGenericMessage() {
+  const file = makeFile();
+  const fetchImpl = async (url) => {
+    if (url.endsWith("/uploads")) {
+      return response(201, { source_uri: "gs://bucket/raw.mov", filename: "raw.mov", content_type: "video/quicktime", upload: { method: "PUT", url: "https://storage.example/session", headers: {} } });
+    }
+    if (url === "https://storage.example/session") {
+      return response(200);
+    }
+    if (url.endsWith("/jobs")) {
+      return response(201, { job_id: "job-blank-failed", owner_id: "owner-browser", state: "failed", failure_reason: "\u0000  " });
+    }
+    throw new Error("failed jobs must not advance or fetch results");
+  };
+
+  await boundedRejects("blank failure reason", () => app.runWorkflow({
+    backendUrl: "https://backend.example",
+    ownerToken: "fixture-owner-token",
+    ownerId: "owner-browser",
+    file,
+    contentType: "video/quicktime",
+    durationMs: 61000,
+    platformIds: ["tiktok"],
+    fetchImpl
+  }), (err) => {
+    assert.equal(err.stage, "job-process");
+    assert.equal(err.message, "Processing failed: The job failed before delivery.");
+    assert.equal(err.message.includes("undefined"), false);
+    return true;
+  });
+}
+
+async function testUiProcessingFailureRendering() {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  assert.match(html, /data-step="job-create"[\s\S]*data-step="job-process"[\s\S]*data-step="delivery-fetch"/);
+  const fetchImpl = async (url) => {
+    if (url.endsWith("/uploads")) {
+      return response(201, { source_uri: "gs://bucket/raw.mov", filename: "raw.mov", content_type: "video/quicktime", upload: { method: "PUT", url: "https://storage.example/session", headers: {} } });
+    }
+    if (url === "https://storage.example/session") {
+      return response(200);
+    }
+    if (url.endsWith("/jobs")) {
+      return response(201, { job_id: "job-ui-failed", owner_id: "owner-browser", state: "created" });
+    }
+    if (url.endsWith("/jobs/job-ui-failed/advance")) {
+      return response(200, {
+        job_id: "job-ui-failed",
+        owner_id: "owner-browser",
+        state: "failed",
+        failure_reason: "Decoder saw <script>alert(1)</script>\u0001bad input"
+      });
+    }
+    throw new Error("failed job UI must not fetch results");
+  };
+  const fixture = makeUiFixture(fetchImpl);
+  try {
+    fixture.elements["clip-form"].dispatch("submit", { preventDefault: () => {} });
+    await waitFor("processing error card", () => fixture.submit.disabled === false && fixture.elements["error-card"].hidden === false);
+    assert.equal(fixture.steps["job-create"].classList.contains("is-done"), true);
+    assert.equal(fixture.steps["job-process"].classList.contains("is-error"), true);
+    assert.equal(fixture.steps["job-process"].classList.contains("is-done"), false);
+    assert.equal(fixture.steps["job-process"].classList.contains("is-active"), false);
+    assert.equal(fixture.elements["error-card"].textContent, "clip job processing: Processing failed: Decoder saw <script>alert(1)</script> bad input");
+    assert.equal(fixture.elements["error-card"].innerHTML, "");
+    assert.equal(fixture.elements["results"].innerHTML, "");
+  } finally {
+    fixture.restore();
+  }
+}
+
+async function testUiDeliveredWorkflowRendering() {
+  let advanceCalls = 0;
+  let resultCalls = 0;
+  const fetchImpl = async (url) => {
+    if (url.endsWith("/uploads")) {
+      return response(201, { source_uri: "gs://bucket/raw.mov", filename: "raw.mov", content_type: "video/quicktime", upload: { method: "PUT", url: "https://storage.example/session", headers: {} } });
+    }
+    if (url === "https://storage.example/session") {
+      return response(200);
+    }
+    if (url.endsWith("/jobs")) {
+      return response(201, { job_id: "job-ui-delivered", owner_id: "owner-browser", state: "created", source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" }, highlights: [] });
+    }
+    if (url.endsWith("/jobs/job-ui-delivered/advance")) {
+      advanceCalls += 1;
+      return response(200, { job_id: "job-ui-delivered", owner_id: "owner-browser", state: advanceCalls === 1 ? "transcribed" : "delivered", source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" }, highlights: [] });
+    }
+    if (url.endsWith("/jobs/job-ui-delivered/result?owner_id=owner-browser")) {
+      resultCalls += 1;
+      return response(200, {
+        job: { job_id: "job-ui-delivered", owner_id: "owner-browser", state: "delivered", source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" }, highlights: [] },
+        delivery: { clip_assets: [], full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 }, highlight_text_outputs: [] },
+        source_video: null
+      });
+    }
+    return response(404, { error: "not found" });
+  };
+  const fixture = makeUiFixture(fetchImpl);
+  try {
+    fixture.elements["clip-form"].dispatch("submit", { preventDefault: () => {} });
+    await waitFor("delivered results", () => fixture.submit.disabled === false && fixture.elements["results"].innerHTML.indexOf("Tight summary") >= 0);
+    assert.equal(advanceCalls, 2);
+    assert.equal(resultCalls, 1);
+    assert.equal(fixture.steps["job-process"].classList.contains("is-done"), true);
+    assert.equal(fixture.steps["delivery-fetch"].classList.contains("is-done"), true);
+    assert.equal(fixture.elements["error-card"].hidden, true);
+    assert.equal(fixture.elements["error-card"].textContent, "");
+  } finally {
+    fixture.restore();
+  }
 }
 
 async function testRenderDownloadLinks() {
@@ -351,6 +682,11 @@ async function testSafeErrorStages() {
 async function main() {
   await testPayloadBuilders();
   await testWorkflowContract();
+  await testFailedAdvanceIsTerminal();
+  await testFailedCreatedJobIsTerminal();
+  await testBlankFailureReasonUsesGenericMessage();
+  await testUiProcessingFailureRendering();
+  await testUiDeliveredWorkflowRendering();
   await testRenderDownloadLinks();
   await testLibraryFetchRenderAndUnavailableSource();
   await testSafeErrorStages();

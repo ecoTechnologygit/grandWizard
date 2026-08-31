@@ -8,6 +8,8 @@
   };
 
   var STEP_ORDER = ["upload-session", "direct-upload", "job-create", "job-process", "delivery-fetch"];
+  var PROCESSING_FAILURE_LABEL = "Processing failed";
+  var GENERIC_PROCESSING_FAILURE_REASON = "The job failed before delivery.";
 
   function ConsoleError(stage, message, status) {
     this.name = "ConsoleError";
@@ -147,6 +149,11 @@
     return safeApiMessage(payload, defaults[stage] || "Request failed.");
   }
 
+  function processingFailureMessage(job) {
+    var reason = sanitizeText(job && job.failure_reason);
+    return PROCESSING_FAILURE_LABEL + ": " + (reason || GENERIC_PROCESSING_FAILURE_REASON);
+  }
+
   function parseJsonResponse(response) {
     return response.text().then(function (text) {
       if (!text) {
@@ -202,6 +209,9 @@
     function advance(currentJob) {
       if (currentJob && currentJob.state === "delivered") {
         return currentJob;
+      }
+      if (currentJob && currentJob.state === "failed") {
+        throw new ConsoleError("job-process", processingFailureMessage(currentJob), 200);
       }
       progress("job-process", "active");
       return callJson(fetchImpl, backendUrl + "/jobs/" + encodeURIComponent(currentJob.job_id) + "/advance", {
@@ -699,6 +709,7 @@
     durationMsFromSeconds: durationMsFromSeconds,
     fetchJobResult: fetchJobResult,
     fetchLibrary: fetchLibrary,
+    init: init,
     formatMs: formatMs,
     jobResultUrl: jobResultUrl,
     libraryUrl: libraryUrl,
