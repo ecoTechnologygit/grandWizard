@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from array import array
+from datetime import datetime, timezone
 import hashlib
 import json
 import subprocess
@@ -18,6 +19,9 @@ from typing import Any, Callable, Mapping
 from .domain import (
     AudioBatch,
     ClipJob,
+    CaptionStyleTemplate,
+    CaptionTemplateHighlightText,
+    CaptionTemplateId,
     ClipJobId,
     ClipTimingVerification,
     ClipJobState,
@@ -38,6 +42,7 @@ from .domain import (
 )
 from .ports import (
     AssetStore,
+    CaptionTemplateStore,
     AttachNarrationRequest,
     AudioExtractionRequest,
     AudioExtractionResult,
@@ -112,6 +117,70 @@ class LocalJobStateStore:
         return tuple(sorted(jobs, key=lambda job: self._save_order.get(job.job_id, 0), reverse=True))
 
 
+class LocalCaptionTemplateStore:
+    def __init__(self) -> None:
+        self._templates: dict[tuple[str, CaptionTemplateId], CaptionStyleTemplate] = {}
+        self._save_order: dict[tuple[str, CaptionTemplateId], int] = {}
+        self._next_save_order = 0
+
+    def create(self, template: CaptionStyleTemplate) -> CaptionStyleTemplate:
+        key = (template.owner_id.strip(), template.template_id)
+        if key in self._templates:
+            raise ValueError("caption template id already exists")
+        self._raise_duplicate_name(template)
+        self._next_save_order += 1
+        self._templates[key] = template
+        self._save_order[key] = self._next_save_order
+        return template
+
+    def list(self, owner_id: str) -> tuple[CaptionStyleTemplate, ...]:
+        owner = owner_id.strip()
+        templates = (
+            (key, template)
+            for key, template in self._templates.items()
+            if key[0] == owner
+        )
+        return tuple(
+            template for key, template in sorted(templates, key=lambda item: self._save_order.get(item[0], 0))
+        )
+
+    def get(self, owner_id: str, template_id: CaptionTemplateId) -> CaptionStyleTemplate:
+        key = (owner_id.strip(), template_id)
+        try:
+            return self._templates[key]
+        except KeyError as exc:
+            raise KeyError("caption template not found") from exc
+
+    def update(self, template: CaptionStyleTemplate) -> CaptionStyleTemplate:
+        key = (template.owner_id.strip(), template.template_id)
+        if key not in self._templates:
+            raise KeyError("caption template not found")
+        self._raise_duplicate_name(template, ignore_template_id=template.template_id)
+        self._templates[key] = template
+        return template
+
+    def delete(self, owner_id: str, template_id: CaptionTemplateId) -> None:
+        key = (owner_id.strip(), template_id)
+        if key not in self._templates:
+            raise KeyError("caption template not found")
+        del self._templates[key]
+        self._save_order.pop(key, None)
+
+    def _raise_duplicate_name(
+        self,
+        template: CaptionStyleTemplate,
+        *,
+        ignore_template_id: CaptionTemplateId | None = None,
+    ) -> None:
+        owner = template.owner_id.strip()
+        name_key = _template_name_key(template.display_name)
+        for (existing_owner, existing_id), existing in self._templates.items():
+            if existing_owner != owner or existing_id == ignore_template_id:
+                continue
+            if _template_name_key(existing.display_name) == name_key:
+                raise ValueError("caption template display_name already exists")
+
+
 
 class LocalAssetStore:
     def __init__(self) -> None:
@@ -167,6 +236,79 @@ class FirebaseJobStateStore:
                 if job.delivery is not None:
                     jobs.append(job)
         return tuple(jobs)
+
+
+class FirebaseCaptionTemplateStore:
+    """Firestore-shaped owner-private caption template persistence."""
+
+    def __init__(
+        self,
+        firestore_client: Any,
+        decode_template: Callable[[dict[str, Any]], CaptionStyleTemplate],
+    ) -> None:
+        self._firestore_client = firestore_client
+        self._decode_template = decode_template
+
+    def create(self, template: CaptionStyleTemplate) -> CaptionStyleTemplate:
+        self._ensure_no_duplicate_name(template)
+        document = self._document(template.owner_id, template.template_id)
+        if document.get().to_dict() is not None:
+            raise ValueError("caption template id already exists")
+        document.set(to_primitive(template))
+        return template
+
+    def list(self, owner_id: str) -> tuple[CaptionStyleTemplate, ...]:
+        query = self._firestore_client.collection("caption_templates").where("owner_id", "==", owner_id.strip())
+        snapshots = tuple(query.stream())
+        ordered = sorted(snapshots, key=_snapshot_updated_at)
+        templates = []
+        for snapshot in ordered:
+            data = snapshot.to_dict()
+            if data is not None:
+                templates.append(self._decode_template(data))
+        return tuple(templates)
+
+    def get(self, owner_id: str, template_id: CaptionTemplateId) -> CaptionStyleTemplate:
+        data = self._document(owner_id, template_id).get().to_dict()
+        if data is None:
+            raise KeyError("caption template not found")
+        template = self._decode_template(data)
+        if template.owner_id != owner_id.strip():
+            raise KeyError("caption template not found")
+        return template
+
+    def update(self, template: CaptionStyleTemplate) -> CaptionStyleTemplate:
+        document = self._document(template.owner_id, template.template_id)
+        current = document.get().to_dict()
+        if current is None:
+            raise KeyError("caption template not found")
+        self._ensure_no_duplicate_name(template, ignore_template_id=template.template_id)
+        document.set(to_primitive(template))
+        return template
+
+    def delete(self, owner_id: str, template_id: CaptionTemplateId) -> None:
+        document = self._document(owner_id, template_id)
+        if document.get().to_dict() is None:
+            raise KeyError("caption template not found")
+        document.delete()
+
+    def _document(self, owner_id: str, template_id: CaptionTemplateId) -> Any:
+        return self._firestore_client.collection("caption_templates").document(
+            f"{_safe_path_segment(owner_id, 'owner')}__{_safe_generated_path_segment(template_id.value)}"
+        )
+
+    def _ensure_no_duplicate_name(
+        self,
+        template: CaptionStyleTemplate,
+        *,
+        ignore_template_id: CaptionTemplateId | None = None,
+    ) -> None:
+        name_key = _template_name_key(template.display_name)
+        for existing in self.list(template.owner_id):
+            if existing.template_id == ignore_template_id:
+                continue
+            if _template_name_key(existing.display_name) == name_key:
+                raise ValueError("caption template display_name already exists")
 
 
 
@@ -396,6 +538,10 @@ def _safe_generated_path_segment(value: str) -> str:
             cleaned.append("-")
             previous_dash = True
     return "".join(cleaned).strip("-_") or "upload-session"
+
+
+def _template_name_key(value: str) -> str:
+    return " ".join(value.strip().casefold().split())
 
 
 def _rendered_clip_filename(source_filename: str, highlight_id: HighlightId) -> str:
@@ -1408,12 +1554,12 @@ class OpenAIResponsesTextGenerationService:
     def generate(self, request: TextGenerationRequest) -> TextGenerationResult:
         if not request.highlights:
             raise ValueError("highlights are required for text generation")
-        if not request.platform_configs:
-            raise ValueError("platform configs are required")
+        if not request.platform_configs and not request.caption_templates:
+            raise ValueError("platform configs or caption templates are required")
         response = self._openai_client.responses.create(
             model=self._model,
             input=_text_generation_prompt(request),
-            text={"format": _text_output_json_schema(request.platform_configs)},
+            text={"format": _text_output_json_schema(request.platform_configs, request.caption_templates)},
         )
         payload = _json_response_payload(response)
         summary = _required_payload_text(payload, "full_transcript_summary")
@@ -1422,6 +1568,7 @@ class OpenAIResponsesTextGenerationService:
             raise ValueError("OpenAI text output must include highlight copy")
 
         configs_by_id = {config.platform_id.value: config for config in request.platform_configs}
+        templates_by_id = {template.template_id.value: template for template in request.caption_templates}
         highlight_ids = {highlight.highlight_id.value for highlight in request.highlights}
         outputs_by_id: dict[str, HighlightTextOutputArtifact] = {}
         for raw in raw_highlights:
@@ -1429,28 +1576,46 @@ class OpenAIResponsesTextGenerationService:
             highlight_id = _required_payload_text(item, "id")
             if highlight_id not in highlight_ids:
                 raise ValueError("OpenAI text output referenced an unknown highlight id")
-            platforms = _require_mapping(item.get("platforms"), "platform copy")
             by_platform: dict[PlatformId, PlatformHighlightText] = {}
-            unknown_platforms = sorted(str(platform_id) for platform_id in platforms if str(platform_id) not in configs_by_id)
-            if unknown_platforms:
-                raise ValueError("OpenAI text output referenced an unknown platform id")
-            for platform_id_value, config in configs_by_id.items():
-                platform_payload = _require_mapping(platforms.get(platform_id_value), "platform copy")
-                caption = _required_payload_text(platform_payload, "caption")
-                if len(caption) > config.max_caption_chars:
-                    raise ValueError("OpenAI platform caption exceeds configured limit")
-                headline = str(platform_payload.get("headline", "")).strip()
-                if config.headline_required and not headline:
-                    raise ValueError("OpenAI platform headline is required by platform config")
-                by_platform[config.platform_id] = PlatformHighlightText(
-                    platform_id=config.platform_id,
-                    headline=headline,
-                    caption=caption,
-                    tags=_validated_tags(platform_payload.get("tags")),
-                )
+            if configs_by_id:
+                platforms = _require_mapping(item.get("platforms"), "platform copy")
+                unknown_platforms = sorted(str(platform_id) for platform_id in platforms if str(platform_id) not in configs_by_id)
+                if unknown_platforms:
+                    raise ValueError("OpenAI text output referenced an unknown platform id")
+                for platform_id_value, config in configs_by_id.items():
+                    platform_payload = _require_mapping(platforms.get(platform_id_value), "platform copy")
+                    caption = _required_payload_text(platform_payload, "caption")
+                    if len(caption) > config.max_caption_chars:
+                        raise ValueError("OpenAI platform caption exceeds configured limit")
+                    headline = str(platform_payload.get("headline", "")).strip()
+                    if config.headline_required and not headline:
+                        raise ValueError("OpenAI platform headline is required by platform config")
+                    by_platform[config.platform_id] = PlatformHighlightText(
+                        platform_id=config.platform_id,
+                        headline=headline,
+                        caption=caption,
+                        tags=_validated_tags(platform_payload.get("tags")),
+                    )
+            by_caption_template: dict[CaptionTemplateId, CaptionTemplateHighlightText] = {}
+            if templates_by_id:
+                template_payloads = _require_mapping(item.get("caption_templates"), "caption template copy")
+                unknown_templates = sorted(str(template_id) for template_id in template_payloads if str(template_id) not in templates_by_id)
+                if unknown_templates:
+                    raise ValueError("OpenAI text output referenced an unknown caption template id")
+                for template_id_value, template in templates_by_id.items():
+                    template_payload = _require_mapping(template_payloads.get(template_id_value), "caption template copy")
+                    caption = _required_payload_text(template_payload, "caption")
+                    by_caption_template[template.template_id] = CaptionTemplateHighlightText(
+                        template_id=template.template_id,
+                        template_name=template.display_name,
+                        display_label=template.display_label,
+                        platform_label=template.platform_label,
+                        caption=caption,
+                    )
             outputs_by_id[highlight_id] = HighlightTextOutputArtifact(
                 highlight_id=HighlightId(highlight_id),
                 by_platform=by_platform,
+                by_caption_template=by_caption_template,
             )
 
         if set(outputs_by_id) != highlight_ids:
@@ -1521,7 +1686,7 @@ def _highlight_prompt(request: HighlightSelectionRequest) -> str:
 
 def _text_generation_prompt(request: TextGenerationRequest) -> str:
     payload = {
-        "task": "Generate a transcript summary and platform-specific captions for short clips that keep the original video and audio.",
+        "task": "Generate a transcript summary and caption-only copy for short clips that keep the original video and audio.",
         "source": {
             "uri": request.source.original_uri,
             "filename": request.source.filename,
@@ -1539,7 +1704,20 @@ def _text_generation_prompt(request: TextGenerationRequest) -> str:
             }
             for highlight in request.highlights
         ],
-        "platforms": [
+    }
+    if request.caption_templates:
+        payload["caption_templates"] = [
+            {
+                "id": template.template_id.value,
+                "display_name": template.display_name,
+                "platform_label": template.platform_label,
+                "display_label": template.display_label,
+                "prompt": template.caption_style_prompt,
+            }
+            for template in request.caption_templates
+        ]
+    else:
+        payload["platforms"] = [
             {
                 "id": config.platform_id.value,
                 "display_name": config.display_name,
@@ -1549,8 +1727,7 @@ def _text_generation_prompt(request: TextGenerationRequest) -> str:
                 "hashtag_style": config.hashtag_style,
             }
             for config in request.platform_configs
-        ],
-    }
+        ]
     return json.dumps(payload, sort_keys=True, ensure_ascii=False)
 
 
@@ -1590,7 +1767,10 @@ def _highlight_json_schema() -> dict[str, object]:
     }
 
 
-def _text_output_json_schema(platform_configs: tuple[PlatformTextConfig, ...]) -> dict[str, object]:
+def _text_output_json_schema(
+    platform_configs: tuple[PlatformTextConfig, ...],
+    caption_templates: tuple[CaptionStyleTemplate, ...] = (),
+) -> dict[str, object]:
     platform_properties = {
         config.platform_id.value: {
             "type": "object",
@@ -1604,6 +1784,35 @@ def _text_output_json_schema(platform_configs: tuple[PlatformTextConfig, ...]) -
         }
         for config in platform_configs
     }
+    template_properties = {
+        template.template_id.value: {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["caption"],
+            "properties": {
+                "caption": {"type": "string", "minLength": 1, "maxLength": 2_000},
+            },
+        }
+        for template in caption_templates
+    }
+    highlight_required = ["id"]
+    highlight_properties: dict[str, object] = {"id": {"type": "string", "minLength": 1}}
+    if platform_properties:
+        highlight_required.append("platforms")
+        highlight_properties["platforms"] = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [config.platform_id.value for config in platform_configs],
+            "properties": platform_properties,
+        }
+    if template_properties:
+        highlight_required.append("caption_templates")
+        highlight_properties["caption_templates"] = {
+            "type": "object",
+            "additionalProperties": False,
+            "required": [template.template_id.value for template in caption_templates],
+            "properties": template_properties,
+        }
     return {
         "type": "json_schema",
         "name": "grand_wizard_text_outputs",
@@ -1619,16 +1828,8 @@ def _text_output_json_schema(platform_configs: tuple[PlatformTextConfig, ...]) -
                     "items": {
                         "type": "object",
                         "additionalProperties": False,
-                        "required": ["id", "platforms"],
-                        "properties": {
-                            "id": {"type": "string", "minLength": 1},
-                            "platforms": {
-                                "type": "object",
-                                "additionalProperties": False,
-                                "required": [config.platform_id.value for config in platform_configs],
-                                "properties": platform_properties,
-                            },
-                        },
+                        "required": highlight_required,
+                        "properties": highlight_properties,
                     },
                 },
             },
@@ -1707,6 +1908,13 @@ def _full_text_artifact_payload(
             highlight_id: {
                 platform_id.value: to_primitive(platform_text)
                 for platform_id, platform_text in output.by_platform.items()
+            }
+            for highlight_id, output in highlight_outputs_by_id.items()
+        },
+        "caption_template_copy": {
+            highlight_id: {
+                template_id.value: to_primitive(template_text)
+                for template_id, template_text in output.by_caption_template.items()
             }
             for highlight_id, output in highlight_outputs_by_id.items()
         },
@@ -1930,8 +2138,8 @@ class DeterministicTextGenerationService:
         self._asset_store = asset_store
 
     def generate(self, request: TextGenerationRequest) -> TextGenerationResult:
-        if not request.platform_configs:
-            raise ValueError("platform configs are required")
+        if not request.platform_configs and not request.caption_templates:
+            raise ValueError("platform configs or caption templates are required")
         transcript_text = " ".join(segment.text for segment in request.transcript_segments)
         summary = f"{request.source.filename}: {len(request.highlights)} highlight selected from {len(request.transcript_segments)} transcript segments."
         highlight_outputs: list[HighlightTextOutputArtifact] = []
@@ -1945,8 +2153,21 @@ class DeterministicTextGenerationService:
                     caption=caption,
                     tags=self._tags_for(config.hashtag_style, config.platform_id.value),
                 )
+            by_caption_template: dict[CaptionTemplateId, CaptionTemplateHighlightText] = {}
+            for template in request.caption_templates:
+                by_caption_template[template.template_id] = CaptionTemplateHighlightText(
+                    template_id=template.template_id,
+                    template_name=template.display_name,
+                    display_label=template.display_label,
+                    platform_label=template.platform_label,
+                    caption=self._caption_for(template.caption_style_prompt, highlight, 2_000),
+                )
             highlight_outputs.append(
-                HighlightTextOutputArtifact(highlight_id=highlight.highlight_id, by_platform=by_platform)
+                HighlightTextOutputArtifact(
+                    highlight_id=highlight.highlight_id,
+                    by_platform=by_platform,
+                    by_caption_template=by_caption_template,
+                )
             )
         outputs_by_id = {output.highlight_id.value: output for output in highlight_outputs}
         asset_id = MediaAssetId(f"{request.job_id.value}-full-text")

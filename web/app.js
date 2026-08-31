@@ -63,6 +63,12 @@
       .map(function (input) { return input.value; });
   }
 
+  function selectedCaptionTemplateIds(inputs) {
+    return Array.prototype.slice.call(inputs || [])
+      .filter(function (input) { return input.checked; })
+      .map(function (input) { return input.value; });
+  }
+
   function assertConfigured(config) {
     if (!normalizeBackendUrl(config.backendUrl)) {
       throw new ConsoleError("auth", "Enter the live backend URL before submitting.");
@@ -106,6 +112,9 @@
       content_type: contentTypeFor(input.file, (input.session && input.session.content_type) || input.contentType),
       platform_ids: Array.isArray(input.platformIds) ? input.platformIds.slice() : []
     };
+    if (Array.isArray(input.captionTemplateIds) && input.captionTemplateIds.length) {
+      payload.caption_template_ids = input.captionTemplateIds.map(sanitizeText).filter(Boolean);
+    }
     var uploadSessionId = sanitizeText(input.session && input.session.upload_session_id);
     if (uploadSessionId) {
       payload.upload_session_id = uploadSessionId;
@@ -128,6 +137,14 @@
     return normalizeBackendUrl(backendUrl) + "/jobs/" + encodeURIComponent(sanitizeText(jobId)) + "/result?owner_id=" + encodeURIComponent(sanitizeText(ownerId));
   }
 
+  function captionTemplatesUrl(backendUrl, ownerId) {
+    return normalizeBackendUrl(backendUrl) + "/caption-templates?owner_id=" + encodeURIComponent(sanitizeText(ownerId));
+  }
+
+  function captionTemplateUrl(backendUrl, templateId, ownerId) {
+    return normalizeBackendUrl(backendUrl) + "/caption-templates/" + encodeURIComponent(sanitizeText(templateId)) + "?owner_id=" + encodeURIComponent(sanitizeText(ownerId));
+  }
+
 
   function stageFromStatus(stage, status) {
     if (status === 401 || status === 403) {
@@ -145,7 +162,8 @@
       "job-create": "Clip job creation failed.",
       "job-process": "Clip job processing failed.",
       "delivery-fetch": "Delivery fetch failed.",
-      "library-fetch": "Library fetch failed."
+      "library-fetch": "Library fetch failed.",
+      "caption-template": "Caption template request failed."
     };
     return safeApiMessage(payload, defaults[stage] || "Request failed.");
   }
@@ -262,6 +280,7 @@
             contentType: options.contentType,
             durationMs: durationMs,
             platformIds: options.platformIds,
+            captionTemplateIds: options.captionTemplateIds,
             session: session
           }))
         }, "job-create");
@@ -272,10 +291,14 @@
           options.onJobCreated(job);
         }
         progress("job-create", "done");
-        return advanceJobUntilDelivered(fetchImpl, backendUrl, headers, job, {
+        var advancePayload = {
           platform_ids: options.platformIds,
           platform_config_selection: "default"
-        }, progress);
+        };
+        if (Array.isArray(options.captionTemplateIds) && options.captionTemplateIds.length) {
+          advancePayload.caption_template_ids = options.captionTemplateIds.map(sanitizeText).filter(Boolean);
+        }
+        return advanceJobUntilDelivered(fetchImpl, backendUrl, headers, job, advancePayload, progress);
       })
       .then(function (payload) {
         job = payload;
@@ -315,6 +338,54 @@
     }, "delivery-fetch");
   }
 
+  function fetchCaptionTemplates(options) {
+    assertConfigured(options);
+    var fetchImpl = options.fetchImpl || root.fetch;
+    return callJson(fetchImpl, captionTemplatesUrl(options.backendUrl, options.ownerId), {
+      method: "GET",
+      headers: authHeaders(options.ownerToken)
+    }, "caption-template");
+  }
+
+  function createCaptionTemplate(options, template) {
+    assertConfigured(options);
+    var fetchImpl = options.fetchImpl || root.fetch;
+    return callJson(fetchImpl, normalizeBackendUrl(options.backendUrl) + "/caption-templates", {
+      method: "POST",
+      headers: authHeaders(options.ownerToken),
+      body: JSON.stringify(captionTemplatePayload(options.ownerId, template))
+    }, "caption-template");
+  }
+
+  function updateCaptionTemplate(options, templateId, template) {
+    assertConfigured(options);
+    var fetchImpl = options.fetchImpl || root.fetch;
+    return callJson(fetchImpl, captionTemplateUrl(options.backendUrl, templateId, options.ownerId), {
+      method: "PUT",
+      headers: authHeaders(options.ownerToken),
+      body: JSON.stringify(captionTemplatePayload(options.ownerId, template))
+    }, "caption-template");
+  }
+
+  function deleteCaptionTemplate(options, templateId) {
+    assertConfigured(options);
+    var fetchImpl = options.fetchImpl || root.fetch;
+    return callJson(fetchImpl, captionTemplateUrl(options.backendUrl, templateId, options.ownerId), {
+      method: "DELETE",
+      headers: authHeaders(options.ownerToken)
+    }, "caption-template");
+  }
+
+  function captionTemplatePayload(ownerId, template) {
+    return {
+      owner_id: sanitizeText(ownerId),
+      display_name: sanitizeText(template && template.display_name),
+      platform_label: sanitizeText(template && template.platform_label),
+      display_label: sanitizeText(template && template.display_label),
+      caption_style_prompt: sanitizeText(template && template.caption_style_prompt)
+    };
+  }
+
   function humanStage(stage) {
     var labels = {
       auth: "owner authentication",
@@ -324,7 +395,8 @@
       "job-create": "clip job creation",
       "job-process": "clip job processing",
       "delivery-fetch": "delivery fetch",
-      "library-fetch": "previous results fetch"
+      "library-fetch": "previous results fetch",
+      "caption-template": "caption template request"
     };
     return labels[stage] || "request";
   }
@@ -514,11 +586,13 @@
 
   function renderPlatformCopy(textOutput) {
     var platforms = textOutput && textOutput.by_platform ? textOutput.by_platform : {};
-    var ids = Object.keys(platforms);
-    if (!ids.length) {
-      return "<p class=\"card-note\">No platform captions returned for this clip.</p>";
+    var templates = textOutput && textOutput.by_caption_template ? textOutput.by_caption_template : {};
+    var platformIds = Object.keys(platforms);
+    var templateIds = Object.keys(templates);
+    if (!platformIds.length && !templateIds.length) {
+      return "<p class=\"card-note\">No captions returned for this clip.</p>";
     }
-    return "<div class=\"platform-copy-list\">" + ids.map(function (platformId) {
+    var platformMarkup = platformIds.map(function (platformId) {
       var copy = platforms[platformId] || {};
       var caption = copy.caption || "";
       var tags = Array.isArray(copy.tags) ? copy.tags : [];
@@ -527,7 +601,17 @@
         "<div class=\"caption-box\">" + escapeHtml(caption) + "</div><div class=\"tag-row\">" + tags.map(function (tag) {
           return "<span>" + escapeHtml(tag) + "</span>";
         }).join("") + "</div></section>";
-    }).join("") + "</div>";
+    });
+    var templateMarkup = templateIds.map(function (templateId) {
+      var copy = templates[templateId] || {};
+      var caption = copy.caption || "";
+      return "<section class=\"platform-copy platform-copy--template\"><div class=\"copy-head\"><div><p class=\"section-kicker\">" +
+        escapeHtml(copy.platform_label || "Caption template") + "</p><h5>" + escapeHtml(copy.display_label || copy.template_name || templateId) +
+        "</h5></div><button class=\"copy-button\" type=\"button\" data-copy=\"" + escapeHtml(caption) + "\">Copy caption</button></div>" +
+        "<div class=\"caption-box\">" + escapeHtml(caption) + "</div><p class=\"card-note\">Template: " +
+        escapeHtml(copy.template_name || templateId) + "</p></section>";
+    });
+    return "<div class=\"platform-copy-list\">" + platformMarkup.concat(templateMarkup).join("") + "</div>";
   }
 
   function clipDownloadUrl(clip) {
@@ -677,6 +761,128 @@
     return activeView;
   }
 
+
+  function templateRequestOptions(els) {
+    return {
+      backendUrl: els.backendUrl.value,
+      ownerToken: els.ownerToken.value,
+      ownerId: els.ownerId.value
+    };
+  }
+
+  function loadAndRenderCaptionTemplates(els) {
+    if (!els.captionTemplateList || !els.jobTemplateList) {
+      return Promise.resolve({ templates: [] });
+    }
+    hideError(els.captionTemplateError);
+    return fetchCaptionTemplates(templateRequestOptions(els)).then(function (payload) {
+      var templates = payload && Array.isArray(payload.templates) ? payload.templates : [];
+      renderCaptionTemplates(els, templates);
+      return payload;
+    }).catch(function (err) {
+      showTemplateError(els, err);
+      throw err;
+    });
+  }
+
+  function readCaptionTemplateForm(els) {
+    return {
+      display_name: els.captionTemplateName.value,
+      platform_label: els.captionTemplatePlatform.value,
+      display_label: els.captionTemplateDisplayLabel.value,
+      caption_style_prompt: els.captionTemplatePrompt.value
+    };
+  }
+
+  function resetCaptionTemplateForm(els) {
+    if (!els.captionTemplateId) {
+      return;
+    }
+    els.captionTemplateId.value = "";
+    els.captionTemplateName.value = "";
+    els.captionTemplatePlatform.value = "";
+    els.captionTemplateDisplayLabel.value = "";
+    els.captionTemplatePrompt.value = "";
+    els.saveCaptionTemplate.textContent = "Create template";
+    if (els.cancelCaptionTemplateEdit) {
+      els.cancelCaptionTemplateEdit.hidden = true;
+    }
+  }
+
+  function editCaptionTemplateForm(els, template) {
+    els.captionTemplateId.value = sanitizeText(template && template.template_id);
+    els.captionTemplateName.value = sanitizeText(template && template.display_name);
+    els.captionTemplatePlatform.value = sanitizeText(template && template.platform_label);
+    els.captionTemplateDisplayLabel.value = sanitizeText(template && template.display_label);
+    els.captionTemplatePrompt.value = sanitizeText(template && template.caption_style_prompt);
+    els.saveCaptionTemplate.textContent = "Update template";
+    if (els.cancelCaptionTemplateEdit) {
+      els.cancelCaptionTemplateEdit.hidden = false;
+    }
+  }
+
+  function renderCaptionTemplates(els, templates) {
+    var items = Array.isArray(templates) ? templates : [];
+    renderCaptionTemplateManager(els.captionTemplateList, items, function (template) {
+      editCaptionTemplateForm(els, template);
+    }, function (templateId) {
+      deleteCaptionTemplate(templateRequestOptions(els), templateId).then(function () {
+        return loadAndRenderCaptionTemplates(els);
+      }).catch(function (err) {
+        showTemplateError(els, err);
+      });
+    });
+    renderCaptionTemplateSelection(els.jobTemplateList, items);
+  }
+
+  function renderCaptionTemplateManager(target, templates, onEdit, onDelete) {
+    if (!target) {
+      return;
+    }
+    target.className = templates.length ? "template-list" : "template-list template-list--empty";
+    if (!templates.length) {
+      target.innerHTML = "<p>No backend caption templates for this owner yet.</p>";
+      return;
+    }
+    target.innerHTML = templates.map(function (template) {
+      return "<article class=\"template-card\"><div><p class=\"section-kicker\">" + escapeHtml(template.platform_label) + "</p><h4>" +
+        escapeHtml(template.display_name) + "</h4><p>" + escapeHtml(template.display_label) + "</p></div><div class=\"settings-actions\">" +
+        "<button class=\"ghost-button\" type=\"button\" data-edit-template=\"" + escapeHtml(template.template_id) + "\">Edit</button>" +
+        "<button class=\"ghost-button\" type=\"button\" data-delete-template=\"" + escapeHtml(template.template_id) + "\">Delete</button></div></article>";
+    }).join("");
+    Array.prototype.forEach.call(target.querySelectorAll("[data-edit-template]"), function (button) {
+      button.addEventListener("click", function () {
+        var templateId = button.getAttribute("data-edit-template");
+        var template = templates.filter(function (item) { return sanitizeText(item.template_id) === templateId; })[0];
+        if (template && typeof onEdit === "function") {
+          onEdit(template);
+        }
+      });
+    });
+    Array.prototype.forEach.call(target.querySelectorAll("[data-delete-template]"), function (button) {
+      button.addEventListener("click", function () {
+        if (typeof onDelete === "function") {
+          onDelete(button.getAttribute("data-delete-template"));
+        }
+      });
+    });
+  }
+
+  function renderCaptionTemplateSelection(target, templates) {
+    if (!target) {
+      return;
+    }
+    target.className = templates.length ? "template-selection-list" : "template-selection-empty";
+    if (!templates.length) {
+      target.innerHTML = "No backend caption templates selected. Default platform captions will be generated.";
+      return;
+    }
+    target.innerHTML = templates.map(function (template) {
+      return "<label><input type=\"checkbox\" name=\"caption-template\" value=\"" + escapeHtml(template.template_id) + "\"> <strong>" +
+        escapeHtml(template.display_name) + "</strong><span>" + escapeHtml(template.platform_label) + " · " +
+        escapeHtml(template.display_label) + "</span></label>";
+    }).join("");
+  }
   function init(document) {
     var storage = root.localStorage;
     var els = {
@@ -702,6 +908,17 @@
       library: document.getElementById("library"),
       results: document.getElementById("results"),
       previousResults: document.getElementById("previous-results"),
+      captionTemplateId: document.getElementById("caption-template-id"),
+      captionTemplateName: document.getElementById("caption-template-name"),
+      captionTemplatePlatform: document.getElementById("caption-template-platform"),
+      captionTemplateDisplayLabel: document.getElementById("caption-template-display-label"),
+      captionTemplatePrompt: document.getElementById("caption-template-prompt"),
+      saveCaptionTemplate: document.getElementById("save-caption-template"),
+      cancelCaptionTemplateEdit: document.getElementById("cancel-caption-template-edit"),
+      loadCaptionTemplates: document.getElementById("load-caption-templates"),
+      captionTemplateError: document.getElementById("caption-template-error"),
+      captionTemplateList: document.getElementById("caption-template-list"),
+      jobTemplateList: document.getElementById("job-template-list"),
       submit: document.querySelector(".submit-button")
     };
 
@@ -710,6 +927,7 @@
     els.ownerToken.value = settings.ownerToken;
     els.ownerId.value = settings.ownerId;
     updateSetupPrompts(els);
+    renderCaptionTemplates(els, []);
     showView(document, currentViewFromHash(root.location && root.location.hash), false);
 
     if (typeof root.addEventListener === "function") {
@@ -730,6 +948,9 @@
       updateSetupPrompts(els);
       setSettingsState(els, "Saved locally", "is-good");
       els.saveSettings.textContent = "Saved";
+      if (els.captionTemplateList) {
+        loadAndRenderCaptionTemplates(els).catch(function () {});
+      }
       root.setTimeout(function () {
         els.saveSettings.textContent = "Save locally";
         setSettingsState(els, "Stored locally", "");
@@ -743,7 +964,48 @@
         els.ownerToken.value = "";
         els.ownerId.value = "owner-browser";
         updateSetupPrompts(els);
+        renderCaptionTemplates(els, []);
+        resetCaptionTemplateForm(els);
         setSettingsState(els, "Local settings cleared", "is-warn");
+      });
+    }
+
+    if (els.loadCaptionTemplates) {
+      els.loadCaptionTemplates.addEventListener("click", function () {
+        saveSettings(storage, readSettings(els));
+        updateSetupPrompts(els);
+        els.loadCaptionTemplates.disabled = true;
+        loadAndRenderCaptionTemplates(els).catch(function () {}).finally(function () {
+          els.loadCaptionTemplates.disabled = false;
+        });
+      });
+    }
+
+    if (els.saveCaptionTemplate) {
+      els.saveCaptionTemplate.addEventListener("click", function () {
+        saveSettings(storage, readSettings(els));
+        updateSetupPrompts(els);
+        hideError(els.captionTemplateError);
+        var templateId = sanitizeText(els.captionTemplateId && els.captionTemplateId.value);
+        var request = templateId
+          ? updateCaptionTemplate(templateRequestOptions(els), templateId, readCaptionTemplateForm(els))
+          : createCaptionTemplate(templateRequestOptions(els), readCaptionTemplateForm(els));
+        els.saveCaptionTemplate.disabled = true;
+        request.then(function () {
+          resetCaptionTemplateForm(els);
+          return loadAndRenderCaptionTemplates(els);
+        }).catch(function (err) {
+          showTemplateError(els, err);
+        }).finally(function () {
+          els.saveCaptionTemplate.disabled = false;
+        });
+      });
+    }
+
+    if (els.cancelCaptionTemplateEdit) {
+      els.cancelCaptionTemplateEdit.addEventListener("click", function () {
+        resetCaptionTemplateForm(els);
+        hideError(els.captionTemplateError);
       });
     }
 
@@ -812,6 +1074,7 @@
           contentType: els.contentType.value,
           durationMs: durationMs,
           platformIds: selectedPlatformIds(document.querySelectorAll("input[name=\"platform\"]")),
+          captionTemplateIds: selectedCaptionTemplateIds(document.querySelectorAll("input[name=\"caption-template\"]")),
           progress: function (step, state) { markStep(els.runSteps, step, state); },
           onJobCreated: function (job) {
             if (els.activeJobId) {
@@ -929,6 +1192,15 @@
     card.textContent = humanStage(stage) + ": " + sanitizeText(err && err.message ? err.message : "The request failed safely. Check settings and try again.");
   }
 
+  function showTemplateError(els, err) {
+    var card = els.captionTemplateError || els.errorCard;
+    if (!card) {
+      return;
+    }
+    card.hidden = false;
+    card.textContent = humanStage("caption-template") + ": " + sanitizeText(err && err.message ? err.message : "The caption template request failed safely.");
+  }
+
   function formatBytes(bytes) {
     var value = Number(bytes || 0);
     if (value < 1024) {
@@ -952,22 +1224,30 @@
     clearSettings: clearSettings,
     currentViewFromHash: currentViewFromHash,
     durationMsFromSeconds: durationMsFromSeconds,
+    createCaptionTemplate: createCaptionTemplate,
+    deleteCaptionTemplate: deleteCaptionTemplate,
     fetchJobResult: fetchJobResult,
     fetchLibrary: fetchLibrary,
+    fetchCaptionTemplates: fetchCaptionTemplates,
     init: init,
     formatMs: formatMs,
     jobResultUrl: jobResultUrl,
     libraryUrl: libraryUrl,
+    captionTemplateUrl: captionTemplateUrl,
+    captionTemplatesUrl: captionTemplatesUrl,
     loadSettings: loadSettings,
     normalizeBackendUrl: normalizeBackendUrl,
     runWorkflow: runWorkflow,
     renderLibrary: renderLibrary,
     renderResults: renderResults,
+    renderCaptionTemplates: renderCaptionTemplates,
     showView: showView,
     safeApiMessage: safeApiMessage,
     saveSettings: saveSettings,
     selectedPlatformIds: selectedPlatformIds,
-    uploadBytesDirectly: uploadBytesDirectly
+    selectedCaptionTemplateIds: selectedCaptionTemplateIds,
+    uploadBytesDirectly: uploadBytesDirectly,
+    updateCaptionTemplate: updateCaptionTemplate
   };
 
   root.GrandWizardConsole = api;

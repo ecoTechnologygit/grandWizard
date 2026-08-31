@@ -14,6 +14,7 @@ from grand_wizard_backend.adapters import (
     FirebaseAssetStore,
     FirebaseJobStateStore,
     LocalAssetStore,
+    LocalCaptionTemplateStore,
     OpenAITtsNarrationService,
     OpenAIWhisperTranscriptionService,
 )
@@ -292,6 +293,7 @@ class FoundationSmokeTests(unittest.TestCase):
         pipeline = ClipPipeline(
             PipelineComponents(
                 job_store=LocalAssetStore(),  # unused by the private method under test
+                caption_template_store=LocalCaptionTemplateStore(),
                 asset_store=LocalAssetStore(),
                 media_processor=media_processor,
                 transcriber=object(),
@@ -354,6 +356,7 @@ class FoundationSmokeTests(unittest.TestCase):
         pipeline_with_store = ClipPipeline(
             PipelineComponents(
                 job_store=job_store,
+                caption_template_store=LocalCaptionTemplateStore(),
                 asset_store=LocalAssetStore(),
                 media_processor=media_processor,
                 transcriber=object(),
@@ -568,7 +571,7 @@ class FoundationSmokeTests(unittest.TestCase):
 
         preflight = route("OPTIONS", "/api/jobs/sample", settings=settings)
         self.assertEqual(preflight.status.value, 204)
-        self.assertEqual(preflight.headers["Access-Control-Allow-Methods"], "GET,POST,OPTIONS")
+        self.assertEqual(preflight.headers["Access-Control-Allow-Methods"], "DELETE,GET,POST,PUT,OPTIONS")
 
     def test_sample_job_requires_owner_auth_when_token_configured(self) -> None:
         settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"})
@@ -876,6 +879,7 @@ def checkpoint_pipeline(job_store, asset_store: LocalAssetStore, services: "Reco
     return ClipPipeline(
         PipelineComponents(
             job_store=job_store,
+            caption_template_store=LocalCaptionTemplateStore(),
             asset_store=asset_store,
             media_processor=services,
             transcriber=services,

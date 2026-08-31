@@ -6,6 +6,8 @@ from typing import Mapping, Protocol
 from .domain import (
     AudioBatch,
     ClipJob,
+    CaptionStyleTemplate,
+    CaptionTemplateId,
     ClipJobId,
     DeliveryManifest,
     FullTextOutputArtifact,
@@ -34,7 +36,9 @@ class ClipJobCreateRequest:
     content_type: str = "video/mp4"
     platform_ids: tuple[PlatformId, ...] = ()
     platform_config_selection: str | None = None
+    caption_template_ids: tuple[CaptionTemplateId, ...] = ()
     upload_session_id: str | None = None
+
     def __post_init__(self) -> None:
         if not self.owner_id.strip():
             raise ValueError("owner_id is required")
@@ -50,6 +54,11 @@ class ClipJobCreateRequest:
             raise ValueError("platform_config_selection must be default when provided")
         if self.upload_session_id is not None and not self.upload_session_id.strip():
             raise ValueError("upload_session_id cannot be blank when provided")
+        seen_template_ids: set[str] = set()
+        for template_id in self.caption_template_ids:
+            if template_id.value in seen_template_ids:
+                raise ValueError("caption_template_ids must not contain duplicates")
+            seen_template_ids.add(template_id.value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +234,7 @@ class TextGenerationRequest:
     transcript_segments: tuple[TranscriptSegment, ...]
     highlights: tuple[HighlightRange, ...]
     platform_configs: tuple[PlatformTextConfig, ...]
-
+    caption_templates: tuple[CaptionStyleTemplate, ...] = ()
 
 @dataclass(frozen=True, slots=True)
 class TextGenerationResult:
@@ -242,6 +251,23 @@ class JobStateStore(Protocol):
 
     def list_delivered(self, owner_id: str) -> tuple[ClipJob, ...]:
         """List delivered jobs for one owner, newest completed first."""
+
+
+class CaptionTemplateStore(Protocol):
+    def create(self, template: CaptionStyleTemplate) -> CaptionStyleTemplate:
+        """Persist a new owner-private caption template."""
+
+    def list(self, owner_id: str) -> tuple[CaptionStyleTemplate, ...]:
+        """List one owner's caption templates."""
+
+    def get(self, owner_id: str, template_id: CaptionTemplateId) -> CaptionStyleTemplate:
+        """Load one owner's caption template without leaking cross-owner existence."""
+
+    def update(self, template: CaptionStyleTemplate) -> CaptionStyleTemplate:
+        """Replace an existing owner-private caption template."""
+
+    def delete(self, owner_id: str, template_id: CaptionTemplateId) -> None:
+        """Delete one owner's caption template."""
 
 class AssetStore(Protocol):
     def put_bytes(self, asset_id: MediaAssetId, content_type: str, data: bytes) -> str:

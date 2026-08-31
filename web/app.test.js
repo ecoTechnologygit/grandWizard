@@ -234,15 +234,30 @@ function makeUiFixture(fetchImpl, options = {}) {
       querySelectorAll: (selector) => selector === "[data-job-id]" && options.libraryJobId ? [libraryButton] : []
     }),
     "results": makeElement(),
-    "previous-results": makeElement()
+    "previous-results": makeElement(),
+    "caption-template-id": makeElement(),
+    "caption-template-name": makeElement(),
+    "caption-template-platform": makeElement(),
+    "caption-template-display-label": makeElement(),
+    "caption-template-prompt": makeElement(),
+    "save-caption-template": makeElement({ textContent: "Create template" }),
+    "cancel-caption-template-edit": makeElement({ hidden: true }),
+    "load-caption-templates": makeElement(),
+    "caption-template-error": makeElement({ hidden: true }),
+    "caption-template-list": makeElement(),
+    "job-template-list": makeElement()
   };
   const platformInputs = [makeElement({ checked: true, value: "tiktok" })];
+  const templateInputs = options.templateInputs || [];
   const document = {
     getElementById: (id) => elements[id],
     querySelector: (selector) => selector === ".submit-button" ? submit : null,
     querySelectorAll: (selector) => {
       if (selector === "input[name=\"platform\"]") {
         return platformInputs;
+      }
+      if (selector === "input[name=\"caption-template\"]") {
+        return templateInputs;
       }
       return [];
     }
@@ -317,6 +332,19 @@ async function testPayloadBuilders() {
     content_type: "video/quicktime",
     platform_ids: ["tiktok", "youtube_shorts"]
   });
+  assert.deepEqual(app.buildJobPayload({
+    ownerId: "owner-browser",
+    file,
+    contentType: "video/mp4",
+    durationMs: 90000,
+    platformIds: ["tiktok"],
+    captionTemplateIds: [" template-fast ", "", "template-calm"],
+    session: {
+      source_uri: "gs://bucket/stored.mov",
+      filename: "stored.mov",
+      content_type: "video/mp4"
+    }
+  }).caption_template_ids, ["template-fast", "template-calm"]);
 }
 
 async function testWorkflowContract() {
@@ -398,6 +426,7 @@ async function testWorkflowContract() {
     contentType: "video/quicktime",
     durationMs: 61000,
     platformIds: ["tiktok", "youtube_shorts"],
+    captionTemplateIds: ["template-fast"],
     fetchImpl,
     progress: (step, state) => {
       progressEvents.push([step, state]);
@@ -437,11 +466,13 @@ async function testWorkflowContract() {
   assert.equal(jobBody.upload_session_id, "upload-session-abc");
   assert.deepEqual(jobBody.platform_ids, ["tiktok", "youtube_shorts"]);
 
+  assert.deepEqual(jobBody.caption_template_ids, ["template-fast"]);
   const firstAdvance = calls[3];
   assert.equal(firstAdvance.url, "https://backend.example/jobs/job-123/advance");
   assert.equal(firstAdvance.options.method, "POST");
   assert.deepEqual(JSON.parse(firstAdvance.options.body).platform_ids, ["tiktok", "youtube_shorts"]);
   assert.equal(calls[4].url, "https://backend.example/jobs/job-123/advance");
+  assert.deepEqual(JSON.parse(firstAdvance.options.body).caption_template_ids, ["template-fast"]);
   assert.equal(calls[5].url, "https://backend.example/jobs/job-123/result?owner_id=owner-browser");
   assert.equal(calls[5].options.method, "GET");
   assertProgressTransition(progressEvents, "upload-session");
@@ -792,6 +823,156 @@ async function testClipDownloadCaptionPairing() {
   assert.match(target.innerHTML, /Full transcript/);
 }
 
+
+async function testCaptionTemplateApiContracts() {
+  const calls = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (options.method === "GET") {
+      return response(200, { templates: [] });
+    }
+    if (options.method === "POST") {
+      return response(201, { template_id: "template-1", owner_id: "owner-browser" });
+    }
+    if (options.method === "PUT") {
+      return response(200, { template_id: "template-1", owner_id: "owner-browser" });
+    }
+    if (options.method === "DELETE") {
+      return response(200, { deleted: true });
+    }
+    return response(404, { error: "not found" });
+  };
+  const options = {
+    backendUrl: "https://backend.example/",
+    ownerToken: "fixture-owner-token",
+    ownerId: "owner-browser",
+    fetchImpl
+  };
+  await app.fetchCaptionTemplates(options);
+  await app.createCaptionTemplate(options, {
+    display_name: " High energy ",
+    platform_label: " TikTok ",
+    display_label: " Hook ",
+    caption_style_prompt: " Write one caption. "
+  });
+  await app.updateCaptionTemplate(options, "template-1", {
+    display_name: "Calm recap",
+    platform_label: "Newsletter",
+    display_label: "Recap",
+    caption_style_prompt: "Write calmly."
+  });
+  await app.deleteCaptionTemplate(options, "template-1");
+
+  assert.equal(calls[0].url, "https://backend.example/caption-templates?owner_id=owner-browser");
+  assert.equal(calls[0].options.method, "GET");
+  assert.equal(calls[1].url, "https://backend.example/caption-templates");
+  assert.equal(calls[1].options.method, "POST");
+  assert.deepEqual(JSON.parse(calls[1].options.body), {
+    owner_id: "owner-browser",
+    display_name: "High energy",
+    platform_label: "TikTok",
+    display_label: "Hook",
+    caption_style_prompt: "Write one caption."
+  });
+  assert.equal(calls[2].url, "https://backend.example/caption-templates/template-1?owner_id=owner-browser");
+  assert.equal(calls[2].options.method, "PUT");
+  assert.equal(calls[3].url, "https://backend.example/caption-templates/template-1?owner_id=owner-browser");
+  assert.equal(calls[3].options.method, "DELETE");
+  assert.equal(calls.every((call) => call.options.headers.Authorization === "Bearer fixture-owner-token"), true);
+
+  await rejectsStage("auth", () => app.fetchCaptionTemplates(Object.assign({}, options, {
+    fetchImpl: async () => response(401, { error: "owner authentication required", message: "fixture-owner-token" })
+  })));
+}
+
+async function testSettingsTemplateCrudUx() {
+  const calls = [];
+  let templates = [];
+  const fetchImpl = async (url, options) => {
+    calls.push({ url, options });
+    if (url.endsWith("/caption-templates") && options.method === "POST") {
+      const body = JSON.parse(options.body);
+      templates = [Object.assign({ template_id: "template-created", owner_id: "owner-browser" }, body)];
+      return response(201, templates[0]);
+    }
+    if (url.endsWith("/caption-templates?owner_id=owner-browser") && options.method === "GET") {
+      return response(200, { templates });
+    }
+    return response(404, { error: "not found" });
+  };
+  const fixture = makeUiFixture(fetchImpl);
+  try {
+    fixture.elements["caption-template-name"].value = "High energy";
+    fixture.elements["caption-template-platform"].value = "TikTok";
+    fixture.elements["caption-template-display-label"].value = "Hook caption";
+    fixture.elements["caption-template-prompt"].value = "Write one energetic caption.";
+    fixture.elements["save-caption-template"].dispatch("click");
+    await waitFor("template list render", () => fixture.elements["caption-template-list"].innerHTML.indexOf("High energy") >= 0);
+
+    assert.equal(JSON.parse(calls[0].options.body).caption_style_prompt, "Write one energetic caption.");
+    assert.equal(calls[1].url, "https://backend.example/caption-templates?owner_id=owner-browser");
+    assert.match(fixture.elements["job-template-list"].innerHTML, /template-created/);
+    assert.match(fixture.elements["job-template-list"].innerHTML, /High energy/);
+    assert.equal(Object.values(fixture.storageData).some((value) => String(value).includes("Write one energetic caption")), false);
+    assert.equal(fixture.elements["save-caption-template"].textContent, "Create template");
+    assert.equal(fixture.elements["caption-template-prompt"].value, "");
+  } finally {
+    fixture.restore();
+  }
+}
+
+async function testCaptionTemplateResultPairing() {
+  const target = {
+    className: "",
+    innerHTML: "",
+    querySelectorAll: () => []
+  };
+  app.renderResults(target, {
+    job: {
+      job_id: "job-template-result",
+      state: "delivered",
+      source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
+      highlights: [{
+        highlight_id: "highlight-1",
+        title: "Opening hook",
+        reason: "Strong first beat",
+        source_range: { start_ms: 1000, end_ms: 9000 }
+      }]
+    },
+    delivery: {
+      clip_assets: [{
+        highlight_id: "highlight-1",
+        filename: "opening-hook.mp4",
+        download_url: "https://storage.example/opening-hook.mp4?token=abc",
+        byte_size: 1000,
+        video_codec: "h264",
+        audio_codec: "aac",
+        source_range: { start_ms: 1000, end_ms: 9000 }
+      }],
+      full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 },
+      highlight_text_outputs: [{
+        highlight_id: "highlight-1",
+        by_platform: {},
+        by_caption_template: {
+          "template-fast": {
+            template_id: "template-fast",
+            template_name: "Fast hook",
+            platform_label: "TikTok",
+            display_label: "Hook caption",
+            caption: "Post this template caption"
+          }
+        }
+      }]
+    },
+    source_video: null
+  });
+
+  assert.match(
+    target.innerHTML,
+    /<section class="delivery-card">[\s\S]*opening-hook\.mp4[\s\S]*>Download clip<\/a>[\s\S]*TikTok[\s\S]*Hook caption[\s\S]*Post this template caption[\s\S]*Template: Fast hook[\s\S]*<\/section>/
+  );
+  assert.doesNotMatch(target.innerHTML, /No captions returned/);
+}
 async function testPreviousResultsStaySeparateFromCurrentOutput() {
   const calls = [];
   const fetchImpl = async (url, options) => {
@@ -1031,6 +1212,9 @@ async function main() {
   await testUiDeliveredWorkflowRendering();
   await testRenderDownloadLinks();
   await testClipDownloadCaptionPairing();
+  await testCaptionTemplateApiContracts();
+  await testSettingsTemplateCrudUx();
+  await testCaptionTemplateResultPairing();
   await testPreviousResultsStaySeparateFromCurrentOutput();
   await testLibraryFetchRenderAndUnavailableSource();
   await testRenderUnavailableFullTextDownload();

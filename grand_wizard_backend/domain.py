@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Mapping
 
@@ -70,6 +70,49 @@ class HighlightId(_Identifier):
 
 @dataclass(frozen=True, slots=True)
 class PlatformId(_Identifier):
+    pass
+
+
+@dataclass(frozen=True, slots=True)
+class CaptionTemplateId(_Identifier):
+    pass
+
+
+MAX_CAPTION_TEMPLATE_NAME_CHARS = 80
+MAX_CAPTION_TEMPLATE_LABEL_CHARS = 64
+MAX_CAPTION_TEMPLATE_PROMPT_CHARS = 2_000
+
+
+@dataclass(frozen=True, slots=True)
+class CaptionStyleTemplate:
+    template_id: CaptionTemplateId
+    owner_id: str
+    display_name: str
+    platform_label: str
+    caption_style_prompt: str
+    display_label: str
+    created_at: str | None = None
+    updated_at: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.owner_id.strip():
+            raise ValueError("owner_id cannot be blank")
+        if not self.display_name.strip():
+            raise ValueError("display_name cannot be blank")
+        if len(self.display_name.strip()) > MAX_CAPTION_TEMPLATE_NAME_CHARS:
+            raise ValueError("display_name is too long")
+        if not self.platform_label.strip():
+            raise ValueError("platform_label cannot be blank")
+        if len(self.platform_label.strip()) > MAX_CAPTION_TEMPLATE_LABEL_CHARS:
+            raise ValueError("platform_label is too long")
+        if not self.caption_style_prompt.strip():
+            raise ValueError("caption_style_prompt cannot be blank")
+        if len(self.caption_style_prompt.strip()) > MAX_CAPTION_TEMPLATE_PROMPT_CHARS:
+            raise ValueError("caption_style_prompt is too long")
+        if not self.display_label.strip():
+            raise ValueError("display_label cannot be blank")
+        if len(self.display_label.strip()) > MAX_CAPTION_TEMPLATE_LABEL_CHARS:
+            raise ValueError("display_label is too long")
     pass
 
 
@@ -247,13 +290,33 @@ class PlatformHighlightText:
 
 
 @dataclass(frozen=True, slots=True)
+class CaptionTemplateHighlightText:
+    template_id: CaptionTemplateId
+    template_name: str
+    display_label: str
+    platform_label: str
+    caption: str
+
+    def __post_init__(self) -> None:
+        if not self.template_name.strip():
+            raise ValueError("template_name cannot be blank")
+        if not self.display_label.strip():
+            raise ValueError("display_label cannot be blank")
+        if not self.platform_label.strip():
+            raise ValueError("platform_label cannot be blank")
+        if not self.caption.strip():
+            raise ValueError("caption cannot be blank")
+
+
+@dataclass(frozen=True, slots=True)
 class HighlightTextOutputArtifact:
     highlight_id: HighlightId
     by_platform: Mapping[PlatformId, PlatformHighlightText]
+    by_caption_template: Mapping[CaptionTemplateId, CaptionTemplateHighlightText] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if not self.by_platform:
-            raise ValueError("highlight text must include at least one platform")
+        if not self.by_platform and not self.by_caption_template:
+            raise ValueError("highlight text must include at least one caption")
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +351,7 @@ class ClipJob:
     rendered_clips: tuple[RenderedClipAsset, ...] = ()
     full_text_output: FullTextOutputArtifact | None = None
     highlight_text_outputs: tuple[HighlightTextOutputArtifact, ...] = ()
+    selected_caption_templates: tuple[CaptionStyleTemplate, ...] = ()
     delivery: DeliveryManifest | None = None
     failure_reason: str | None = None
 

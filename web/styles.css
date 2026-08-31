@@ -60,7 +60,8 @@ body::before {
 }
 
 button,
-input {
+input,
+textarea {
   font: inherit;
 }
 
@@ -75,7 +76,8 @@ button {
 
 button:focus-visible,
 a:focus-visible,
-input:focus-visible {
+input:focus-visible,
+textarea:focus-visible {
   outline: 0;
   box-shadow: 0 0 0 4px rgba(217, 180, 106, 0.22);
 }
@@ -374,7 +376,8 @@ label span,
 input[type="text"],
 input[type="url"],
 input[type="password"],
-input[type="number"] {
+input[type="number"],
+textarea {
   width: 100%;
   min-height: 54px;
   padding: 13px 14px;
@@ -388,7 +391,8 @@ input[type="number"] {
 input[type="text"]:focus,
 input[type="url"]:focus,
 input[type="password"]:focus,
-input[type="number"]:focus {
+input[type="number"]:focus,
+textarea:focus {
   border-color: var(--brass-hot);
   background: rgba(10, 10, 8, 0.76);
 }
@@ -539,7 +543,8 @@ input[type="number"]:focus {
   color: var(--brass-hot);
 }
 
-.platform-fieldset {
+.platform-fieldset,
+.template-fieldset {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
@@ -548,7 +553,8 @@ input[type="number"]:focus {
   border: 0;
 }
 
-.platform-fieldset legend {
+.platform-fieldset legend,
+.template-fieldset legend {
   flex: 1 0 100%;
 }
 
@@ -561,6 +567,35 @@ input[type="number"]:focus {
   border-radius: 999px;
   color: var(--ink);
   background: rgba(255, 255, 255, 0.035);
+}
+
+.template-selection-list {
+  display: grid;
+  flex: 1 0 100%;
+  gap: 10px;
+}
+
+.template-selection-list label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 10px;
+  align-items: center;
+}
+
+.template-selection-list label span {
+  grid-column: 2;
+  margin: 0;
+  color: var(--dim);
+  font-size: 0.78rem;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.template-selection-empty {
+  flex: 1 0 100%;
+  color: var(--dim);
+  font-size: 0.92rem;
+  line-height: 1.45;
 }
 
 .submit-button {
@@ -675,6 +710,45 @@ input[type="number"]:focus {
   margin-top: 7px;
   color: var(--muted);
   line-height: 1.45;
+}
+
+.template-form,
+.template-list {
+  display: grid;
+  gap: 14px;
+}
+
+.template-form textarea {
+  min-height: 130px;
+  resize: vertical;
+}
+
+.template-list--empty {
+  min-height: 120px;
+  place-content: center;
+  color: var(--dim);
+  text-align: center;
+}
+
+.template-card {
+  display: flex;
+  gap: 14px;
+  align-items: start;
+  justify-content: space-between;
+  padding: 16px;
+  border: 1px solid rgba(246, 240, 223, 0.12);
+  border-radius: 18px;
+  background: var(--panel-soft);
+}
+
+.template-card p:not(.section-kicker) {
+  margin-top: 7px;
+  color: var(--muted);
+}
+
+.platform-copy--template {
+  border-color: rgba(169, 203, 179, 0.25);
+  background: rgba(169, 203, 179, 0.045);
 }
 
 .results-grid {

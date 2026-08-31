@@ -5,6 +5,9 @@ from typing import Any, Mapping
 
 from .domain import (
     AudioBatch,
+    CaptionStyleTemplate,
+    CaptionTemplateHighlightText,
+    CaptionTemplateId,
     ClipJob,
     ClipTimingVerification,
     ClipJobId,
@@ -52,6 +55,10 @@ def decode_clip_job(payload: Mapping[str, Any]) -> ClipJob:
     highlight_text_outputs = tuple(
         _decode_highlight_text_output(item) for item in _list(payload, "highlight_text_outputs")
     )
+    selected_caption_templates = tuple(
+        decode_caption_template(_ensure_mapping(item))
+        for item in _optional_list(payload, "selected_caption_templates")
+    )
     return ClipJob(
         job_id=ClipJobId(_str(payload, "job_id")),
         owner_id=_str(payload, "owner_id"),
@@ -64,6 +71,7 @@ def decode_clip_job(payload: Mapping[str, Any]) -> ClipJob:
         rendered_clips=tuple(_decode_rendered_clip(item) for item in _list(payload, "rendered_clips")),
         full_text_output=full_text_output,
         highlight_text_outputs=highlight_text_outputs,
+        selected_caption_templates=selected_caption_templates,
         delivery=_decode_delivery(payload.get("delivery")),
         failure_reason=payload.get("failure_reason"),
     )
@@ -163,12 +171,17 @@ def _decode_full_text_output(payload: object) -> FullTextOutputArtifact | None:
 
 def _decode_highlight_text_output(payload: Mapping[str, Any]) -> HighlightTextOutputArtifact:
     by_platform = {}
-    for key, value in _mapping(payload, "by_platform").items():
+    for key, value in _optional_mapping(payload, "by_platform").items():
         text = _decode_platform_highlight_text(_ensure_mapping(value), PlatformId(str(key)))
         by_platform[text.platform_id] = text
+    by_caption_template = {}
+    for key, value in _optional_mapping(payload, "by_caption_template").items():
+        text = _decode_caption_template_highlight_text(_ensure_mapping(value), CaptionTemplateId(str(key)))
+        by_caption_template[text.template_id] = text
     return HighlightTextOutputArtifact(
         highlight_id=HighlightId(_str(payload, "highlight_id")),
         by_platform=by_platform,
+        by_caption_template=by_caption_template,
     )
 
 
@@ -179,6 +192,32 @@ def _decode_platform_highlight_text(payload: Mapping[str, Any], fallback_platfor
         headline=_str(payload, "headline"),
         caption=_str(payload, "caption"),
         tags=tuple(str(item) for item in _list(payload, "tags")),
+    )
+
+def _decode_caption_template_highlight_text(
+    payload: Mapping[str, Any],
+    fallback_template_id: CaptionTemplateId,
+) -> CaptionTemplateHighlightText:
+    template_id = CaptionTemplateId(str(payload.get("template_id") or fallback_template_id.value))
+    return CaptionTemplateHighlightText(
+        template_id=template_id,
+        template_name=_str(payload, "template_name"),
+        display_label=_str(payload, "display_label"),
+        platform_label=_str(payload, "platform_label"),
+        caption=_str(payload, "caption"),
+    )
+
+
+def decode_caption_template(payload: Mapping[str, Any]) -> CaptionStyleTemplate:
+    return CaptionStyleTemplate(
+        template_id=CaptionTemplateId(_str(payload, "template_id")),
+        owner_id=_str(payload, "owner_id"),
+        display_name=_str(payload, "display_name"),
+        platform_label=_str(payload, "platform_label"),
+        caption_style_prompt=_str(payload, "caption_style_prompt"),
+        display_label=_str(payload, "display_label"),
+        created_at=str(payload["created_at"]) if payload.get("created_at") else None,
+        updated_at=str(payload["updated_at"]) if payload.get("updated_at") else None,
     )
 
 
@@ -205,12 +244,29 @@ def _decode_state_event(payload: Mapping[str, Any]) -> JobStateEvent:
 def _mapping(payload: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     return _ensure_mapping(payload[key])
 
+def _optional_mapping(payload: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    value = payload.get(key)
+    if value is None:
+        return {}
+    return _ensure_mapping(value)
+
+
+
 
 def _list(payload: Mapping[str, Any], key: str) -> list[Any]:
     value = payload[key]
     if not isinstance(value, list):
         raise ValueError(f"{key} must be a list")
     return value
+
+def _optional_list(payload: Mapping[str, Any], key: str) -> list[Any]:
+    value = payload.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"{key} must be a list")
+    return value
+
 
 
 def _str(payload: Mapping[str, Any], key: str) -> str:

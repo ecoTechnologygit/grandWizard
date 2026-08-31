@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from datetime import datetime, timezone
+from dataclasses import dataclass, replace
 from typing import Callable
 
 from .adapters import (
@@ -10,10 +11,12 @@ from .adapters import (
     DeterministicTextGenerationService,
     DeterministicTranscriptionService,
     FirebaseAssetStore,
+    FirebaseCaptionTemplateStore,
     FirebaseJobStateStore,
     FirebaseRawVideoUploadSessionCreator,
     FirebaseStorageMediaSourceLoader,
     FfmpegMediaProcessor,
+    LocalCaptionTemplateStore,
     LocalAssetStore,
     LocalDeliveryService,
     LocalJobStateStore,
@@ -24,11 +27,12 @@ from .adapters import (
     audio_batch_asset_loader,
     safe_filename,
 )
-from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
+from .domain import CaptionStyleTemplate, CaptionTemplateId, ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
 from .identifiers import OpaqueIdGenerator, generated_id
 from .platforms import PlatformRegistry, default_platform_registry
 from .ports import (
     AssetStore,
+    CaptionTemplateStore,
     AudioExtractionRequest,
     ClipJobCreateRequest,
     ClipRenderRequest,
@@ -42,13 +46,14 @@ from .ports import (
     TranscriptionRequest,
     TranscriptionService,
 )
-from .serialization import decode_clip_job
+from .serialization import decode_caption_template, decode_clip_job
 from .settings import RuntimeSettings
 
 
 @dataclass(frozen=True, slots=True)
 class PipelineComponents:
     job_store: JobStateStore
+    caption_template_store: CaptionTemplateStore
     asset_store: AssetStore
     media_processor: MediaProcessor
     transcriber: TranscriptionService
@@ -86,6 +91,65 @@ class ClipPipeline:
     def asset_store(self) -> AssetStore:
         return self._components.asset_store
 
+    @property
+    def caption_template_store(self) -> CaptionTemplateStore:
+        return self._components.caption_template_store
+
+
+    def create_caption_template(
+        self,
+        *,
+        owner_id: str,
+        display_name: str,
+        platform_label: str,
+        caption_style_prompt: str,
+        display_label: str,
+    ) -> CaptionStyleTemplate:
+        timestamp = _utc_timestamp()
+        template = CaptionStyleTemplate(
+            template_id=CaptionTemplateId(generated_id(self._components.id_generator, "caption_template_id")),
+            owner_id=owner_id.strip(),
+            display_name=display_name.strip(),
+            platform_label=platform_label.strip(),
+            caption_style_prompt=caption_style_prompt.strip(),
+            display_label=display_label.strip(),
+            created_at=timestamp,
+            updated_at=timestamp,
+        )
+        return self._components.caption_template_store.create(template)
+
+    def list_caption_templates(self, owner_id: str) -> tuple[CaptionStyleTemplate, ...]:
+        return self._components.caption_template_store.list(owner_id)
+
+    def get_caption_template(self, owner_id: str, template_id: CaptionTemplateId) -> CaptionStyleTemplate:
+        return self._components.caption_template_store.get(owner_id, template_id)
+
+    def update_caption_template(
+        self,
+        *,
+        owner_id: str,
+        template_id: CaptionTemplateId,
+        display_name: str,
+        platform_label: str,
+        caption_style_prompt: str,
+        display_label: str,
+    ) -> CaptionStyleTemplate:
+        current = self._components.caption_template_store.get(owner_id, template_id)
+        updated = CaptionStyleTemplate(
+            template_id=current.template_id,
+            owner_id=current.owner_id,
+            display_name=display_name.strip(),
+            platform_label=platform_label.strip(),
+            caption_style_prompt=caption_style_prompt.strip(),
+            display_label=display_label.strip(),
+            created_at=current.created_at,
+            updated_at=_utc_timestamp(),
+        )
+        return self._components.caption_template_store.update(updated)
+
+    def delete_caption_template(self, owner_id: str, template_id: CaptionTemplateId) -> None:
+        self._components.caption_template_store.delete(owner_id, template_id)
+
     def create(self, request: ClipJobCreateRequest) -> ClipJob:
         job = self._new_job(request)
         self._components.job_store.save(job)
@@ -94,16 +158,27 @@ class ClipPipeline:
     def run(self, request: ClipJobCreateRequest) -> ClipJob:
         job = self.create(request)
         while job.state not in (ClipJobState.DELIVERED, ClipJobState.FAILED):
-            job = self.advance(job.job_id, platform_ids=request.platform_ids)
+            job = self.advance(
+                job.job_id,
+                platform_ids=request.platform_ids,
+                caption_template_ids=request.caption_template_ids,
+            )
         return job
 
-    def advance(self, job_id: ClipJobId, *, platform_ids: tuple[PlatformId, ...] = ()) -> ClipJob:
+    def advance(
+        self,
+        job_id: ClipJobId,
+        *,
+        platform_ids: tuple[PlatformId, ...] = (),
+        caption_template_ids: tuple[CaptionTemplateId, ...] = (),
+    ) -> ClipJob:
         job = self._components.job_store.get(job_id)
         if job.state is ClipJobState.DELIVERED:
             return job
         if job.state is ClipJobState.FAILED:
             job = job.reopen_after_failure()
             self._components.job_store.save(job)
+        job = self._with_caption_template_selection(job, caption_template_ids)
         try:
             if job.state is ClipJobState.CREATED:
                 job = job.transition(ClipJobState.VIDEO_INGESTED)
@@ -135,13 +210,17 @@ class ClipPipeline:
                 self._require_rendered_clips_for_highlights(job)
                 job = job.transition(ClipJobState.NARRATION_ATTACHED)
             elif job.state is ClipJobState.NARRATION_ATTACHED:
+                selected_templates = self._refresh_selected_caption_templates(job)
+                if selected_templates != job.selected_caption_templates:
+                    job = replace(job, selected_caption_templates=selected_templates)
                 text_result = self._components.text_generator.generate(
                     TextGenerationRequest(
                         job_id=job.job_id,
                         source=job.source,
                         transcript_segments=job.transcript_segments,
                         highlights=job.highlights,
-                        platform_configs=self._platform_configs_for_ids(platform_ids),
+                        platform_configs=() if selected_templates else self._platform_configs_for_ids(platform_ids),
+                        caption_templates=selected_templates,
                     )
                 )
                 job = job.transition(
@@ -169,6 +248,48 @@ class ClipPipeline:
             if isinstance(missing, PlatformId):
                 raise ValueError(f"unknown platform_id {missing.value}") from exc
             raise ValueError("unknown platform_id") from exc
+
+    def _with_caption_template_selection(
+        self,
+        job: ClipJob,
+        caption_template_ids: tuple[CaptionTemplateId, ...],
+    ) -> ClipJob:
+        if not caption_template_ids:
+            return job
+        current_ids = tuple(template.template_id for template in job.selected_caption_templates)
+        if current_ids == caption_template_ids:
+            return job
+        if job.state in (ClipJobState.TEXT_OUTPUTS_GENERATED, ClipJobState.DELIVERED):
+            raise ValueError("caption_template_ids cannot change after text generation")
+        selected = self._resolve_caption_templates(job.owner_id, caption_template_ids)
+        updated = replace(job, selected_caption_templates=selected)
+        self._components.job_store.save(updated)
+        return updated
+
+    def _refresh_selected_caption_templates(self, job: ClipJob) -> tuple[CaptionStyleTemplate, ...]:
+        selected_ids = tuple(template.template_id for template in job.selected_caption_templates)
+        if not selected_ids:
+            return ()
+        return self._resolve_caption_templates(job.owner_id, selected_ids)
+
+    def _resolve_caption_templates(
+        self,
+        owner_id: str,
+        caption_template_ids: tuple[CaptionTemplateId, ...],
+    ) -> tuple[CaptionStyleTemplate, ...]:
+        if not caption_template_ids:
+            return ()
+        seen: set[str] = set()
+        templates: list[CaptionStyleTemplate] = []
+        for template_id in caption_template_ids:
+            if template_id.value in seen:
+                raise ValueError("caption_template_ids must not contain duplicates")
+            seen.add(template_id.value)
+            try:
+                templates.append(self._components.caption_template_store.get(owner_id, template_id))
+            except KeyError as exc:
+                raise ValueError("caption_template_id is not available for this owner") from exc
+        return tuple(templates)
 
 
     def _render_original_clips(self, job: ClipJob) -> ClipJob:
@@ -211,7 +332,13 @@ class ClipPipeline:
             content_type=request.content_type,
         )
         job_id = ClipJobId(generated_id(self._components.id_generator, "job_id"))
-        return ClipJob(job_id=job_id, owner_id=request.owner_id, source=source)
+        selected_templates = self._resolve_caption_templates(request.owner_id, request.caption_template_ids)
+        return ClipJob(
+            job_id=job_id,
+            owner_id=request.owner_id,
+            source=source,
+            selected_caption_templates=selected_templates,
+        )
 
 
 def build_pipeline(components: PipelineComponents) -> ClipPipeline:
@@ -226,6 +353,7 @@ def build_local_pipeline(
     asset_store = LocalAssetStore()
     return _build_deterministic_pipeline(
         job_store=LocalJobStateStore(),
+        caption_template_store=LocalCaptionTemplateStore(),
         asset_store=asset_store,
         platform_registry=platform_registry,
         id_generator=id_generator,
@@ -259,6 +387,7 @@ def build_runtime_pipeline(
     return build_pipeline(
         PipelineComponents(
             job_store=FirebaseJobStateStore(firestore_client, decode_clip_job),
+            caption_template_store=FirebaseCaptionTemplateStore(firestore_client, decode_caption_template),
             asset_store=asset_store,
             media_processor=FfmpegMediaProcessor(
                 asset_store,
@@ -413,6 +542,7 @@ def sample_video_request() -> ClipJobCreateRequest:
 def _build_deterministic_pipeline(
     *,
     job_store: JobStateStore,
+    caption_template_store: CaptionTemplateStore,
     asset_store: AssetStore,
     platform_registry: PlatformRegistry | None,
     id_generator: OpaqueIdGenerator | None,
@@ -420,6 +550,7 @@ def _build_deterministic_pipeline(
     return build_pipeline(
         PipelineComponents(
             job_store=job_store,
+            caption_template_store=caption_template_store,
             asset_store=asset_store,
             media_processor=DeterministicMediaProcessor(asset_store),
             transcriber=DeterministicTranscriptionService(),
@@ -430,3 +561,7 @@ def _build_deterministic_pipeline(
             id_generator=id_generator,
         )
     )
+
+
+def _utc_timestamp() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")

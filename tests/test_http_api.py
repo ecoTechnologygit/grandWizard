@@ -625,6 +625,313 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertNotIn(OWNER_TOKEN, invalid.body.decode())
 
 
+    def test_caption_template_crud_validation_and_owner_isolation(self) -> None:
+        unauthenticated = route("GET", "/caption-templates?owner_id=owner-browser", self.pipeline_factory, {}, self.settings)
+        self.assertEqual(unauthenticated.status.value, 401)
+
+        unsafe_id = route(
+            "POST",
+            "/caption-templates",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                {
+                    "owner_id": "owner-browser",
+                    "template_id": "client-id",
+                    "display_name": "Client id",
+                    "platform_label": "TikTok",
+                    "display_label": "Hook",
+                    "caption_style_prompt": "Write a hook.",
+                }
+            ),
+        )
+        blank_name = route(
+            "POST",
+            "/caption-templates",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": " ",
+                    "platform_label": "TikTok",
+                    "display_label": "Hook",
+                    "caption_style_prompt": "Write a hook.",
+                }
+            ),
+        )
+        unsupported_comment = route(
+            "POST",
+            "/caption-templates",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": "Comment attempt",
+                    "platform_label": "TikTok",
+                    "display_label": "Hook",
+                    "caption_style_prompt": "Write a hook.",
+                    "first_comment_prompt": "Not in caption-only scope.",
+                }
+            ),
+        )
+        too_long_prompt = route(
+            "POST",
+            "/caption-templates",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": "Too long",
+                    "platform_label": "TikTok",
+                    "display_label": "Hook",
+                    "caption_style_prompt": "x" * 2001,
+                }
+            ),
+        )
+        wrong_owner_create = route(
+            "POST",
+            "/caption-templates",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                {
+                    "owner_id": "other-owner",
+                    "display_name": "Wrong owner",
+                    "platform_label": "TikTok",
+                    "display_label": "Hook",
+                    "caption_style_prompt": "Write a hook.",
+                }
+            ),
+        )
+
+        for response in (unsafe_id, blank_name, unsupported_comment, too_long_prompt):
+            self.assertEqual(response.status.value, 400)
+            self.assertEqual(json.loads(response.body)["error"], "invalid request")
+            self.assertNotIn(OWNER_TOKEN, response.body.decode())
+            self.assertNotIn("Traceback", response.body.decode())
+        self.assertEqual(wrong_owner_create.status.value, 404)
+
+        created = route(
+            "POST",
+            "/caption-templates",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": "High energy hook",
+                    "platform_label": "TikTok",
+                    "display_label": "Hook caption",
+                    "caption_style_prompt": "Write one high-energy caption with a concrete payoff.",
+                }
+            ),
+        )
+        self.assertEqual(created.status.value, 201)
+        template = json.loads(created.body)
+        template_id = template["template_id"]
+        assert_uuid4(self, template_id)
+        self.assertEqual(template["owner_id"], "owner-browser")
+        self.assertEqual(template["display_name"], "High energy hook")
+        self.assertEqual(template["platform_label"], "TikTok")
+        self.assertEqual(template["display_label"], "Hook caption")
+        self.assertTrue(template["created_at"])
+        self.assertTrue(template["updated_at"])
+
+        duplicate = route(
+            "POST",
+            "/caption-templates",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": " high   ENERGY hook ",
+                    "platform_label": "Shorts",
+                    "display_label": "Duplicate",
+                    "caption_style_prompt": "Different prompt.",
+                }
+            ),
+        )
+        listed = route("GET", "/caption-templates?owner_id=owner-browser", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        cross_owner_list = route("GET", "/caption-templates?owner_id=other-owner", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        cross_owner_get = route("GET", f"/caption-templates/{template_id}?owner_id=other-owner", self.pipeline_factory, AUTH_HEADERS, self.settings)
+
+        self.assertEqual(duplicate.status.value, 400)
+        self.assertEqual(listed.status.value, 200)
+        self.assertEqual([item["template_id"] for item in json.loads(listed.body)["templates"]], [template_id])
+        self.assertEqual(cross_owner_list.status.value, 404)
+        self.assertEqual(cross_owner_get.status.value, 404)
+        self.assertNotIn("High energy hook", cross_owner_get.body.decode())
+
+        updated = route(
+            "PUT",
+            f"/caption-templates/{template_id}",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": "Calm explainer",
+                    "platform_label": "LinkedIn clip",
+                    "display_label": "Explainer caption",
+                    "caption_style_prompt": "Write one calm caption focused on the lesson.",
+                }
+            ),
+        )
+        self.assertEqual(updated.status.value, 200)
+        updated_payload = json.loads(updated.body)
+        self.assertEqual(updated_payload["template_id"], template_id)
+        self.assertEqual(updated_payload["created_at"], template["created_at"])
+        self.assertEqual(updated_payload["display_name"], "Calm explainer")
+        self.assertEqual(updated_payload["caption_style_prompt"], "Write one calm caption focused on the lesson.")
+
+        deleted = route("DELETE", f"/caption-templates/{template_id}?owner_id=owner-browser", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        missing_delete = route("DELETE", f"/caption-templates/{template_id}?owner_id=owner-browser", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        relisted = route("GET", "/caption-templates?owner_id=owner-browser", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        self.assertEqual(deleted.status.value, 200)
+        self.assertEqual(json.loads(deleted.body), {"deleted": True})
+        self.assertEqual(missing_delete.status.value, 404)
+        self.assertEqual(json.loads(relisted.body)["templates"], [])
+
+    def test_selected_caption_templates_drive_generation_and_persisted_delivery(self) -> None:
+        pipeline = build_local_pipeline(
+            id_generator=id_sequence(
+                "template-fast",
+                "template-calm",
+                "source-template-job",
+                "job-template-driven",
+                "source-wrong-owner",
+                "job-wrong-owner",
+            )
+        )
+        pipeline_factory = lambda: pipeline
+        first = route(
+            "POST",
+            "/caption-templates",
+            pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": "Fast hook",
+                    "platform_label": "TikTok",
+                    "display_label": "Fast caption",
+                    "caption_style_prompt": "Write one punchy caption for a fast hook.",
+                }
+            ),
+        )
+        second = route(
+            "POST",
+            "/caption-templates",
+            pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": "Calm recap",
+                    "platform_label": "Newsletter clip",
+                    "display_label": "Recap caption",
+                    "caption_style_prompt": "Write one calm recap caption.",
+                }
+            ),
+        )
+        first_id = json.loads(first.body)["template_id"]
+        second_id = json.loads(second.body)["template_id"]
+
+        injection_attempt = route(
+            "POST",
+            "/jobs",
+            pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(caption_style_prompt="client prompt bodies are not accepted")),
+        )
+        create = route(
+            "POST",
+            "/jobs",
+            pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(caption_template_ids=[first_id, second_id], platform_ids=["tiktok"])),
+        )
+        wrong_owner_select = route(
+            "POST",
+            "/jobs",
+            pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                create_payload(
+                    owner_id="other-owner",
+                    source_uri="local://uploads/other-owner/raw.mp4",
+                    caption_template_ids=[first_id],
+                )
+            ),
+        )
+
+        self.assertEqual(injection_attempt.status.value, 400)
+        self.assertIn("unsupported job request field", json.loads(injection_attempt.body)["message"])
+        self.assertEqual(wrong_owner_select.status.value, 400)
+        self.assertEqual(create.status.value, 201)
+        created = json.loads(create.body)
+        self.assertEqual(created["job_id"], "job-template-driven")
+        self.assertEqual([item["template_id"] for item in created["selected_caption_templates"]], [first_id, second_id])
+
+        job = created
+        while job["state"] != ClipJobState.DELIVERED.value:
+            advanced = route(
+                "POST",
+                "/jobs/job-template-driven/advance",
+                pipeline_factory,
+                AUTH_HEADERS,
+                self.settings,
+                body=json.dumps(
+                    {
+                        "platform_ids": ["tiktok"],
+                        "platform_config_selection": "default",
+                        "caption_template_ids": [first_id, second_id],
+                    }
+                ),
+            )
+            self.assertEqual(advanced.status.value, 200)
+            job = json.loads(advanced.body)
+
+        output = job["delivery"]["highlight_text_outputs"][0]
+        self.assertEqual(output["by_platform"], {})
+        self.assertEqual(set(output["by_caption_template"].keys()), {first_id, second_id})
+        self.assertIn("Write one punchy caption", output["by_caption_template"][first_id]["caption"])
+        self.assertEqual(output["by_caption_template"][first_id]["template_name"], "Fast hook")
+        self.assertEqual(output["by_caption_template"][second_id]["display_label"], "Recap caption")
+        self.assertEqual(job["delivery"]["clip_assets"][0]["source_range"], job["highlights"][0]["source_range"])
+        self.assertEqual(job["rendered_clips"], job["delivery"]["clip_assets"])
+
+        sidecar_payload = json.loads(pipeline.asset_store.get_bytes(MediaAssetId(job["full_text_output"]["asset_id"])))
+        self.assertEqual(sidecar_payload["platform_copy"]["highlight-01"], {})
+        self.assertEqual(
+            sidecar_payload["caption_template_copy"]["highlight-01"][first_id]["platform_label"],
+            "TikTok",
+        )
+
+        round_tripped = to_primitive(decode_clip_job(job))
+        self.assertEqual(round_tripped["selected_caption_templates"][0]["template_id"], first_id)
+        legacy_payload = json.loads(json.dumps(job))
+        del legacy_payload["selected_caption_templates"]
+        legacy_round_trip = to_primitive(decode_clip_job(legacy_payload))
+        self.assertEqual(legacy_round_trip["selected_caption_templates"], [])
+
     def test_invalid_upload_sessions_return_safe_400_payloads(self) -> None:
         bad_json = route("POST", "/uploads", self.pipeline_factory, AUTH_HEADERS, self.settings, body="{")
         invalid_size = route(

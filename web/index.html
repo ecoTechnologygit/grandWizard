@@ -95,6 +95,11 @@
                   <label><input type="checkbox" name="platform" value="youtube_shorts" checked> YouTube Shorts</label>
                 </fieldset>
 
+                <fieldset class="template-fieldset" id="caption-template-selection">
+                  <legend>Caption style templates</legend>
+                  <div id="job-template-list" class="template-selection-empty">Save access settings, then load or create caption templates in Settings.</div>
+                </fieldset>
+
                 <button class="submit-button" type="submit">
                   <span>Run cloud clipping job</span>
                   <span aria-hidden="true">→</span>
@@ -211,7 +216,47 @@
                 <input id="owner-id" type="text" value="owner-browser" autocomplete="username">
               </label>
             </div>
-            <p class="fine-print">Settings are stored in localStorage on this device. No backend URL, owner token, or owner id is embedded in Firebase Hosting assets.</p>
+            <p class="fine-print">Access settings are stored in localStorage on this device. Caption style prompts live in the owner-authenticated backend so website, iPhone, and future home-network clients share the same templates.</p>
+          </section>
+
+          <section class="panel panel--settings panel--templates" aria-labelledby="caption-templates-title">
+            <div class="panel__header">
+              <div>
+                <p class="section-kicker">Caption templates</p>
+                <h3 id="caption-templates-title">Persisted caption styles</h3>
+              </div>
+              <div class="settings-actions">
+                <button class="ghost-button" type="button" id="load-caption-templates">Load templates</button>
+                <button class="ghost-button ghost-button--strong" type="button" id="save-caption-template">Create template</button>
+              </div>
+            </div>
+            <form id="caption-template-form" class="template-form">
+              <input id="caption-template-id" type="hidden">
+              <div class="field-grid">
+                <label>
+                  <span>Display name</span>
+                  <input id="caption-template-name" type="text" maxlength="80" placeholder="High-energy hook">
+                </label>
+                <label>
+                  <span>Platform/use-case label</span>
+                  <input id="caption-template-platform" type="text" maxlength="64" placeholder="TikTok opener">
+                </label>
+              </div>
+              <label>
+                <span>Safe output label</span>
+                <input id="caption-template-display-label" type="text" maxlength="64" placeholder="Hook caption">
+              </label>
+              <label>
+                <span>Caption style prompt</span>
+                <textarea id="caption-template-prompt" maxlength="2000" rows="5" placeholder="Write one caption in this style."></textarea>
+              </label>
+              <button class="ghost-button" type="button" id="cancel-caption-template-edit" hidden>Cancel edit</button>
+            </form>
+            <div id="caption-template-error" class="error-card" role="alert" hidden></div>
+            <div id="caption-template-list" class="template-list template-list--empty">
+              <p>No backend templates loaded yet.</p>
+            </div>
+            <p class="fine-print">Jobs send selected template IDs only. Prompt bodies are resolved by the backend under owner auth before caption generation.</p>
           </section>
         </section>
       </main>
