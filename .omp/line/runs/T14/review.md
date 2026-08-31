@@ -1,0 +1,4 @@
+## APPROVE @ cd464c8a — 2026-08-31T01:29:30.258Z
+
+Approve — the diff satisfies all five acceptance criteria. `web/app.js` now treats only `state: "failed"` as terminal in `advanceJobUntilDelivered`, throws `ConsoleError` at `job-process` with sanitized `failure_reason`/generic fallback before any result fetch, preserves delivered result fetching, and adds no retry/recovery workflow. `web/index.html` adds the missing `data-step="job-process"` timeline item, and `web/app.test.js` covers failed-after-advance bounded rejection/no second advance/no result fetch, pre-failed no-advance behavior, UI `is-error`/not-done transition, safe literal rendering, blank fallback, and delivered success preservation. Gate evidence is weak because `gates.txt` reports no configured gates, but the pending diff contains focused dependency-free web contract tests for the changed behavior and no blocking defect was found in read-only review.
+
