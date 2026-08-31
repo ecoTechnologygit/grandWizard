@@ -661,6 +661,76 @@ class JobHttpApiTests(unittest.TestCase):
             self.assertNotIn("Traceback", response.body.decode())
             self.assertNotIn(OWNER_TOKEN, response.body.decode())
 
+
+    def test_ios_client_upload_job_advance_and_result_contract(self) -> None:
+        upload_factory = upload_session_creator_factory(
+            self.settings,
+            id_generator=id_sequence("upload-session-ios"),
+        )
+        upload = route(
+            "POST",
+            "/uploads",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(upload_payload(filename="iphone clip.mov", content_type="video/quicktime")),
+            upload_session_factory=upload_factory,
+        )
+        self.assertEqual(upload.status.value, 201)
+        session = json.loads(upload.body)
+        self.assertEqual(session["source_uri"], f"local://{session['upload']['storage_path']}")
+        self.assertIn("method", session["upload"])
+        self.assertIn("url", session["upload"])
+        self.assertIn("headers", session["upload"])
+
+        create = route(
+            "POST",
+            "/jobs",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(
+                create_payload(
+                    source_uri=session["source_uri"],
+                    upload_session_id=session["upload_session_id"],
+                    filename=session["filename"],
+                    content_type=session["content_type"],
+                    duration_ms=session["duration_ms"],
+                    platform_ids=[],
+                )
+            ),
+        )
+        self.assertEqual(create.status.value, 201)
+        created = json.loads(create.body)
+        self.assertEqual(created["source"]["original_uri"], session["source_uri"])
+        self.assertEqual(created["source"]["source_id"], "upload-session-ios")
+
+        job = created
+        while job["state"] != ClipJobState.DELIVERED.value:
+            advanced = route(
+                "POST",
+                f"/jobs/{created['job_id']}/advance",
+                self.pipeline_factory,
+                AUTH_HEADERS,
+                self.settings,
+                body=json.dumps({"platform_ids": [], "platform_config_selection": "default"}),
+            )
+            self.assertEqual(advanced.status.value, 200)
+            job = json.loads(advanced.body)
+
+        result = route(
+            "GET",
+            f"/jobs/{created['job_id']}/result?owner_id=owner-browser",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+        )
+        self.assertEqual(result.status.value, 200)
+        payload = json.loads(result.body)
+        self.assertEqual(payload["job"]["job_id"], created["job_id"])
+        self.assertEqual(payload["delivery"]["clip_assets"][0]["download_url"], job["delivery"]["clip_assets"][0]["download_url"])
+        self.assertEqual(payload["delivery"]["full_text_output"]["summary"], job["delivery"]["full_text_output"]["summary"])
+
     def test_unexpected_upload_session_failures_return_safe_payloads(self) -> None:
         unsafe_token = "owner-upload-session-secret"
         unsafe_upload_url = f"https://upload.test/raw.mp4?X-Goog-Signature={unsafe_token}"
