@@ -1,0 +1,4 @@
+## APPROVE @ ae390968 — 2026-08-31T03:42:17.407Z
+
+Approve. The diff satisfies the task card: `web/index.html` now has three hash-addressable, keyboard-focusable top-level workspace views, `web/app.js` preserves the existing upload/job/advance/delivery and owner-scoped library request contracts while relocating settings and splitting current versus previous result targets, and `renderResults` now keeps clip downloads, highlight descriptions, and platform captions together while leaving whole-job transcript/metadata download separate. Focused web tests were added for navigation, settings prompts/persistence, successful and failed active workflow behavior, previous-results separation/owner-scoped calls, and clip/download-to-caption pairing; the gate report records no configured gates, so there is no executed test evidence beyond the reviewed test diff.
+

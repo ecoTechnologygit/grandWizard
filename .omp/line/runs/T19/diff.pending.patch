@@ -1,0 +1,2319 @@
+ae39096 T19: segment web operator workspace
+
+diff --git a/.omp/line/runs/T19/decision.md b/.omp/line/runs/T19/decision.md
+new file mode 100644
+index 0000000..cf5d679
+--- /dev/null
++++ b/.omp/line/runs/T19/decision.md
+@@ -0,0 +1,12 @@
++# T19 decision
++
++Redesigned the static web client as a dependency-free, hash-navigated operator workspace instead of introducing a frontend framework or routing layer. The three views (`#current-job`, `#previous-clips`, `#settings`) preserve Firebase Hosting compatibility because every deep link still resolves to the same static `index.html` and the client chooses a valid view from the hash.
++
++Settings moved out of the run surface to keep active work focused. Current job and Previous clips now show only concise access prompts with Settings links when backend URL, owner token, or owner id are missing. The existing localStorage keys and bearer/owner-id request contracts are preserved so backend authentication and owner scoping remain unchanged.
++
++Delivery rendering now treats each clip as the primary unit of review: clip download, filename/codecs/bytes, source range, highlight title/reason, and platform captions/tags/copy buttons are rendered together in one card. Full transcript/summary and transcript metadata download remain separate because they are whole-job artifacts, not per-clip captions. The original source download remains available in its own source card with source context and without exposing internal non-browser-readable URIs.
++
++Rejected alternatives:
++- Client-side path routing: unnecessary and less Firebase Hosting fallback friendly than hash views.
++- A component framework: not needed for the current static console and would add weight/secrets/build complexity.
++- Backend contract changes for richer pairing: existing `highlight_id` and source-range data are enough to pair clip assets with captions safely in the browser.
+diff --git a/.omp/line/runs/T19/handoff.md b/.omp/line/runs/T19/handoff.md
+new file mode 100644
+index 0000000..794357a
+--- /dev/null
++++ b/.omp/line/runs/T19/handoff.md
+@@ -0,0 +1,8 @@
++# T19 handoff
++
++- Web navigation is hash-based: `#current-job`, `#previous-clips`, `#settings`; invalid hashes fall back to Current job.
++- Settings keep the existing `grandWizard.backendUrl`, `grandWizard.ownerToken`, and `grandWizard.ownerId` localStorage keys.
++- Current job results render into `#results`; previous-library selections render into `#previous-results` to avoid overwriting active work.
++- `runWorkflow` accepts optional `onJobCreated(job)` for UI job-id display; backend request order/payloads are unchanged.
++- Delivery clip cards pair downloads with highlight reason and platform captions by `highlight_id`, then source range, then index fallback.
++- Full transcript/summary plus transcript metadata download remain whole-job UI, not per-clip copy.
+diff --git a/.omp/line/runs/T19/plan.md b/.omp/line/runs/T19/plan.md
+new file mode 100644
+index 0000000..f1243af
+--- /dev/null
++++ b/.omp/line/runs/T19/plan.md
+@@ -0,0 +1,20 @@
++# T19 plan
++
++## Approach
++- Keep the static, dependency-free website client and existing backend request flow intact.
++- Restructure the browser UI into hash-addressable page-like views: Current job, Previous clips, and Settings, so Firebase Hosting fallback continues to serve the same `index.html` and deep links resolve client-side.
++- Move backend URL, owner token/access pass, owner id, and local config controls to Settings; keep only concise setup prompts on workflow/library pages.
++- Rework delivered result rendering so clip/source/platform asset download actions appear in the same card/row as their matching captions, descriptions, and platform text while preserving transcript/summary/full metadata download affordances.
++- Refresh CSS toward a minimal premium private-operator workspace: restrained palette, stronger spacing/type hierarchy, fewer panels, polished empty/loading/error states, and accessible navigation/focus states.
++- Update dependency-free browser contract tests around view navigation, settings persistence and prompts, current workflow success/failure, previous-results separation, and clip/download-to-text pairing.
++
++## Files to touch
++- `web/index.html`
++- `web/app.js`
++- `web/styles.css`
++- `web/app.test.js`
++- `.omp/line/runs/T19/{plan.md,decision.md,handoff.md}`
++
++## Focused test plan
++- Run `make web-test` from the T19 worktree after implementation.
++- If failures are narrow, rerun `node web/app.test.js` while fixing the website contract.
+diff --git a/web/app.js b/web/app.js
+index 387d0ce..0ffc479 100644
+--- a/web/app.js
++++ b/web/app.js
+@@ -8,6 +8,7 @@
+   };
+ 
+   var STEP_ORDER = ["upload-session", "direct-upload", "job-create", "job-process", "delivery-fetch"];
++  var VIEW_NAMES = ["current-job", "previous-clips", "settings"];
+   var PROCESSING_FAILURE_LABEL = "Processing failed";
+   var GENERIC_PROCESSING_FAILURE_REASON = "The job failed before delivery.";
+ 
+@@ -267,6 +268,9 @@
+       })
+       .then(function (payload) {
+         job = payload;
++        if (typeof options.onJobCreated === "function") {
++          options.onJobCreated(job);
++        }
+         progress("job-create", "done");
+         return advanceJobUntilDelivered(fetchImpl, backendUrl, headers, job, {
+           platform_ids: options.platformIds,
+@@ -375,10 +379,9 @@
+     var highlightText = Array.isArray(delivery.highlight_text_outputs) ? delivery.highlight_text_outputs : [];
+     var sourceVideo = payload.source_video || null;
+ 
+-
+     target.className = "results-grid";
+     target.innerHTML = [
+-      "<article class=\"result-card\"><h3>Job telemetry</h3>",
++      "<article class=\"result-card result-card--telemetry\"><h3>Job telemetry</h3>",
+       renderMetric("Job id", job.job_id || "unknown"),
+       renderMetric("State", formatState(job.state)),
+       renderMetric("Filename", source.filename || "unknown"),
+@@ -386,16 +389,11 @@
+       renderMetric("Content type", source.content_type || "unknown"),
+       "</article>",
+       renderSourceVideo(sourceVideo, source),
+-      "<article class=\"result-card\"><h3>Clip metadata</h3>",
+-      renderClips(clips, highlights),
+-      "</article>",
+-      "<article class=\"result-card result-card--wide\"><h3>Transcript and summary</h3>",
+-      renderFullTextDownload(fullText, job),
++      renderDeliveryPackage(clips, highlights, highlightText),
++      "<article class=\"result-card result-card--wide\"><div class=\"result-card__head\"><div><p class=\"section-kicker\">Full text</p><h3>Transcript and summary</h3></div>" +
++      renderFullTextDownload(fullText, job) + "</div>",
+       "<p>" + escapeHtml(fullText.summary || "No summary returned.") + "</p>",
+       "<div class=\"transcript-box\">" + escapeHtml(fullText.transcript_text || "No transcript returned.") + "</div>",
+-      "</article>",
+-      "<article class=\"result-card result-card--wide\"><h3>Platform highlight copy</h3>",
+-      renderHighlightText(highlightText),
+       "</article>"
+     ].join("");
+     bindCopyButtons(target);
+@@ -405,13 +403,13 @@
+     var filename = (sourceVideo && sourceVideo.filename) || source.filename || "original source";
+     var contentType = (sourceVideo && sourceVideo.content_type) || source.content_type || "unknown";
+     var downloadUrl = sourceVideo && sourceVideo.download_url;
+-    var access = downloadUrl
+-      ? "<a class=\"download-link\" href=\"" + escapeHtml(downloadUrl) + "\" download=\"" + escapeHtml(filename) + "\" target=\"_blank\" rel=\"noopener\">Open source video</a>"
++    var access = isBrowserReadableUrl(downloadUrl)
++      ? "<a class=\"download-link\" href=\"" + escapeHtml(String(downloadUrl).trim()) + "\" download=\"" + escapeHtml(filename) + "\" target=\"_blank\" rel=\"noopener\">Open source video</a>"
+       : "<span class=\"download-link download-link--disabled\">" + escapeHtml((sourceVideo && sourceVideo.unavailable_reason) || "Original source video access is unavailable.") + "</span>";
+-    return "<article class=\"result-card\"><h3>Original source</h3>" +
++    return "<article class=\"result-card result-card--source\"><div class=\"result-card__head\"><div><p class=\"section-kicker\">Source</p><h3>Original source</h3></div>" + access + "</div>" +
++      "<p class=\"card-note\">Long-form source used to create this delivery. Clip-specific captions remain paired with each rendered clip below.</p>" +
+       renderMetric("Filename", filename) +
+       renderMetric("Content type", contentType) +
+-      access +
+       "</article>";
+   }
+ 
+@@ -457,43 +455,135 @@
+     });
+   }
+ 
+-  function renderClips(clips, highlights) {
+-    if (!clips.length && !highlights.length) {
+-      return "<p>No clips or highlights returned.</p>";
++  function renderDeliveryPackage(clips, highlights, highlightText) {
++    if (!clips.length && !highlights.length && !highlightText.length) {
++      return "<article class=\"result-card result-card--wide\"><h3>Clip delivery</h3><p>No clips, highlights, or platform copy returned.</p></article>";
+     }
+-    var clipHtml = clips.map(function (clip) {
+-      var downloadUrl = clip.download_url || (/^(https?:|file:|local:)/.test(String(clip.uri || "")) ? clip.uri : "");
+-      var downloadLink = downloadUrl ? "<a class=\"download-link\" href=\"" + escapeHtml(downloadUrl) + "\" download=\"" + escapeHtml(clip.filename || "clip.mp4") + "\" target=\"_blank\" rel=\"noopener\">Download clip</a>" : "<span class=\"download-link download-link--disabled\">Download unavailable</span>";
+-      return "<li class=\"clip-row\"><div><strong>" + escapeHtml(clip.filename || clip.asset_id || "clip") + "</strong><p>" +
+-        escapeHtml((clip.video_codec || "video") + " / " + (clip.audio_codec || "audio")) + " · " + escapeHtml(String(clip.byte_size || 0)) + " bytes</p>" + downloadLink + "</div><span class=\"timecode\">" +
+-        escapeHtml(rangeLabel(clip.source_range)) + "</span></li>";
+-    }).join("");
+-    var highlightHtml = highlights.map(function (highlight) {
+-      return "<li><strong>" + escapeHtml(highlight.title || highlight.highlight_id || "highlight") + "</strong><p>" +
+-        escapeHtml(highlight.reason || "No reason returned.") + "</p><span class=\"timecode\">" + escapeHtml(rangeLabel(highlight.source_range)) + "</span></li>";
+-    }).join("");
+-    return "<ul class=\"clip-list\">" + clipHtml + "</ul><ul class=\"highlight-list\">" + highlightHtml + "</ul>";
+-  }
+-
+-  function renderHighlightText(items) {
+-    if (!items.length) {
+-      return "<p>No platform copy returned.</p>";
+-    }
+-    return "<div class=\"copy-list\">" + items.map(function (item) {
+-      var platforms = item.by_platform || {};
+-      return Object.keys(platforms).map(function (platformId) {
+-        var copy = platforms[platformId] || {};
+-        var caption = copy.caption || "";
+-        var tags = Array.isArray(copy.tags) ? copy.tags : [];
+-        return "<section class=\"copy-item\"><div class=\"copy-head\"><div><p class=\"section-kicker\">" + escapeHtml(platformId) + "</p><h3>" +
+-          escapeHtml(copy.headline || "Highlight copy") + "</h3></div><button class=\"copy-button\" type=\"button\" data-copy=\"" + escapeHtml(caption) + "\">Copy caption</button></div>" +
+-          "<div class=\"caption-box\">" + escapeHtml(caption) + "</div><div class=\"tag-row\">" + tags.map(function (tag) {
+-            return "<span>" + escapeHtml(tag) + "</span>";
+-          }).join("") + "</div></section>";
+-      }).join("");
++
++    var usedTextIds = {};
++    var cards = clips.map(function (clip, index) {
++      var highlight = findHighlightForClip(clip, index, highlights);
++      var textOutput = findTextForHighlight(highlight, clip, index, highlightText);
++      if (textOutput && textOutput.highlight_id) {
++        usedTextIds[textOutput.highlight_id] = true;
++      }
++      return renderClipDeliveryCard(clip, highlight, textOutput, index);
++    });
++
++    highlightText.forEach(function (textOutput, index) {
++      var textId = sanitizeText(textOutput && textOutput.highlight_id);
++      if (textId && usedTextIds[textId]) {
++        return;
++      }
++      var highlight = findHighlightById(highlights, textId) || highlights[index] || null;
++      cards.push(renderCaptionOnlyCard(highlight, textOutput, index));
++    });
++
++    if (!cards.length) {
++      cards = highlights.map(function (highlight, index) {
++        return renderCaptionOnlyCard(highlight, null, index);
++      });
++    }
++
++    return "<article class=\"result-card result-card--wide\"><div class=\"result-card__head\"><div><p class=\"section-kicker\">Delivery</p><h3>Clip downloads with matching copy</h3></div></div>" +
++      "<div class=\"delivery-list\">" + cards.join("") + "</div></article>";
++  }
++
++  function renderClipDeliveryCard(clip, highlight, textOutput, index) {
++    var filename = clip.filename || clip.asset_id || "clip-" + String(index + 1) + ".mp4";
++    var title = (highlight && highlight.title) || filename;
++    var reason = (highlight && highlight.reason) || "No highlight description returned.";
++    var downloadUrl = clipDownloadUrl(clip);
++    var action = downloadUrl
++      ? "<a class=\"download-link\" href=\"" + escapeHtml(downloadUrl) + "\" download=\"" + escapeHtml(filename) + "\" target=\"_blank\" rel=\"noopener\">Download clip</a>"
++      : "<span class=\"download-link download-link--disabled\">Download unavailable</span>";
++    return "<section class=\"delivery-card\"><div class=\"delivery-card__top\"><div><p class=\"section-kicker\">Clip " + escapeHtml(String(index + 1)) + "</p><h4>" +
++      escapeHtml(title) + "</h4><p>" + escapeHtml(reason) + "</p></div><span class=\"timecode\">" + escapeHtml(rangeLabel(clip.source_range || (highlight && highlight.source_range))) + "</span></div>" +
++      "<div class=\"asset-row\"><div><strong>" + escapeHtml(filename) + "</strong><p>" +
++      escapeHtml((clip.video_codec || "video") + " / " + (clip.audio_codec || "audio")) + " · " + escapeHtml(String(clip.byte_size || 0)) + " bytes</p></div>" + action + "</div>" +
++      renderPlatformCopy(textOutput) + "</section>";
++  }
++
++  function renderCaptionOnlyCard(highlight, textOutput, index) {
++    var title = (highlight && highlight.title) || "Highlight copy";
++    var reason = (highlight && highlight.reason) || "Caption output without a downloadable clip in this delivery.";
++    return "<section class=\"delivery-card delivery-card--caption-only\"><div class=\"delivery-card__top\"><div><p class=\"section-kicker\">Caption " + escapeHtml(String(index + 1)) + "</p><h4>" +
++      escapeHtml(title) + "</h4><p>" + escapeHtml(reason) + "</p></div><span class=\"timecode\">" + escapeHtml(rangeLabel(highlight && highlight.source_range)) + "</span></div>" +
++      renderPlatformCopy(textOutput) + "</section>";
++  }
++
++  function renderPlatformCopy(textOutput) {
++    var platforms = textOutput && textOutput.by_platform ? textOutput.by_platform : {};
++    var ids = Object.keys(platforms);
++    if (!ids.length) {
++      return "<p class=\"card-note\">No platform captions returned for this clip.</p>";
++    }
++    return "<div class=\"platform-copy-list\">" + ids.map(function (platformId) {
++      var copy = platforms[platformId] || {};
++      var caption = copy.caption || "";
++      var tags = Array.isArray(copy.tags) ? copy.tags : [];
++      return "<section class=\"platform-copy\"><div class=\"copy-head\"><div><p class=\"section-kicker\">" + escapeHtml(platformId) + "</p><h5>" +
++        escapeHtml(copy.headline || "Platform caption") + "</h5></div><button class=\"copy-button\" type=\"button\" data-copy=\"" + escapeHtml(caption) + "\">Copy caption</button></div>" +
++        "<div class=\"caption-box\">" + escapeHtml(caption) + "</div><div class=\"tag-row\">" + tags.map(function (tag) {
++          return "<span>" + escapeHtml(tag) + "</span>";
++        }).join("") + "</div></section>";
+     }).join("") + "</div>";
+   }
+ 
++  function clipDownloadUrl(clip) {
++    var direct = clip && clip.download_url;
++    if (isBrowserReadableUrl(direct)) {
++      return String(direct).trim();
++    }
++    var uri = clip && clip.uri;
++    if (isBrowserReadableUrl(uri)) {
++      return String(uri).trim();
++    }
++    return "";
++  }
++
++  function findHighlightForClip(clip, index, highlights) {
++    var highlightId = sanitizeText(clip && clip.highlight_id);
++    return findHighlightById(highlights, highlightId) || findHighlightByRange(highlights, clip && clip.source_range) || highlights[index] || null;
++  }
++
++  function findTextForHighlight(highlight, clip, index, highlightText) {
++    var highlightId = sanitizeText((highlight && highlight.highlight_id) || (clip && clip.highlight_id));
++    if (highlightId) {
++      var found = highlightText.filter(function (item) { return sanitizeText(item && item.highlight_id) === highlightId; })[0];
++      if (found) {
++        return found;
++      }
++    }
++    return highlightText[index] || null;
++  }
++
++  function findHighlightById(highlights, highlightId) {
++    if (!highlightId) {
++      return null;
++    }
++    return highlights.filter(function (highlight) {
++      return sanitizeText(highlight && highlight.highlight_id) === highlightId;
++    })[0] || null;
++  }
++
++  function findHighlightByRange(highlights, range) {
++    var key = rangeKey(range);
++    if (!key) {
++      return null;
++    }
++    return highlights.filter(function (highlight) {
++      return rangeKey(highlight && highlight.source_range) === key;
++    })[0] || null;
++  }
++
++  function rangeKey(range) {
++    if (!range) {
++      return "";
++    }
++    return String(Number(range.start_ms || 0)) + ":" + String(Number(range.end_ms || 0));
++  }
++
+   function bindCopyButtons(target) {
+     Array.prototype.forEach.call(target.querySelectorAll("[data-copy]"), function (button) {
+       button.addEventListener("click", function () {
+@@ -542,6 +632,51 @@
+     storage.setItem(STORAGE_KEYS.ownerId, sanitizeText(settings.ownerId) || "owner-browser");
+   }
+ 
++  function clearSettings(storage) {
++    Object.keys(STORAGE_KEYS).forEach(function (key) {
++      if (typeof storage.removeItem === "function") {
++        storage.removeItem(STORAGE_KEYS[key]);
++      } else {
++        storage.setItem(STORAGE_KEYS[key], "");
++      }
++    });
++  }
++
++  function currentViewFromHash(hash) {
++    var view = String(hash || "").replace(/^#\/?/, "");
++    return VIEW_NAMES.indexOf(view) >= 0 ? view : "current-job";
++  }
++
++  function showView(document, viewName, focusPanel) {
++    var activeView = VIEW_NAMES.indexOf(viewName) >= 0 ? viewName : "current-job";
++    Array.prototype.forEach.call(document.querySelectorAll("[data-view-panel]"), function (panel) {
++      var isActive = panel.getAttribute("data-view-panel") === activeView;
++      panel.hidden = !isActive;
++      panel.classList.remove("is-active");
++      if (isActive) {
++        panel.classList.add("is-active");
++        if (focusPanel && typeof panel.focus === "function") {
++          panel.focus();
++        }
++      }
++    });
++    Array.prototype.forEach.call(document.querySelectorAll("[data-view-link]"), function (link) {
++      var isActive = link.getAttribute("data-view-link") === activeView;
++      link.classList.remove("is-active");
++      if (isActive) {
++        link.classList.add("is-active");
++      }
++      if (typeof link.setAttribute === "function") {
++        if (isActive) {
++          link.setAttribute("aria-current", "page");
++        } else if (typeof link.removeAttribute === "function") {
++          link.removeAttribute("aria-current");
++        }
++      }
++    });
++    return activeView;
++  }
++
+   function init(document) {
+     var storage = root.localStorage;
+     var els = {
+@@ -549,6 +684,11 @@
+       ownerToken: document.getElementById("owner-token"),
+       ownerId: document.getElementById("owner-id"),
+       saveSettings: document.getElementById("save-settings"),
++      clearSettings: document.getElementById("clear-settings"),
++      settingsState: document.getElementById("settings-state"),
++      currentSetupPrompt: document.getElementById("current-setup-prompt"),
++      librarySetupPrompt: document.getElementById("library-setup-prompt"),
++      activeJobId: document.getElementById("active-job-id"),
+       form: document.getElementById("clip-form"),
+       file: document.getElementById("video-file"),
+       durationSeconds: document.getElementById("duration-seconds"),
+@@ -557,9 +697,11 @@
+       metadataState: document.getElementById("metadata-state"),
+       runSteps: document.getElementById("run-steps"),
+       errorCard: document.getElementById("error-card"),
++      libraryErrorCard: document.getElementById("library-error-card"),
+       loadLibrary: document.getElementById("load-library"),
+       library: document.getElementById("library"),
+       results: document.getElementById("results"),
++      previousResults: document.getElementById("previous-results"),
+       submit: document.querySelector(".submit-button")
+     };
+ 
+@@ -567,17 +709,48 @@
+     els.backendUrl.value = settings.backendUrl;
+     els.ownerToken.value = settings.ownerToken;
+     els.ownerId.value = settings.ownerId;
++    updateSetupPrompts(els);
++    showView(document, currentViewFromHash(root.location && root.location.hash), false);
++
++    if (typeof root.addEventListener === "function") {
++      root.addEventListener("hashchange", function () {
++        showView(document, currentViewFromHash(root.location && root.location.hash), true);
++      });
++    }
++
++    [els.backendUrl, els.ownerToken, els.ownerId].forEach(function (input) {
++      input.addEventListener("input", function () {
++        updateSetupPrompts(els);
++        setSettingsState(els, "Unsaved local changes", "is-warn");
++      });
++    });
+ 
+     els.saveSettings.addEventListener("click", function () {
+       saveSettings(storage, readSettings(els));
++      updateSetupPrompts(els);
++      setSettingsState(els, "Saved locally", "is-good");
+       els.saveSettings.textContent = "Saved";
+-      root.setTimeout(function () { els.saveSettings.textContent = "Save locally"; }, 1200);
++      root.setTimeout(function () {
++        els.saveSettings.textContent = "Save locally";
++        setSettingsState(els, "Stored locally", "");
++      }, 1200);
+     });
+ 
++    if (els.clearSettings) {
++      els.clearSettings.addEventListener("click", function () {
++        clearSettings(storage);
++        els.backendUrl.value = "";
++        els.ownerToken.value = "";
++        els.ownerId.value = "owner-browser";
++        updateSetupPrompts(els);
++        setSettingsState(els, "Local settings cleared", "is-warn");
++      });
++    }
++
+     els.loadLibrary.addEventListener("click", function () {
+-      els.errorCard.hidden = true;
+-      els.errorCard.textContent = "";
++      hideError(els.libraryErrorCard);
+       saveSettings(storage, readSettings(els));
++      updateSetupPrompts(els);
+       els.loadLibrary.disabled = true;
+       fetchLibrary({
+         backendUrl: els.backendUrl.value,
+@@ -585,19 +758,20 @@
+         ownerId: els.ownerId.value
+       }).then(function (payload) {
+         renderLibrary(els.library, payload, function (jobId) {
++          hideError(els.libraryErrorCard);
+           fetchJobResult({
+             backendUrl: els.backendUrl.value,
+             ownerToken: els.ownerToken.value,
+             ownerId: els.ownerId.value,
+             jobId: jobId
+           }).then(function (result) {
+-            renderResults(els.results, result);
++            renderResults(els.previousResults || els.results, result);
+           }).catch(function (err) {
+-            showError(els, err);
++            showLibraryError(els, err);
+           });
+         });
+       }).catch(function (err) {
+-        showError(els, err);
++        showLibraryError(els, err);
+       }).finally(function () {
+         els.loadLibrary.disabled = false;
+       });
+@@ -610,10 +784,13 @@
+ 
+     els.form.addEventListener("submit", function (event) {
+       event.preventDefault();
+-      els.errorCard.hidden = true;
+-      els.errorCard.textContent = "";
++      hideError(els.errorCard);
+       resetSteps(els.runSteps);
+       saveSettings(storage, readSettings(els));
++      updateSetupPrompts(els);
++      if (els.activeJobId) {
++        els.activeJobId.textContent = "Waiting for job id";
++      }
+ 
+       var file = els.file.files && els.file.files[0];
+       var durationMs;
+@@ -635,7 +812,12 @@
+           contentType: els.contentType.value,
+           durationMs: durationMs,
+           platformIds: selectedPlatformIds(document.querySelectorAll("input[name=\"platform\"]")),
+-          progress: function (step, state) { markStep(els.runSteps, step, state); }
++          progress: function (step, state) { markStep(els.runSteps, step, state); },
++          onJobCreated: function (job) {
++            if (els.activeJobId) {
++              els.activeJobId.textContent = sanitizeText(job && job.job_id) || "unknown";
++            }
++          }
+         });
+       } catch (err) {
+         els.submit.disabled = false;
+@@ -643,6 +825,9 @@
+         return;
+       }
+       workflow.then(function (payload) {
++        if (els.activeJobId) {
++          els.activeJobId.textContent = sanitizeText(payload.job && payload.job.job_id) || "unknown";
++        }
+         renderResults(els.results, payload);
+       }).catch(function (err) {
+         showError(els, err);
+@@ -660,6 +845,34 @@
+     };
+   }
+ 
++  function updateSetupPrompts(els) {
++    var missing = !normalizeBackendUrl(els.backendUrl.value) || !sanitizeText(els.ownerToken.value) || !sanitizeText(els.ownerId.value);
++    [els.currentSetupPrompt, els.librarySetupPrompt].forEach(function (prompt) {
++      if (prompt) {
++        prompt.hidden = !missing;
++      }
++    });
++  }
++
++  function setSettingsState(els, text, className) {
++    if (!els.settingsState) {
++      return;
++    }
++    els.settingsState.textContent = text;
++    els.settingsState.classList.remove("is-good", "is-warn");
++    if (className) {
++      els.settingsState.classList.add(className);
++    }
++  }
++
++  function hideError(card) {
++    if (!card) {
++      return;
++    }
++    card.hidden = true;
++    card.textContent = "";
++  }
++
+   function updateFileMetadata(els, file) {
+     els.metadataState.classList.remove("is-good", "is-warn");
+     if (!file) {
+@@ -702,10 +915,20 @@
+   function showError(els, err) {
+     var stage = err && err.stage ? err.stage : "upload-session";
+     markErrorStep(els.runSteps, stage);
++    if (els.activeJobId) {
++      els.activeJobId.textContent = "Not delivered";
++    }
+     els.errorCard.hidden = false;
+     els.errorCard.textContent = humanStage(stage) + ": " + sanitizeText(err && err.message ? err.message : "The request failed safely. Check settings and try again.");
+   }
+ 
++  function showLibraryError(els, err) {
++    var stage = err && err.stage ? err.stage : "library-fetch";
++    var card = els.libraryErrorCard || els.errorCard;
++    card.hidden = false;
++    card.textContent = humanStage(stage) + ": " + sanitizeText(err && err.message ? err.message : "The request failed safely. Check settings and try again.");
++  }
++
+   function formatBytes(bytes) {
+     var value = Number(bytes || 0);
+     if (value < 1024) {
+@@ -726,6 +949,8 @@
+     buildJobPayload: buildJobPayload,
+     buildUploadPayload: buildUploadPayload,
+     contentTypeFor: contentTypeFor,
++    clearSettings: clearSettings,
++    currentViewFromHash: currentViewFromHash,
+     durationMsFromSeconds: durationMsFromSeconds,
+     fetchJobResult: fetchJobResult,
+     fetchLibrary: fetchLibrary,
+@@ -738,6 +963,7 @@
+     runWorkflow: runWorkflow,
+     renderLibrary: renderLibrary,
+     renderResults: renderResults,
++    showView: showView,
+     safeApiMessage: safeApiMessage,
+     saveSettings: saveSettings,
+     selectedPlatformIds: selectedPlatformIds,
+diff --git a/web/app.test.js b/web/app.test.js
+index 979d50a..df25933 100644
+--- a/web/app.test.js
++++ b/web/app.test.js
+@@ -79,6 +79,85 @@ async function testTimelineMarkup() {
+   assert.equal(processingSteps[0].hidden, false);
+ }
+ 
++async function testViewNavigationContract() {
++  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
++  assert.match(html, /href="#current-job"[^>]*data-view-link="current-job"/);
++  assert.match(html, /href="#previous-clips"[^>]*data-view-link="previous-clips"/);
++  assert.match(html, /href="#settings"[^>]*data-view-link="settings"/);
++  assert.match(html, /data-view-panel="current-job"/);
++  assert.match(html, /data-view-panel="previous-clips"/);
++  assert.match(html, /data-view-panel="settings"/);
++
++  assert.equal(app.currentViewFromHash(""), "current-job");
++  assert.equal(app.currentViewFromHash("#previous-clips"), "previous-clips");
++  assert.equal(app.currentViewFromHash("#/settings"), "settings");
++  assert.equal(app.currentViewFromHash("#unknown"), "current-job");
++
++  let focusedPanel = "";
++  const panels = ["current-job", "previous-clips", "settings"].map((name) => makeElement({
++    attributes: { "data-view-panel": name },
++    focus: () => { focusedPanel = name; }
++  }));
++  const links = ["current-job", "previous-clips", "settings"].map((name) => makeElement({
++    attributes: { "data-view-link": name }
++  }));
++  const document = {
++    querySelectorAll: (selector) => {
++      if (selector === "[data-view-panel]") {
++        return panels;
++      }
++      if (selector === "[data-view-link]") {
++        return links;
++      }
++      return [];
++    }
++  };
++
++  assert.equal(app.showView(document, "previous-clips", true), "previous-clips");
++  assert.equal(panels[0].hidden, true);
++  assert.equal(panels[1].hidden, false);
++  assert.equal(panels[1].classList.contains("is-active"), true);
++  assert.equal(links[1].classList.contains("is-active"), true);
++  assert.equal(links[1].attributes["aria-current"], "page");
++  assert.equal(Object.prototype.hasOwnProperty.call(links[0].attributes, "aria-current"), false);
++  assert.equal(focusedPanel, "previous-clips");
++}
++
++async function testSettingsPersistenceAndAccessPrompts() {
++  const fixture = makeUiFixture(async () => response(500), {
++    backendUrl: "",
++    ownerToken: "",
++    ownerId: ""
++  });
++  try {
++    assert.equal(fixture.elements["current-setup-prompt"].hidden, false);
++    assert.equal(fixture.elements["library-setup-prompt"].hidden, false);
++
++    fixture.elements["backend-url"].value = " https://backend.example/// ";
++    fixture.elements["owner-token"].value = " owner-pass ";
++    fixture.elements["owner-id"].value = "owner-browser";
++    fixture.elements["backend-url"].dispatch("input");
++    fixture.elements["save-settings"].dispatch("click");
++
++    assert.equal(fixture.storageData["grandWizard.backendUrl"], "https://backend.example");
++    assert.equal(fixture.storageData["grandWizard.ownerToken"], "owner-pass");
++    assert.equal(fixture.storageData["grandWizard.ownerId"], "owner-browser");
++    assert.equal(fixture.elements["current-setup-prompt"].hidden, true);
++    assert.equal(fixture.elements["library-setup-prompt"].hidden, true);
++    assert.equal(fixture.elements["settings-state"].textContent, "Saved locally");
++
++    fixture.elements["clear-settings"].dispatch("click");
++    assert.equal(Object.prototype.hasOwnProperty.call(fixture.storageData, "grandWizard.ownerToken"), false);
++    assert.equal(fixture.elements["backend-url"].value, "");
++    assert.equal(fixture.elements["owner-token"].value, "");
++    assert.equal(fixture.elements["owner-id"].value, "owner-browser");
++    assert.equal(fixture.elements["current-setup-prompt"].hidden, false);
++    assert.equal(fixture.elements["library-setup-prompt"].hidden, false);
++  } finally {
++    fixture.restore();
++  }
++}
++
+ function makeClassList() {
+   const names = new Set();
+   return {
+@@ -91,6 +170,7 @@ function makeClassList() {
+ 
+ function makeElement(overrides = {}) {
+   const listeners = {};
++  const attributes = Object.assign({}, overrides.attributes || {});
+   const element = Object.assign({
+     value: "",
+     checked: false,
+@@ -102,24 +182,38 @@ function makeElement(overrides = {}) {
+     textContent: "",
+     classList: makeClassList(),
+     addEventListener: (event, handler) => { listeners[event] = handler; },
+-    dispatch: (event, payload) => listeners[event](payload),
++    dispatch: (event, payload = {}) => listeners[event](payload),
+     focus: () => {},
+-    getAttribute: () => "",
++    getAttribute: (name) => attributes[name] || "",
++    setAttribute: (name, value) => { attributes[name] = String(value); },
++    removeAttribute: (name) => { delete attributes[name]; },
+     querySelector: () => null,
+     querySelectorAll: () => []
+   }, overrides);
++  element.attributes = attributes;
+   return element;
+ }
+-
+-function makeUiFixture(fetchImpl) {
++function makeUiFixture(fetchImpl, options = {}) {
++  const storageData = options.storageData || {};
++  const storage = options.storage || {
++    getItem: (key) => Object.prototype.hasOwnProperty.call(storageData, key) ? storageData[key] : "",
++    setItem: (key, value) => { storageData[key] = String(value); },
++    removeItem: (key) => { delete storageData[key]; }
++  };
+   const stepNames = ["upload-session", "direct-upload", "job-create", "job-process", "delivery-fetch"];
+   const steps = Object.fromEntries(stepNames.map((name) => [name, makeElement({ stepName: name })]));
+   const submit = makeElement();
++  const libraryButton = makeElement({ attributes: { "data-job-id": options.libraryJobId || "job-new" } });
+   const elements = {
+     "backend-url": makeElement({ value: "https://backend.example" }),
+     "owner-token": makeElement({ value: "fixture-owner-token" }),
+     "owner-id": makeElement({ value: "owner-browser" }),
+-    "save-settings": makeElement(),
++    "save-settings": makeElement({ textContent: "Save locally" }),
++    "clear-settings": makeElement(),
++    "settings-state": makeElement({ textContent: "Stored locally" }),
++    "current-setup-prompt": makeElement({ hidden: true }),
++    "library-setup-prompt": makeElement({ hidden: true }),
++    "active-job-id": makeElement({ textContent: "Not started" }),
+     "clip-form": makeElement(),
+     "video-file": makeElement({ files: [makeFile()] }),
+     "duration-seconds": makeElement({ value: "61" }),
+@@ -134,38 +228,52 @@ function makeUiFixture(fetchImpl) {
+       querySelectorAll: (selector) => selector === "li" ? Object.values(steps) : []
+     }),
+     "error-card": makeElement({ hidden: true }),
++    "library-error-card": makeElement({ hidden: true }),
+     "load-library": makeElement(),
+-    "library": makeElement(),
+-    "results": makeElement()
++    "library": makeElement({
++      querySelectorAll: (selector) => selector === "[data-job-id]" && options.libraryJobId ? [libraryButton] : []
++    }),
++    "results": makeElement(),
++    "previous-results": makeElement()
+   };
+   const platformInputs = [makeElement({ checked: true, value: "tiktok" })];
+   const document = {
+     getElementById: (id) => elements[id],
+     querySelector: (selector) => selector === ".submit-button" ? submit : null,
+-    querySelectorAll: (selector) => selector === "input[name=\"platform\"]" ? platformInputs : []
++    querySelectorAll: (selector) => {
++      if (selector === "input[name=\"platform\"]") {
++        return platformInputs;
++      }
++      return [];
++    }
+   };
+   const originalFetch = global.fetch;
+   const originalStorage = global.localStorage;
++  const originalLocation = global.location;
+   global.fetch = fetchImpl;
+-  global.localStorage = {
+-    getItem: () => "",
+-    setItem: () => {}
+-  };
++  global.localStorage = storage;
++  global.location = { hash: options.hash || "" };
+   app.init(document);
+-  elements["backend-url"].value = "https://backend.example";
+-  elements["owner-token"].value = "fixture-owner-token";
+-  elements["owner-id"].value = "owner-browser";
++  elements["backend-url"].value = options.backendUrl == null ? "https://backend.example" : options.backendUrl;
++  elements["owner-token"].value = options.ownerToken == null ? "fixture-owner-token" : options.ownerToken;
++  elements["owner-id"].value = options.ownerId == null ? "owner-browser" : options.ownerId;
+   return {
++    document,
+     elements,
+     steps,
+     submit,
++    storageData,
++    storage,
++    libraryButton,
+     restore: () => {
+       global.fetch = originalFetch;
+       global.localStorage = originalStorage;
++      global.location = originalLocation;
+     }
+   };
+ }
+ 
++
+ async function waitFor(label, predicate) {
+   const deadline = Date.now() + 200;
+   while (Date.now() < deadline) {
+@@ -586,6 +694,7 @@ async function testUiDeliveredWorkflowRendering() {
+     assert.equal(fixture.steps["delivery-fetch"].classList.contains("is-done"), true);
+     assert.equal(fixture.elements["error-card"].hidden, true);
+     assert.equal(fixture.elements["error-card"].textContent, "");
++    assert.equal(fixture.elements["active-job-id"].textContent, "job-ui-delivered");
+   } finally {
+     fixture.restore();
+   }
+@@ -625,6 +734,112 @@ async function testRenderDownloadLinks() {
+   assert.match(target.innerHTML, /Full transcript/);
+ }
+ 
++async function testClipDownloadCaptionPairing() {
++  const target = {
++    className: "",
++    innerHTML: "",
++    querySelectorAll: () => []
++  };
++  app.renderResults(target, {
++    job: {
++      job_id: "job-paired",
++      state: "delivered",
++      source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
++      highlights: [{
++        highlight_id: "highlight-1",
++        title: "Opening hook",
++        reason: "Strong first beat",
++        source_range: { start_ms: 1000, end_ms: 9000 }
++      }]
++    },
++    delivery: {
++      clip_assets: [{
++        highlight_id: "highlight-1",
++        filename: "opening-hook.mp4",
++        download_url: "https://storage.example/opening-hook.mp4?token=abc",
++        byte_size: 1000,
++        video_codec: "h264",
++        audio_codec: "aac",
++        source_range: { start_ms: 1000, end_ms: 9000 }
++      }],
++      full_text_output: {
++        transcript_text: "Full transcript",
++        summary: "Tight summary",
++        segment_count: 1,
++        download_url: "https://storage.example/full-text.json?token=full"
++      },
++      highlight_text_outputs: [{
++        highlight_id: "highlight-1",
++        by_platform: {
++          tiktok: {
++            platform_id: "tiktok",
++            headline: "Opening headline",
++            caption: "Post this hook",
++            tags: ["#clip"]
++          }
++        }
++      }]
++    },
++    source_video: null
++  });
++
++  assert.match(
++    target.innerHTML,
++    /<section class="delivery-card">[\s\S]*Opening hook[\s\S]*Strong first beat[\s\S]*opening-hook\.mp4[\s\S]*>Download clip<\/a>[\s\S]*tiktok[\s\S]*Opening headline[\s\S]*Post this hook[\s\S]*#clip[\s\S]*<\/section>/
++  );
++  assert.doesNotMatch(target.innerHTML, /Platform highlight copy/);
++  assert.match(target.innerHTML, />Download transcript\/metadata<\/a>/);
++  assert.match(target.innerHTML, /Full transcript/);
++}
++
++async function testPreviousResultsStaySeparateFromCurrentOutput() {
++  const calls = [];
++  const fetchImpl = async (url, options) => {
++    calls.push({ url, options });
++    if (url.endsWith("/jobs?owner_id=owner-browser")) {
++      return response(200, {
++        jobs: [{ job_id: "job-archive", filename: "archive.mp4", duration_ms: 42000, content_type: "video/mp4", clip_count: 1, completed_at: "2026-08-30T12:00:00Z" }]
++      });
++    }
++    if (url.endsWith("/jobs/job-archive/result?owner_id=owner-browser")) {
++      return response(200, {
++        job: {
++          job_id: "job-archive",
++          state: "delivered",
++          source: { filename: "archive.mp4", duration_ms: 42000, content_type: "video/mp4" },
++          highlights: [{ highlight_id: "highlight-archive", title: "Archive hook", reason: "Worth reposting", source_range: { start_ms: 2000, end_ms: 7000 } }]
++        },
++        delivery: {
++          clip_assets: [{ highlight_id: "highlight-archive", filename: "archive-hook.mp4", download_url: "https://storage.example/archive-hook.mp4", byte_size: 2048, video_codec: "h264", audio_codec: "aac", source_range: { start_ms: 2000, end_ms: 7000 } }],
++          full_text_output: { transcript_text: "Archived transcript", summary: "Archived summary", segment_count: 1 },
++          highlight_text_outputs: [{ highlight_id: "highlight-archive", by_platform: { tiktok: { platform_id: "tiktok", headline: "Archive headline", caption: "Archived caption", tags: ["#archive"] } } }]
++        },
++        source_video: null
++      });
++    }
++    return response(404, { error: "not found" });
++  };
++
++  const fixture = makeUiFixture(fetchImpl, { libraryJobId: "job-archive" });
++  try {
++    fixture.elements["results"].innerHTML = "Current result stays put";
++    fixture.elements["load-library"].dispatch("click");
++    await waitFor("library render", () => fixture.elements["library"].innerHTML.indexOf("archive.mp4") >= 0);
++    fixture.libraryButton.dispatch("click");
++    await waitFor("previous result render", () => fixture.elements["previous-results"].innerHTML.indexOf("Archived caption") >= 0);
++
++    assert.equal(calls[0].url, "https://backend.example/jobs?owner_id=owner-browser");
++    assert.equal(calls[0].options.headers.Authorization, "Bearer fixture-owner-token");
++    assert.equal(calls[1].url, "https://backend.example/jobs/job-archive/result?owner_id=owner-browser");
++    assert.equal(fixture.elements["results"].innerHTML, "Current result stays put");
++    assert.match(fixture.elements["previous-results"].innerHTML, /archive-hook\.mp4/);
++    assert.match(fixture.elements["previous-results"].innerHTML, /Archived transcript/);
++    assert.equal(fixture.elements["error-card"].hidden, true);
++  } finally {
++    fixture.restore();
++  }
++}
++
+ async function testRenderUnavailableFullTextDownload() {
+   const unavailableCases = [
+     { label: "null", artifact: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: null } },
+@@ -805,6 +1020,8 @@ async function testSafeErrorStages() {
+ 
+ async function main() {
+   await testTimelineMarkup();
++  await testViewNavigationContract();
++  await testSettingsPersistenceAndAccessPrompts();
+   await testPayloadBuilders();
+   await testWorkflowContract();
+   await testFailedAdvanceIsTerminal();
+@@ -813,6 +1030,8 @@ async function main() {
+   await testUiProcessingFailureRendering();
+   await testUiDeliveredWorkflowRendering();
+   await testRenderDownloadLinks();
++  await testClipDownloadCaptionPairing();
++  await testPreviousResultsStaySeparateFromCurrentOutput();
+   await testLibraryFetchRenderAndUnavailableSource();
+   await testRenderUnavailableFullTextDownload();
+   await testSafeErrorStages();
+diff --git a/web/index.html b/web/index.html
+index 27a46b1..0866c83 100644
+--- a/web/index.html
++++ b/web/index.html
+@@ -3,141 +3,216 @@
+   <head>
+     <meta charset="utf-8">
+     <meta name="viewport" content="width=device-width, initial-scale=1">
+-    <title>Grand Wizard Upload Console</title>
++    <title>Grand Wizard Operator Workspace</title>
+     <meta
+       name="description"
+-      content="Private AI Clipper console for direct Firebase Storage uploads and job delivery review."
++      content="Private AI Clipper operator workspace for current jobs, owner-scoped previous clips, and local access setup."
+     >
+     <link rel="stylesheet" href="./styles.css">
+   </head>
+   <body>
+     <div class="console-shell">
+       <header class="hero" aria-labelledby="page-title">
+-        <div class="hero__signal" aria-hidden="true">
+-          <span></span><span></span><span></span><span></span>
+-        </div>
+         <div class="hero__copy">
+-          <p class="eyebrow">Private ingest deck</p>
+-          <h1 id="page-title">Grand Wizard AI Clipper</h1>
++          <p class="eyebrow">Private operator workspace</p>
++          <h1 id="page-title">Grand Wizard</h1>
+           <p>
+-            Upload long-form footage straight to cloud storage, mint a clip job, and inspect post-ready delivery text without routing video bytes through Functions.
++            A quiet cloud-first deck for selecting source footage, running one owner-scoped clip job, and reviewing post-ready delivery output without exposing credentials in the static app.
+           </p>
+         </div>
+         <div class="hero__status" aria-label="Operator status">
+           <span class="status-dot"></span>
+-          <span>Owner-only console</span>
++          <span>Owner-only access</span>
+         </div>
+       </header>
+ 
+-      <main class="ops-grid">
+-        <section class="panel panel--config" aria-labelledby="config-title">
+-          <div class="panel__header">
++      <nav class="view-nav" aria-label="Workspace views">
++        <a class="view-nav__link" id="nav-current-job" href="#current-job" data-view-link="current-job" aria-current="page">
++          <span>01</span>
++          <strong>Current job</strong>
++        </a>
++        <a class="view-nav__link" id="nav-previous-clips" href="#previous-clips" data-view-link="previous-clips">
++          <span>02</span>
++          <strong>Previous clips</strong>
++        </a>
++        <a class="view-nav__link" id="nav-settings" href="#settings" data-view-link="settings">
++          <span>03</span>
++          <strong>Settings</strong>
++        </a>
++      </nav>
++
++      <main class="workspace">
++        <section class="workspace-view is-active" id="view-current-job" data-view-panel="current-job" aria-labelledby="current-title" tabindex="-1">
++          <div class="view-heading">
+             <div>
+-              <p class="section-kicker">01 / access</p>
+-              <h2 id="config-title">Backend channel</h2>
++              <p class="section-kicker">Current job</p>
++              <h2 id="current-title">Run one focused clip job</h2>
++            </div>
++            <div class="job-id-card" aria-live="polite">
++              <span>Active job id</span>
++              <strong id="active-job-id">Not started</strong>
+             </div>
+-            <button class="ghost-button" type="button" id="save-settings">Save locally</button>
+-          </div>
+-          <div class="field-stack">
+-            <label>
+-              <span>Backend URL</span>
+-              <input id="backend-url" type="url" inputmode="url" placeholder="https://api-abc123-uc.a.run.app" autocomplete="url">
+-            </label>
+-            <label>
+-              <span>Owner token</span>
+-              <input id="owner-token" type="password" placeholder="Stored only in this browser" autocomplete="current-password">
+-            </label>
+-            <label>
+-              <span>Owner id</span>
+-              <input id="owner-id" type="text" value="owner-browser" autocomplete="username">
+-            </label>
+           </div>
+-          <p class="fine-print">Settings are stored in localStorage on this device. No owner token is embedded in the app assets.</p>
+-        </section>
+ 
+-        <section class="panel panel--source" aria-labelledby="source-title">
+-          <div class="panel__header">
+-            <div>
+-              <p class="section-kicker">02 / source</p>
+-              <h2 id="source-title">Raw video</h2>
+-            </div>
+-            <span class="metadata-pill" id="metadata-state">Waiting for file</span>
++          <div class="setup-prompt" id="current-setup-prompt" hidden>
++            <strong>Access setup needed.</strong>
++            <span>Save a backend URL, owner token, and owner id in Settings before running a private job.</span>
++            <a href="#settings">Open Settings</a>
+           </div>
+-          <form id="clip-form" class="clip-form">
+-            <label class="drop-zone" for="video-file">
+-              <input id="video-file" type="file" accept="video/*">
+-              <span class="drop-zone__mark">⌁</span>
+-              <span class="drop-zone__title">Select video source</span>
+-              <span class="drop-zone__meta" id="file-summary">MP4, MOV, or another browser-readable video file</span>
+-            </label>
+-
+-            <div class="field-grid">
+-              <label>
+-                <span>Duration seconds</span>
+-                <input id="duration-seconds" type="number" min="0.001" step="0.001" placeholder="Autofilled when metadata loads">
+-              </label>
+-              <label>
+-                <span>Content type</span>
+-                <input id="content-type" type="text" placeholder="video/mp4">
+-              </label>
+-            </div>
+ 
+-            <fieldset class="platform-fieldset">
+-              <legend>Platform output</legend>
+-              <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
+-              <label><input type="checkbox" name="platform" value="instagram_reels" checked> Instagram Reels</label>
+-              <label><input type="checkbox" name="platform" value="youtube_shorts" checked> YouTube Shorts</label>
+-            </fieldset>
+-
+-            <button class="submit-button" type="submit">
+-              <span>Run cloud clipping job</span>
+-              <span aria-hidden="true">→</span>
+-            </button>
+-          </form>
+-        </section>
++          <div class="current-layout">
++            <section class="panel panel--source" aria-labelledby="source-title">
++              <div class="panel__header">
++                <div>
++                  <p class="section-kicker">Source</p>
++                  <h3 id="source-title">Video and platforms</h3>
++                </div>
++                <span class="metadata-pill" id="metadata-state">Waiting for file</span>
++              </div>
++              <form id="clip-form" class="clip-form">
++                <label class="drop-zone" for="video-file">
++                  <input id="video-file" type="file" accept="video/*">
++                  <span class="drop-zone__mark">⌁</span>
++                  <span class="drop-zone__title">Select video source</span>
++                  <span class="drop-zone__meta" id="file-summary">MP4, MOV, or another browser-readable video file</span>
++                </label>
+ 
+-        <section class="panel panel--timeline" aria-labelledby="timeline-title">
+-          <div class="panel__header">
+-            <div>
+-              <p class="section-kicker">03 / run</p>
+-              <h2 id="timeline-title">Live contract</h2>
+-            </div>
++                <div class="field-grid">
++                  <label>
++                    <span>Duration seconds</span>
++                    <input id="duration-seconds" type="number" min="0.001" step="0.001" placeholder="Autofilled when metadata loads">
++                  </label>
++                  <label>
++                    <span>Content type</span>
++                    <input id="content-type" type="text" placeholder="video/mp4">
++                  </label>
++                </div>
++
++                <fieldset class="platform-fieldset">
++                  <legend>Platform output</legend>
++                  <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
++                  <label><input type="checkbox" name="platform" value="instagram_reels" checked> Instagram Reels</label>
++                  <label><input type="checkbox" name="platform" value="youtube_shorts" checked> YouTube Shorts</label>
++                </fieldset>
++
++                <button class="submit-button" type="submit">
++                  <span>Run cloud clipping job</span>
++                  <span aria-hidden="true">→</span>
++                </button>
++              </form>
++            </section>
++
++            <section class="panel panel--timeline" aria-labelledby="timeline-title">
++              <div class="panel__header">
++                <div>
++                  <p class="section-kicker">Timeline</p>
++                  <h3 id="timeline-title">Live contract</h3>
++                </div>
++              </div>
++              <ol class="run-steps" id="run-steps" aria-live="polite">
++                <li data-step="upload-session"><span></span>Create upload session</li>
++                <li data-step="direct-upload"><span></span>Direct Storage upload</li>
++                <li data-step="job-create"><span></span>Create clip job</li>
++                <li data-step="job-process"><span></span>Process clip job</li>
++                <li data-step="delivery-fetch"><span></span>Fetch delivery manifest</li>
++              </ol>
++              <div class="error-card" id="error-card" role="alert" hidden></div>
++            </section>
+           </div>
+-          <ol class="run-steps" id="run-steps" aria-live="polite">
+-            <li data-step="upload-session"><span></span>Create upload session</li>
+-            <li data-step="direct-upload"><span></span>Direct Storage upload</li>
+-            <li data-step="job-create"><span></span>Create clip job</li>
+-            <li data-step="job-process"><span></span>Process clip job</li>
+-            <li data-step="delivery-fetch"><span></span>Fetch delivery manifest</li>
+-          </ol>
+-          <div class="error-card" id="error-card" role="alert" hidden></div>
++
++          <section class="panel panel--results" aria-labelledby="results-title">
++            <div class="panel__header">
++              <div>
++                <p class="section-kicker">Delivery</p>
++                <h3 id="results-title">Current output</h3>
++              </div>
++            </div>
++            <div id="results" class="empty-results">
++              <p>No job has run in this browser session yet.</p>
++              <p>Delivered cards will pair each clip download with its matching description and platform captions.</p>
++            </div>
++          </section>
+         </section>
+ 
+-        <section class="panel panel--library" aria-labelledby="library-title">
+-          <div class="panel__header">
++        <section class="workspace-view" id="view-previous-clips" data-view-panel="previous-clips" aria-labelledby="previous-title" tabindex="-1" hidden>
++          <div class="view-heading">
+             <div>
+-              <p class="section-kicker">04 / library</p>
+-              <h2 id="library-title">Previous results</h2>
++              <p class="section-kicker">Previous clips</p>
++              <h2 id="previous-title">Owner-scoped delivered library</h2>
+             </div>
+             <button class="ghost-button" type="button" id="load-library">Load delivered jobs</button>
+           </div>
+-          <div id="library" class="library-empty">
+-            <p>Delivered jobs from this owner id will appear here, newest first.</p>
++
++          <div class="setup-prompt" id="library-setup-prompt" hidden>
++            <strong>Private library locked.</strong>
++            <span>Save access details in Settings before loading delivered jobs for this owner id.</span>
++            <a href="#settings">Open Settings</a>
+           </div>
+-        </section>
+ 
++          <div class="library-layout">
++            <section class="panel panel--library" aria-labelledby="library-title">
++              <div class="panel__header">
++                <div>
++                  <p class="section-kicker">Library</p>
++                  <h3 id="library-title">Delivered jobs</h3>
++                </div>
++              </div>
++              <div id="library" class="library-empty">
++                <p>Delivered jobs from this owner id will appear here, newest first.</p>
++              </div>
++              <div class="error-card" id="library-error-card" role="alert" hidden></div>
++            </section>
+ 
+-        <section class="panel panel--results" aria-labelledby="results-title">
+-          <div class="panel__header">
++            <section class="panel panel--results" aria-labelledby="previous-results-title">
++              <div class="panel__header">
++                <div>
++                  <p class="section-kicker">Review</p>
++                  <h3 id="previous-results-title">Previous result detail</h3>
++                </div>
++              </div>
++              <div id="previous-results" class="empty-results">
++                <p>Select a delivered job to review its clips, source link, transcript metadata, and platform captions.</p>
++              </div>
++            </section>
++          </div>
++        </section>
++
++        <section class="workspace-view" id="view-settings" data-view-panel="settings" aria-labelledby="settings-title" tabindex="-1" hidden>
++          <div class="view-heading">
+             <div>
+-              <p class="section-kicker">05 / delivery</p>
+-              <h2 id="results-title">Post-ready output</h2>
++              <p class="section-kicker">Settings</p>
++              <h2 id="settings-title">Local access setup</h2>
+             </div>
++            <span class="metadata-pill" id="settings-state" aria-live="polite">Stored locally</span>
+           </div>
+-          <div id="results" class="empty-results">
+-            <p>No job has run in this browser session yet.</p>
+-            <p>Delivery manifests will appear here with clip metadata, transcript summary, and platform copy.</p>
+-          </div>
++
++          <section class="panel panel--settings" aria-labelledby="access-title">
++            <div class="panel__header">
++              <div>
++                <p class="section-kicker">Access</p>
++                <h3 id="access-title">Backend channel and owner pass</h3>
++              </div>
++              <div class="settings-actions">
++                <button class="ghost-button" type="button" id="clear-settings">Clear local settings</button>
++                <button class="ghost-button ghost-button--strong" type="button" id="save-settings">Save locally</button>
++              </div>
++            </div>
++            <div class="field-stack">
++              <label>
++                <span>Backend URL</span>
++                <input id="backend-url" type="url" inputmode="url" placeholder="https://api-abc123-uc.a.run.app" autocomplete="url">
++              </label>
++              <label>
++                <span>Owner token / access pass</span>
++                <input id="owner-token" type="password" placeholder="Stored only in this browser" autocomplete="current-password">
++              </label>
++              <label>
++                <span>Owner id</span>
++                <input id="owner-id" type="text" value="owner-browser" autocomplete="username">
++              </label>
++            </div>
++            <p class="fine-print">Settings are stored in localStorage on this device. No backend URL, owner token, or owner id is embedded in Firebase Hosting assets.</p>
++          </section>
+         </section>
+       </main>
+     </div>
+diff --git a/web/styles.css b/web/styles.css
+index 51096a7..a4b624e 100644
+--- a/web/styles.css
++++ b/web/styles.css
+@@ -1,20 +1,21 @@
+ :root {
+   color-scheme: dark;
+-  --ink: #f5f0df;
+-  --muted: #b7ad91;
+-  --dim: #756f61;
+-  --charcoal: #12110e;
+-  --panel: rgba(30, 28, 22, 0.86);
+-  --panel-strong: rgba(42, 39, 30, 0.94);
+-  --line: rgba(245, 240, 223, 0.16);
+-  --line-hot: rgba(255, 195, 77, 0.62);
+-  --brass: #ffc34d;
+-  --ember: #ff6b35;
+-  --signal: #79ffb8;
+-  --bad: #ff776d;
+-  --good: #79ffb8;
+-  --shadow: 0 28px 80px rgba(0, 0, 0, 0.46);
+-  --display: "Avenir Next Condensed", "DIN Condensed", "Bahnschrift Condensed", "Franklin Gothic Condensed", sans-serif;
++  --ink: #f6f0df;
++  --muted: #b9af98;
++  --dim: #797263;
++  --coal: #0d0d0b;
++  --coal-2: #151410;
++  --panel: rgba(23, 22, 18, 0.88);
++  --panel-soft: rgba(255, 255, 255, 0.035);
++  --line: rgba(246, 240, 223, 0.14);
++  --line-strong: rgba(246, 240, 223, 0.22);
++  --brass: #d9b46a;
++  --brass-hot: #f4ca7a;
++  --sage: #a9cbb3;
++  --bad: #ff8a7a;
++  --good: #9de0b8;
++  --shadow: 0 30px 90px rgba(0, 0, 0, 0.48);
++  --display: Didot, "Bodoni 72", "Bodoni 72 Smallcaps", "Hoefler Text", Georgia, serif;
+   --body: Optima, "Avenir Next", Candara, "Gill Sans", sans-serif;
+   --mono: "IBM Plex Mono", "SFMono-Regular", Consolas, monospace;
+ }
+@@ -23,12 +24,16 @@
+   box-sizing: border-box;
+ }
+ 
++[hidden] {
++  display: none !important;
++}
++
+ html {
+   min-height: 100%;
+   background:
+-    radial-gradient(circle at 15% 12%, rgba(255, 195, 77, 0.22), transparent 30rem),
+-    radial-gradient(circle at 82% 0%, rgba(121, 255, 184, 0.11), transparent 28rem),
+-    linear-gradient(135deg, #0d0c09 0%, #1c1710 54%, #0a0d0b 100%);
++    radial-gradient(circle at 18% 8%, rgba(217, 180, 106, 0.18), transparent 32rem),
++    radial-gradient(circle at 88% 4%, rgba(169, 203, 179, 0.11), transparent 26rem),
++    linear-gradient(140deg, #080807 0%, #14120e 48%, #0b0f0d 100%);
+ }
+ 
+ body {
+@@ -37,10 +42,10 @@ body {
+   color: var(--ink);
+   font-family: var(--body);
+   letter-spacing: 0.01em;
+-  background:
++  background-image:
+     linear-gradient(rgba(255, 255, 255, 0.018) 1px, transparent 1px),
+     linear-gradient(90deg, rgba(255, 255, 255, 0.018) 1px, transparent 1px);
+-  background-size: 34px 34px;
++  background-size: 48px 48px;
+ }
+ 
+ body::before {
+@@ -48,10 +53,9 @@ body::before {
+   inset: 0;
+   z-index: -1;
+   content: "";
+-  opacity: 0.26;
+-  background-image:
+-    repeating-linear-gradient(115deg, transparent 0 16px, rgba(255, 195, 77, 0.06) 17px 18px),
+-    radial-gradient(circle at 50% 50%, transparent 0, rgba(0, 0, 0, 0.58) 72%);
++  background:
++    linear-gradient(90deg, rgba(0, 0, 0, 0.68), transparent 30%, transparent 70%, rgba(0, 0, 0, 0.55)),
++    radial-gradient(circle at 50% 10%, transparent 0, rgba(0, 0, 0, 0.62) 74%);
+   pointer-events: none;
+ }
+ 
+@@ -60,177 +64,287 @@ input {
+   font: inherit;
+ }
+ 
++button,
++a {
++  -webkit-tap-highlight-color: transparent;
++}
++
+ button {
+   cursor: pointer;
+ }
+ 
++button:focus-visible,
++a:focus-visible,
++input:focus-visible {
++  outline: 0;
++  box-shadow: 0 0 0 4px rgba(217, 180, 106, 0.22);
++}
++
+ .console-shell {
+-  width: min(1380px, calc(100% - 32px));
++  width: min(1180px, calc(100% - 36px));
+   margin: 0 auto;
+-  padding: 28px 0 48px;
++  padding: 30px 0 58px;
+ }
+ 
+ .hero {
+   position: relative;
+   display: grid;
+-  grid-template-columns: 150px minmax(0, 1fr) auto;
+-  gap: 28px;
+-  align-items: stretch;
+-  min-height: 260px;
+-  padding: 30px;
++  grid-template-columns: minmax(0, 1fr) auto;
++  gap: 24px;
++  align-items: start;
++  min-height: 250px;
++  padding: clamp(28px, 5vw, 62px);
+   overflow: hidden;
+-  border: 1px solid var(--line-hot);
+-  border-radius: 34px;
++  border: 1px solid rgba(217, 180, 106, 0.34);
++  border-radius: 36px;
+   background:
+-    linear-gradient(128deg, rgba(255, 195, 77, 0.14), transparent 38%),
+-    linear-gradient(180deg, rgba(34, 31, 24, 0.94), rgba(14, 13, 10, 0.95));
+-  box-shadow: var(--shadow), inset 0 1px rgba(255, 255, 255, 0.10);
++    linear-gradient(130deg, rgba(217, 180, 106, 0.13), transparent 38%),
++    linear-gradient(180deg, rgba(26, 24, 19, 0.95), rgba(10, 10, 8, 0.96));
++  box-shadow: var(--shadow), inset 0 1px rgba(255, 255, 255, 0.08);
+ }
+ 
+ .hero::after {
+   position: absolute;
+-  right: -12%;
+-  bottom: -56%;
+-  width: 52%;
++  right: clamp(18px, 8vw, 110px);
++  bottom: -120px;
++  width: min(46vw, 430px);
+   aspect-ratio: 1;
+   content: "";
+-  border: 1px solid rgba(255, 195, 77, 0.18);
++  border: 1px solid rgba(217, 180, 106, 0.18);
+   border-radius: 50%;
+-  background: repeating-radial-gradient(circle, transparent 0 18px, rgba(255, 195, 77, 0.08) 19px 20px);
+-  transform: rotate(-11deg);
++  background: repeating-radial-gradient(circle, transparent 0 22px, rgba(217, 180, 106, 0.07) 23px 24px);
+ }
+ 
+-.hero__signal {
++.hero__copy,
++.hero__status,
++.view-nav,
++.workspace {
+   position: relative;
+-  display: grid;
+-  grid-template-columns: repeat(2, 1fr);
+-  gap: 12px;
+-  isolation: isolate;
+-}
+-
+-.hero__signal span {
+-  min-height: 82px;
+-  border: 1px solid rgba(255, 195, 77, 0.34);
+-  border-radius: 22px;
+-  background:
+-    linear-gradient(160deg, rgba(255, 195, 77, 0.32), rgba(255, 107, 53, 0.10)),
+-    linear-gradient(transparent 48%, rgba(0, 0, 0, 0.42));
+-  box-shadow: inset 0 0 30px rgba(255, 195, 77, 0.16);
+-  animation: pulsePanel 4.8s ease-in-out infinite;
+-}
+-
+-.hero__signal span:nth-child(2) { animation-delay: 0.5s; }
+-.hero__signal span:nth-child(3) { animation-delay: 1s; }
+-.hero__signal span:nth-child(4) { animation-delay: 1.5s; }
+-
+-.hero__copy {
+-  align-self: center;
++  z-index: 1;
+ }
+ 
+ .eyebrow,
+ .section-kicker {
+-  margin: 0 0 8px;
+-  color: var(--brass);
++  margin: 0 0 10px;
++  color: var(--brass-hot);
+   font-family: var(--mono);
+   font-size: 0.72rem;
+-  font-weight: 700;
++  font-weight: 800;
+   letter-spacing: 0.18em;
+   text-transform: uppercase;
+ }
+ 
+ h1,
+ h2,
+-h3 {
++h3,
++h4,
++h5 {
+   margin: 0;
+   font-family: var(--display);
+-  font-weight: 800;
+-  letter-spacing: 0.02em;
+-  text-transform: uppercase;
++  font-weight: 700;
++  letter-spacing: -0.035em;
+ }
+ 
+ h1 {
+-  max-width: 920px;
+-  font-size: clamp(4rem, 9vw, 9.6rem);
+-  line-height: 0.79;
+-  text-wrap: balance;
++  max-width: 880px;
++  font-size: clamp(4.7rem, 12vw, 12.5rem);
++  line-height: 0.78;
+ }
+ 
+ h2 {
+-  font-size: clamp(1.8rem, 3vw, 3.15rem);
++  font-size: clamp(2.45rem, 5vw, 5.9rem);
+   line-height: 0.9;
+ }
+ 
+ h3 {
+-  font-size: 1.25rem;
++  font-size: clamp(1.55rem, 2.3vw, 2.35rem);
++  line-height: 0.95;
++}
++
++h4 {
++  font-size: clamp(1.45rem, 2.1vw, 2rem);
++  line-height: 1;
++}
++
++h5 {
++  font-size: 1.1rem;
++  line-height: 1.1;
++}
++
++p {
++  margin: 0;
+ }
+ 
+ .hero__copy p:last-child {
+-  max-width: 720px;
+-  margin: 20px 0 0;
++  max-width: 690px;
++  margin-top: 24px;
+   color: var(--muted);
+-  font-size: 1.12rem;
+-  line-height: 1.58;
++  font-size: 1.06rem;
++  line-height: 1.7;
++}
++
++.hero__status,
++.metadata-pill,
++.job-id-card,
++.view-nav__link,
++.ghost-button,
++.copy-button,
++.download-link {
++  font-family: var(--mono);
+ }
+ 
+ .hero__status {
+-  z-index: 1;
+   display: inline-flex;
+   align-items: center;
+-  align-self: start;
+   gap: 9px;
+   padding: 10px 14px;
+-  border: 1px solid rgba(121, 255, 184, 0.32);
++  border: 1px solid rgba(157, 224, 184, 0.34);
+   border-radius: 999px;
+-  color: var(--signal);
+-  font-family: var(--mono);
++  color: var(--good);
+   font-size: 0.78rem;
+-  background: rgba(8, 30, 21, 0.54);
++  font-weight: 700;
++  background: rgba(11, 38, 24, 0.46);
+ }
+ 
+ .status-dot {
+   width: 8px;
+   height: 8px;
+   border-radius: 50%;
+-  background: var(--signal);
+-  box-shadow: 0 0 18px var(--signal);
++  background: var(--good);
++  box-shadow: 0 0 18px var(--good);
++}
++
++.view-nav {
++  display: grid;
++  grid-template-columns: repeat(3, minmax(0, 1fr));
++  gap: 10px;
++  margin: 16px 0;
++}
++
++.view-nav__link {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  min-height: 62px;
++  padding: 14px 16px;
++  border: 1px solid var(--line);
++  border-radius: 20px;
++  color: var(--muted);
++  text-decoration: none;
++  background: rgba(16, 15, 12, 0.72);
++  transition: border-color 160ms ease, color 160ms ease, background 160ms ease, transform 160ms ease;
+ }
+ 
+-.ops-grid {
++.view-nav__link span {
++  color: var(--dim);
++  font-size: 0.72rem;
++  letter-spacing: 0.15em;
++}
++
++.view-nav__link strong {
++  font-size: 0.78rem;
++  letter-spacing: 0.12em;
++  text-transform: uppercase;
++}
++
++.view-nav__link:hover,
++.view-nav__link.is-active,
++.view-nav__link[aria-current="page"] {
++  transform: translateY(-1px);
++  border-color: rgba(217, 180, 106, 0.52);
++  color: var(--ink);
++  background: rgba(217, 180, 106, 0.08);
++}
++
++.workspace-view {
+   display: grid;
+-  grid-template-columns: minmax(320px, 0.9fr) minmax(420px, 1.15fr) minmax(320px, 0.8fr);
+   gap: 18px;
+-  margin-top: 18px;
++  animation: viewIn 240ms ease both;
++}
++
++.view-heading {
++  display: flex;
++  gap: 18px;
++  align-items: end;
++  justify-content: space-between;
++  padding: 28px;
++  border: 1px solid var(--line);
++  border-radius: 30px;
++  background: rgba(12, 12, 10, 0.72);
++}
++
++.job-id-card {
++  min-width: min(100%, 270px);
++  padding: 15px 16px;
++  border: 1px solid rgba(217, 180, 106, 0.24);
++  border-radius: 18px;
++  background: rgba(255, 255, 255, 0.035);
++}
++
++.job-id-card span {
++  display: block;
++  margin-bottom: 8px;
++  color: var(--dim);
++  font-size: 0.68rem;
++  font-weight: 800;
++  letter-spacing: 0.16em;
++  text-transform: uppercase;
++}
++
++.job-id-card strong {
++  display: block;
++  overflow-wrap: anywhere;
++  color: var(--ink);
++  font-size: 0.9rem;
++}
++
++.current-layout,
++.library-layout {
++  display: grid;
++  grid-template-columns: minmax(0, 1.14fr) minmax(330px, 0.86fr);
++  gap: 18px;
++  align-items: start;
++}
++
++.library-layout {
++  grid-template-columns: minmax(300px, 0.78fr) minmax(0, 1.22fr);
+ }
+ 
+ .panel {
+   border: 1px solid var(--line);
+   border-radius: 28px;
+   background: var(--panel);
+-  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.24), inset 0 1px rgba(255, 255, 255, 0.06);
++  box-shadow: 0 20px 70px rgba(0, 0, 0, 0.30), inset 0 1px rgba(255, 255, 255, 0.06);
+   backdrop-filter: blur(18px);
+ }
+ 
+-.panel--config,
+ .panel--source,
+ .panel--timeline,
+-.panel--library {
+-  min-height: 380px;
+-  padding: 24px;
++.panel--library,
++.panel--settings,
++.panel--results {
++  padding: clamp(20px, 3vw, 30px);
+ }
+ 
+ .panel--results {
+-  grid-column: 1 / -1;
+-  padding: 24px;
+   background:
+-    linear-gradient(130deg, rgba(121, 255, 184, 0.06), transparent 34%),
++    linear-gradient(150deg, rgba(169, 203, 179, 0.055), transparent 36%),
+     var(--panel);
+ }
+ 
+-.panel__header {
++.panel__header,
++.result-card__head,
++.copy-head,
++.delivery-card__top,
++.asset-row,
++.library-job {
+   display: flex;
+-  gap: 18px;
++  gap: 14px;
+   align-items: start;
+   justify-content: space-between;
++}
++
++.panel__header {
+   margin-bottom: 24px;
+ }
+ 
+@@ -252,8 +366,8 @@ label span,
+   color: var(--muted);
+   font-family: var(--mono);
+   font-size: 0.72rem;
+-  font-weight: 700;
+-  letter-spacing: 0.12em;
++  font-weight: 800;
++  letter-spacing: 0.13em;
+   text-transform: uppercase;
+ }
+ 
+@@ -262,57 +376,108 @@ input[type="url"],
+ input[type="password"],
+ input[type="number"] {
+   width: 100%;
+-  min-height: 52px;
++  min-height: 54px;
+   padding: 13px 14px;
+-  border: 1px solid rgba(245, 240, 223, 0.18);
++  border: 1px solid var(--line-strong);
+   border-radius: 16px;
+-  outline: none;
+   color: var(--ink);
+-  background: rgba(7, 7, 5, 0.42);
+-  transition: border-color 160ms ease, box-shadow 160ms ease, background 160ms ease;
++  background: rgba(7, 7, 5, 0.44);
++  transition: border-color 160ms ease, background 160ms ease, box-shadow 160ms ease;
+ }
+ 
+-input:focus-visible {
+-  border-color: var(--brass);
+-  box-shadow: 0 0 0 4px rgba(255, 195, 77, 0.16);
+-  background: rgba(9, 9, 7, 0.72);
++input[type="text"]:focus,
++input[type="url"]:focus,
++input[type="password"]:focus,
++input[type="number"]:focus {
++  border-color: var(--brass-hot);
++  background: rgba(10, 10, 8, 0.76);
+ }
+ 
+ .ghost-button,
+ .copy-button {
+   min-height: 38px;
+   padding: 9px 13px;
+-  border: 1px solid rgba(255, 195, 77, 0.42);
++  border: 1px solid rgba(217, 180, 106, 0.44);
+   border-radius: 999px;
+-  color: var(--brass);
++  color: var(--brass-hot);
+   background: transparent;
+-  transition: transform 160ms ease, background 160ms ease;
++  transition: transform 160ms ease, background 160ms ease, border-color 160ms ease;
++}
++
++.ghost-button--strong {
++  color: #17120a;
++  background: var(--brass-hot);
+ }
+ 
+ .ghost-button:hover,
+ .copy-button:hover {
+   transform: translateY(-1px);
+-  background: rgba(255, 195, 77, 0.10);
++  background: rgba(217, 180, 106, 0.11);
+ }
+ 
+-.fine-print {
+-  margin: 20px 0 0;
++.ghost-button--strong:hover {
++  background: #f8d48f;
++}
++
++.settings-actions {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 10px;
++  justify-content: flex-end;
++}
++
++.fine-print,
++.card-note {
+   color: var(--dim);
+   font-size: 0.92rem;
+-  line-height: 1.5;
++  line-height: 1.55;
++}
++
++.fine-print {
++  margin-top: 22px;
++}
++
++.setup-prompt,
++.error-card {
++  padding: 16px 18px;
++  border-radius: 18px;
++}
++
++.setup-prompt {
++  display: flex;
++  gap: 12px;
++  align-items: center;
++  justify-content: space-between;
++  border: 1px solid rgba(217, 180, 106, 0.36);
++  color: var(--muted);
++  background: rgba(217, 180, 106, 0.075);
++}
++
++.setup-prompt strong {
++  color: var(--ink);
++}
++
++.setup-prompt a {
++  color: var(--brass-hot);
++  font-family: var(--mono);
++  font-size: 0.78rem;
++  font-weight: 800;
++  letter-spacing: 0.08em;
++  text-transform: uppercase;
+ }
+ 
+ .drop-zone {
++  position: relative;
+   display: grid;
+   place-items: center;
+-  min-height: 210px;
+-  padding: 24px;
+-  border: 1px dashed rgba(255, 195, 77, 0.48);
+-  border-radius: 24px;
++  min-height: 245px;
++  padding: 26px;
++  border: 1px dashed rgba(217, 180, 106, 0.50);
++  border-radius: 26px;
+   text-align: center;
+   background:
+-    linear-gradient(135deg, rgba(255, 195, 77, 0.12), transparent 38%),
+-    rgba(6, 6, 5, 0.40);
++    linear-gradient(135deg, rgba(217, 180, 106, 0.105), transparent 42%),
++    rgba(7, 7, 5, 0.42);
+ }
+ 
+ .drop-zone input {
+@@ -326,48 +491,52 @@ input:focus-visible {
+ .drop-zone__mark {
+   display: grid;
+   place-items: center;
+-  width: 76px;
+-  height: 76px;
+-  margin-bottom: 14px;
+-  border: 1px solid rgba(255, 195, 77, 0.46);
+-  border-radius: 28px;
+-  color: var(--brass);
+-  font-size: 3rem;
+-  background: rgba(255, 195, 77, 0.08);
++  width: 70px;
++  height: 70px;
++  margin-bottom: 15px;
++  border: 1px solid rgba(217, 180, 106, 0.44);
++  border-radius: 24px;
++  color: var(--brass-hot);
++  font-size: 2.8rem;
++  background: rgba(217, 180, 106, 0.08);
+ }
+ 
+ .drop-zone__title {
+-  margin: 0;
++  display: block;
+   color: var(--ink);
+   font-family: var(--display);
+-  font-size: 2.15rem;
++  font-size: clamp(2rem, 4vw, 3.1rem);
+   line-height: 0.95;
+-  text-transform: uppercase;
+ }
+ 
+ .drop-zone__meta {
+-  max-width: 320px;
++  display: block;
++  max-width: 330px;
++  margin-top: 12px;
+   color: var(--muted);
+   line-height: 1.45;
+ }
+ 
+ .metadata-pill {
++  display: inline-flex;
++  align-items: center;
++  min-height: 32px;
+   padding: 7px 11px;
+   border: 1px solid var(--line);
+   border-radius: 999px;
+   color: var(--muted);
+-  font-family: var(--mono);
+   font-size: 0.72rem;
++  font-weight: 800;
+ }
+ 
+ .metadata-pill.is-good {
+-  border-color: rgba(121, 255, 184, 0.42);
++  border-color: rgba(157, 224, 184, 0.45);
+   color: var(--good);
+ }
+ 
+ .metadata-pill.is-warn {
+-  border-color: rgba(255, 195, 77, 0.42);
+-  color: var(--brass);
++  border-color: rgba(217, 180, 106, 0.52);
++  color: var(--brass-hot);
+ }
+ 
+ .platform-fieldset {
+@@ -388,10 +557,10 @@ input:focus-visible {
+   align-items: center;
+   gap: 8px;
+   padding: 10px 12px;
+-  border: 1px solid rgba(245, 240, 223, 0.14);
++  border: 1px solid var(--line);
+   border-radius: 999px;
+   color: var(--ink);
+-  background: rgba(255, 255, 255, 0.04);
++  background: rgba(255, 255, 255, 0.035);
+ }
+ 
+ .submit-button {
+@@ -399,18 +568,17 @@ input:focus-visible {
+   align-items: center;
+   justify-content: space-between;
+   gap: 18px;
+-  min-height: 62px;
+-  padding: 14px 18px 14px 22px;
++  min-height: 66px;
++  padding: 15px 18px 15px 24px;
+   border: 0;
+   border-radius: 20px;
+-  color: #171008;
++  color: #16110a;
+   font-family: var(--display);
+-  font-size: 1.55rem;
++  font-size: clamp(1.55rem, 2.7vw, 2.15rem);
+   font-weight: 800;
+-  letter-spacing: 0.04em;
+-  text-transform: uppercase;
+-  background: linear-gradient(135deg, var(--brass), #f28d38 58%, var(--ember));
+-  box-shadow: 0 16px 40px rgba(255, 107, 53, 0.24);
++  letter-spacing: -0.03em;
++  background: linear-gradient(135deg, var(--brass-hot), #d5a653 62%, #a87435);
++  box-shadow: 0 18px 45px rgba(217, 180, 106, 0.20);
+ }
+ 
+ .submit-button:disabled {
+@@ -432,31 +600,31 @@ input:focus-visible {
+   align-items: center;
+   gap: 12px;
+   padding: 15px 14px;
+-  border: 1px solid rgba(245, 240, 223, 0.11);
++  border: 1px solid rgba(246, 240, 223, 0.12);
+   border-radius: 18px;
+   color: var(--muted);
+-  background: rgba(255, 255, 255, 0.035);
++  background: var(--panel-soft);
+ }
+ 
+ .run-steps span {
+   width: 13px;
+   height: 13px;
+-  border: 1px solid rgba(245, 240, 223, 0.32);
++  border: 1px solid rgba(246, 240, 223, 0.32);
+   border-radius: 50%;
+ }
+ 
+ .run-steps li.is-active {
+-  border-color: rgba(255, 195, 77, 0.48);
++  border-color: rgba(217, 180, 106, 0.52);
+   color: var(--ink);
+ }
+ 
+ .run-steps li.is-active span {
+-  border-color: var(--brass);
+-  box-shadow: 0 0 18px rgba(255, 195, 77, 0.55);
++  border-color: var(--brass-hot);
++  box-shadow: 0 0 18px rgba(217, 180, 106, 0.52);
+ }
+ 
+ .run-steps li.is-done {
+-  border-color: rgba(121, 255, 184, 0.32);
++  border-color: rgba(157, 224, 184, 0.38);
+   color: var(--good);
+ }
+ 
+@@ -466,66 +634,58 @@ input:focus-visible {
+ }
+ 
+ .run-steps li.is-error {
+-  border-color: rgba(255, 119, 109, 0.48);
++  border-color: rgba(255, 138, 122, 0.50);
+   color: var(--bad);
+ }
+ 
+ .error-card {
+   margin-top: 18px;
+-  padding: 16px;
+-  border: 1px solid rgba(255, 119, 109, 0.42);
+-  border-radius: 18px;
+-  color: #ffd8d4;
+-  background: rgba(76, 14, 10, 0.38);
++  border: 1px solid rgba(255, 138, 122, 0.44);
++  color: #ffe2de;
++  background: rgba(72, 16, 12, 0.40);
+ }
+ 
+-.library-empty {
++.library-empty,
++.empty-results {
+   display: grid;
+-  min-height: 170px;
++  min-height: 190px;
+   place-content: center;
+   color: var(--dim);
+   text-align: center;
+ }
+ 
++.empty-results p + p {
++  margin-top: 8px;
++}
++
+ .library-list {
+   display: grid;
+   gap: 12px;
+ }
+ 
+ .library-job {
+-  display: flex;
+-  gap: 12px;
+   align-items: center;
+-  justify-content: space-between;
+-  padding: 15px;
+-  border: 1px solid rgba(245, 240, 223, 0.11);
++  padding: 16px;
++  border: 1px solid rgba(246, 240, 223, 0.12);
+   border-radius: 18px;
+-  background: rgba(255, 255, 255, 0.035);
++  background: var(--panel-soft);
+ }
+ 
+ .library-job p {
+-  margin: 7px 0 0;
++  margin-top: 7px;
+   color: var(--muted);
+   line-height: 1.45;
+ }
+ 
+-.empty-results {
+-  display: grid;
+-  min-height: 180px;
+-  place-content: center;
+-  color: var(--dim);
+-  text-align: center;
+-}
+-
+ .results-grid {
+   display: grid;
+-  grid-template-columns: minmax(280px, 0.8fr) minmax(360px, 1.2fr);
++  grid-template-columns: minmax(280px, 0.84fr) minmax(360px, 1.16fr);
+   gap: 18px;
+ }
+ 
+ .result-card {
+-  padding: 18px;
+-  border: 1px solid rgba(245, 240, 223, 0.12);
++  padding: 20px;
++  border: 1px solid rgba(246, 240, 223, 0.12);
+   border-radius: 22px;
+   background: rgba(5, 5, 4, 0.34);
+ }
+@@ -537,27 +697,28 @@ input:focus-visible {
+ .result-card p,
+ .result-card li {
+   color: var(--muted);
+-  line-height: 1.55;
++  line-height: 1.58;
+ }
+ 
+-.metric-row,
+-.clip-row,
+-.copy-head {
+-  display: flex;
+-  gap: 12px;
+-  align-items: start;
+-  justify-content: space-between;
++.result-card__head {
++  align-items: center;
++  margin-bottom: 16px;
+ }
+ 
+ .metric-row {
+-  padding: 9px 0;
+-  border-bottom: 1px solid rgba(245, 240, 223, 0.08);
++  display: flex;
++  gap: 12px;
++  justify-content: space-between;
++  padding: 10px 0;
++  border-bottom: 1px solid rgba(246, 240, 223, 0.08);
+ }
+ 
+ .metric-row span:first-child {
+   color: var(--dim);
+   font-family: var(--mono);
+-  font-size: 0.74rem;
++  font-size: 0.72rem;
++  font-weight: 800;
++  letter-spacing: 0.10em;
+   text-transform: uppercase;
+ }
+ 
+@@ -566,35 +727,52 @@ input:focus-visible {
+   text-align: right;
+ }
+ 
+-.clip-list,
+-.highlight-list,
+-.copy-list {
++.delivery-list,
++.platform-copy-list {
+   display: grid;
+-  gap: 12px;
+-  margin: 14px 0 0;
+-  padding: 0;
+-  list-style: none;
++  gap: 14px;
+ }
+ 
+-.clip-row,
+-.highlight-list li,
+-.copy-item {
+-  padding: 14px;
+-  border: 1px solid rgba(245, 240, 223, 0.10);
+-  border-radius: 17px;
++.delivery-card,
++.platform-copy {
++  padding: 16px;
++  border: 1px solid rgba(246, 240, 223, 0.11);
++  border-radius: 18px;
+   background: rgba(255, 255, 255, 0.035);
+ }
+ 
++.delivery-card__top {
++  margin-bottom: 14px;
++}
++
++.delivery-card__top p {
++  margin-top: 8px;
++}
++
++.asset-row {
++  align-items: center;
++  margin: 14px 0;
++  padding: 14px;
++  border: 1px solid rgba(217, 180, 106, 0.20);
++  border-radius: 16px;
++  background: rgba(217, 180, 106, 0.06);
++}
++
++.asset-row p {
++  margin-top: 5px;
++}
++
+ .download-link {
+   display: inline-flex;
+-  margin-top: 8px;
+-  color: var(--brass);
+-  font-family: var(--mono);
+-  font-size: 0.74rem;
+-  font-weight: 800;
+-  letter-spacing: 0.04em;
++  align-items: center;
++  min-height: 36px;
++  color: var(--brass-hot);
++  font-size: 0.73rem;
++  font-weight: 900;
++  letter-spacing: 0.08em;
+   text-decoration: none;
+   text-transform: uppercase;
++  white-space: nowrap;
+ }
+ 
+ .download-link:hover {
+@@ -603,11 +781,14 @@ input:focus-visible {
+ 
+ .download-link--disabled {
+   color: var(--dim);
++  white-space: normal;
+ }
+ 
+ .timecode {
+-  color: var(--brass);
++  color: var(--brass-hot);
+   font-family: var(--mono);
++  font-size: 0.78rem;
++  font-weight: 800;
+   white-space: nowrap;
+ }
+ 
+@@ -616,17 +797,26 @@ input:focus-visible {
+   max-height: 300px;
+   overflow: auto;
+   padding: 14px;
++  border: 1px solid rgba(246, 240, 223, 0.08);
+   border-radius: 16px;
+   color: var(--ink);
+-  line-height: 1.6;
++  line-height: 1.62;
+   white-space: pre-wrap;
+   background: rgba(0, 0, 0, 0.28);
+ }
+ 
++.transcript-box {
++  margin-top: 14px;
++}
++
+ .caption-box {
+   margin: 10px 0;
+ }
+ 
++.copy-head {
++  align-items: center;
++}
++
+ .tag-row {
+   display: flex;
+   flex-wrap: wrap;
+@@ -636,15 +826,22 @@ input:focus-visible {
+ .tag-row span {
+   padding: 4px 8px;
+   border-radius: 999px;
+-  color: var(--charcoal);
++  color: #15110a;
+   font-family: var(--mono);
+-  font-size: 0.74rem;
+-  background: var(--brass);
++  font-size: 0.72rem;
++  font-weight: 800;
++  background: var(--brass-hot);
+ }
+ 
+-@keyframes pulsePanel {
+-  0%, 100% { transform: translateY(0); opacity: 0.82; }
+-  50% { transform: translateY(-3px); opacity: 1; }
++@keyframes viewIn {
++  from {
++    opacity: 0;
++    transform: translateY(8px);
++  }
++  to {
++    opacity: 1;
++    transform: translateY(0);
++  }
+ }
+ 
+ @media (prefers-reduced-motion: reduce) {
+@@ -657,44 +854,59 @@ input:focus-visible {
+   }
+ }
+ 
+-@media (max-width: 1080px) {
++@media (max-width: 980px) {
+   .hero,
+-  .ops-grid,
++  .current-layout,
++  .library-layout,
+   .results-grid {
+     grid-template-columns: 1fr;
+   }
+ 
+-  .hero__signal {
+-    display: none;
++  .view-heading {
++    align-items: start;
+   }
+ }
+ 
+ @media (max-width: 720px) {
+   .console-shell {
+-    width: min(100% - 18px, 1380px);
++    width: min(100% - 18px, 1180px);
+     padding-top: 9px;
+   }
+ 
+   .hero,
+-  .panel {
++  .panel,
++  .view-heading {
+     border-radius: 22px;
+   }
+ 
+-  .hero {
+-    padding: 22px;
+-  }
+-
+-  .hero__status,
+-  .field-grid,
+-  .metric-row,
+-  .clip-row,
++  .hero,
++  .view-heading,
++  .setup-prompt,
++  .panel__header,
++  .result-card__head,
++  .delivery-card__top,
++  .asset-row,
+   .copy-head,
+-  .library-job {
++  .library-job,
++  .settings-actions,
++  .metric-row {
+     display: grid;
+     grid-template-columns: 1fr;
+   }
+ 
++  .view-nav {
++    grid-template-columns: 1fr;
++  }
++
++  .field-grid {
++    grid-template-columns: 1fr;
++  }
++
+   .metric-row span:last-child {
+     text-align: left;
+   }
++
++  .download-link {
++    white-space: normal;
++  }
+ }
