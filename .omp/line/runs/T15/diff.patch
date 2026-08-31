@@ -1,0 +1,591 @@
+dbdd41e T15: add full-text sidecar download URL
+
+diff --git a/.omp/line/runs/T15/decision.md b/.omp/line/runs/T15/decision.md
+new file mode 100644
+index 0000000..2dcbb10
+--- /dev/null
++++ b/.omp/line/runs/T15/decision.md
+@@ -0,0 +1,9 @@
++# T15 decision
++
++Added `download_url` directly to `FullTextOutputArtifact` as an optional additive field so old persisted jobs decode with `None` and the existing backend `uri` remains intact. Text sidecar URL derivation stays behind the `AssetStore.download_url` boundary via the shared `_asset_download_url` helper, which now treats exceptions, blanks, non-string values, and non-browser schemes as unavailable rather than fatal or linkable.
++
++The deterministic/local generator now persists the same JSON transcript/summary/metadata sidecar bytes through `AssetStore.put_bytes` before constructing the artifact. This aligns local and production behavior and lets local development use the existing `local://` browser-openable policy without inventing a provider URL.
++
++The browser console renders a sidecar download action only from `full_text_output.download_url`, never from `uri`. Unsupported or absent URLs produce a deterministic disabled message while the inline summary/transcript and other download actions remain visible.
++
++Rejected alternatives: constructing Firebase URLs in the generator/web layer would duplicate provider policy outside `AssetStore`; falling back to `uri` in the console would risk presenting `gs://`/internal storage as a browser action; adding a new artifact endpoint or caption formats is outside the task scope and would change the privacy/API boundary.
+diff --git a/.omp/line/runs/T15/handoff.md b/.omp/line/runs/T15/handoff.md
+new file mode 100644
+index 0000000..739c387
+--- /dev/null
++++ b/.omp/line/runs/T15/handoff.md
+@@ -0,0 +1,7 @@
++# T15 handoff
++
++- `FullTextOutputArtifact.download_url` is nullable and serialized as `download_url`; missing legacy values decode to `None`.
++- Backend code should keep using `uri` for storage identity and only use `download_url` for owner-visible browser actions.
++- Text sidecar URLs must come from `AssetStore.download_url` through `_asset_download_url`; URL generation failures are non-fatal.
++- Deterministic local text generation now stores the JSON sidecar bytes in `LocalAssetStore` and uses the returned `local://assets/...` URI.
++- The web transcript/summary card intentionally never falls back to `full_text_output.uri` for downloads.
+diff --git a/.omp/line/runs/T15/plan.md b/.omp/line/runs/T15/plan.md
+new file mode 100644
+index 0000000..48dfdee
+--- /dev/null
++++ b/.omp/line/runs/T15/plan.md
+@@ -0,0 +1,21 @@
++# T15 plan
++
++## Approach
++- Extend the existing `FullTextOutputArtifact` domain and serialization contract with an additive nullable `download_url` field while preserving the backend-only storage `uri`.
++- Trace every JSON sidecar persistence path in production/OpenAI and deterministic/local adapters and derive the browser URL only through the `AssetStore.download_url` boundary, treating any missing/unsupported/failing URL as non-fatal `None`.
++- Preserve owner-scoped state/delivery/result routing and existing browser URL policy; do not add endpoints or expose raw storage URIs.
++- Update the web result card to render a safe JSON sidecar download action only for browser-readable `download_url`, with an unavailable disabled state otherwise and no `uri` fallback.
++
++## Files expected to touch
++- `grand_wizard_backend/domain.py`
++- `grand_wizard_backend/serialization.py`
++- `grand_wizard_backend/adapters.py`
++- `grand_wizard_backend/http_api.py` if API/browser-readable filtering needs adjustment
++- `tests/test_production_media_pipeline.py`
++- `tests/test_http_api.py`
++- `web/app.js`
++- `web/app.test.js`
++
++## Focused test plan
++- Run the specific backend unittest files touched: `python3 -m unittest tests.test_production_media_pipeline tests.test_http_api`.
++- Run the dependency-free web contract tests: `node web/app.test.js`.
+diff --git a/grand_wizard_backend/adapters.py b/grand_wizard_backend/adapters.py
+index 413d1f5..43c477d 100644
+--- a/grand_wizard_backend/adapters.py
++++ b/grand_wizard_backend/adapters.py
+@@ -1316,42 +1316,28 @@ class OpenAIResponsesTextGenerationService:
+         if set(outputs_by_id) != highlight_ids:
+             raise ValueError("OpenAI text output must include copy for every highlight")
+         transcript_text = " ".join(segment.text for segment in request.transcript_segments)
+-        artifact_payload = {
+-            "source_uri": request.source.original_uri,
+-            "summary": summary,
+-            "transcript_text": transcript_text,
+-            "segments": [_segment_payload(segment) for segment in request.transcript_segments],
+-            "highlights": [
+-                {
+-                    "id": highlight.highlight_id.value,
+-                    "start_ms": highlight.source_range.start_ms,
+-                    "end_ms": highlight.source_range.end_ms,
+-                    "title": highlight.title,
+-                    "reason": highlight.reason,
+-                    "segment_ids": [segment_id.value for segment_id in highlight.source_segment_ids],
+-                }
+-                for highlight in request.highlights
+-            ],
+-            "platform_copy": {
+-                highlight_id: {
+-                    platform_id.value: to_primitive(platform_text)
+-                    for platform_id, platform_text in output.by_platform.items()
+-                }
+-                for highlight_id, output in outputs_by_id.items()
+-            },
+-        }
++        artifact_payload = _full_text_artifact_payload(
++            source=request.source,
++            summary=summary,
++            transcript_text=transcript_text,
++            transcript_segments=request.transcript_segments,
++            highlights=request.highlights,
++            highlight_outputs_by_id=outputs_by_id,
++        )
+         asset_id = MediaAssetId(f"{request.job_id.value}-full-text")
+         uri = self._asset_store.put_bytes(
+             asset_id,
+             "application/json",
+             json.dumps(artifact_payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+         )
++        download_url = _asset_download_url(self._asset_store, uri)
+         full_output = FullTextOutputArtifact(
+             asset_id=asset_id,
+             uri=uri,
+             transcript_text=transcript_text,
+             summary=summary,
+             segment_count=len(request.transcript_segments),
++            download_url=download_url,
+         )
+         ordered_outputs = tuple(outputs_by_id[highlight.highlight_id.value] for highlight in request.highlights)
+         return TextGenerationResult(full_output, ordered_outputs)
+@@ -1552,6 +1538,40 @@ def _segment_payload(segment: TranscriptSegment) -> dict[str, object]:
+         "confidence": segment.confidence,
+     }
+ 
++def _full_text_artifact_payload(
++    *,
++    source: MediaSource,
++    summary: str,
++    transcript_text: str,
++    transcript_segments: tuple[TranscriptSegment, ...],
++    highlights: tuple[HighlightRange, ...],
++    highlight_outputs_by_id: Mapping[str, HighlightTextOutputArtifact],
++) -> dict[str, object]:
++    return {
++        "source_uri": source.original_uri,
++        "summary": summary,
++        "transcript_text": transcript_text,
++        "segments": [_segment_payload(segment) for segment in transcript_segments],
++        "highlights": [
++            {
++                "id": highlight.highlight_id.value,
++                "start_ms": highlight.source_range.start_ms,
++                "end_ms": highlight.source_range.end_ms,
++                "title": highlight.title,
++                "reason": highlight.reason,
++                "segment_ids": [segment_id.value for segment_id in highlight.source_segment_ids],
++            }
++            for highlight in highlights
++        ],
++        "platform_copy": {
++            highlight_id: {
++                platform_id.value: to_primitive(platform_text)
++                for platform_id, platform_text in output.by_platform.items()
++            }
++            for highlight_id, output in highlight_outputs_by_id.items()
++        },
++    }
++
+ 
+ def _validated_segment_ids(value: object, known_segments: Mapping[str, TranscriptSegment]) -> tuple[TranscriptSegmentId, ...]:
+     if not isinstance(value, list) or not value:
+@@ -1608,10 +1628,15 @@ def _parse_gs_uri(uri: str) -> tuple[str, str] | None:
+ 
+ def _asset_download_url(asset_store: Any, uri: str) -> str | None:
+     download_url = getattr(asset_store, "download_url", None)
+-    if callable(download_url):
+-        return str(download_url(uri))
+-    if uri.startswith(("http://", "https://", "file://", "local://")):
+-        return uri
++    try:
++        raw_url = download_url(uri) if callable(download_url) else uri
++    except Exception:
++        return None
++    if not isinstance(raw_url, str):
++        return None
++    candidate = raw_url.strip()
++    if candidate.startswith(("http://", "https://", "file://", "local://")):
++        return candidate
+     return None
+ 
+ 
+@@ -1761,17 +1786,14 @@ class DeterministicNarrationService:
+ 
+ 
+ class DeterministicTextGenerationService:
++    def __init__(self, asset_store: AssetStore) -> None:
++        self._asset_store = asset_store
++
+     def generate(self, request: TextGenerationRequest) -> TextGenerationResult:
+         if not request.platform_configs:
+             raise ValueError("platform configs are required")
+         transcript_text = " ".join(segment.text for segment in request.transcript_segments)
+-        full_output = FullTextOutputArtifact(
+-            asset_id=MediaAssetId(f"{request.job_id.value}-full-text"),
+-            uri=f"local://jobs/{request.job_id.value}/full-text.json",
+-            transcript_text=transcript_text,
+-            summary=f"{request.source.filename}: {len(request.highlights)} highlight selected from {len(request.transcript_segments)} transcript segments.",
+-            segment_count=len(request.transcript_segments),
+-        )
++        summary = f"{request.source.filename}: {len(request.highlights)} highlight selected from {len(request.transcript_segments)} transcript segments."
+         highlight_outputs: list[HighlightTextOutputArtifact] = []
+         for highlight in request.highlights:
+             by_platform: dict[Any, PlatformHighlightText] = {}
+@@ -1786,6 +1808,32 @@ class DeterministicTextGenerationService:
+             highlight_outputs.append(
+                 HighlightTextOutputArtifact(highlight_id=highlight.highlight_id, by_platform=by_platform)
+             )
++        outputs_by_id = {output.highlight_id.value: output for output in highlight_outputs}
++        asset_id = MediaAssetId(f"{request.job_id.value}-full-text")
++        uri = self._asset_store.put_bytes(
++            asset_id,
++            "application/json",
++            json.dumps(
++                _full_text_artifact_payload(
++                    source=request.source,
++                    summary=summary,
++                    transcript_text=transcript_text,
++                    transcript_segments=request.transcript_segments,
++                    highlights=request.highlights,
++                    highlight_outputs_by_id=outputs_by_id,
++                ),
++                sort_keys=True,
++                ensure_ascii=False,
++            ).encode("utf-8"),
++        )
++        full_output = FullTextOutputArtifact(
++            asset_id=asset_id,
++            uri=uri,
++            transcript_text=transcript_text,
++            summary=summary,
++            segment_count=len(request.transcript_segments),
++            download_url=_asset_download_url(self._asset_store, uri),
++        )
+         return TextGenerationResult(full_output, tuple(highlight_outputs))
+ 
+     @staticmethod
+diff --git a/grand_wizard_backend/domain.py b/grand_wizard_backend/domain.py
+index 790f649..bf8e55f 100644
+--- a/grand_wizard_backend/domain.py
++++ b/grand_wizard_backend/domain.py
+@@ -223,6 +223,7 @@ class FullTextOutputArtifact:
+     transcript_text: str
+     summary: str
+     segment_count: int
++    download_url: str | None = None
+ 
+     def __post_init__(self) -> None:
+         if self.segment_count <= 0:
+diff --git a/grand_wizard_backend/pipeline.py b/grand_wizard_backend/pipeline.py
+index 39c0971..50d74b4 100644
+--- a/grand_wizard_backend/pipeline.py
++++ b/grand_wizard_backend/pipeline.py
+@@ -424,7 +424,7 @@ def _build_deterministic_pipeline(
+             media_processor=DeterministicMediaProcessor(asset_store),
+             transcriber=DeterministicTranscriptionService(),
+             highlight_selector=DeterministicHighlightSelector(),
+-            text_generator=DeterministicTextGenerationService(),
++            text_generator=DeterministicTextGenerationService(asset_store),
+             delivery=LocalDeliveryService(),
+             platform_registry=platform_registry or default_platform_registry(),
+             id_generator=id_generator,
+diff --git a/grand_wizard_backend/serialization.py b/grand_wizard_backend/serialization.py
+index 0f246f3..8592419 100644
+--- a/grand_wizard_backend/serialization.py
++++ b/grand_wizard_backend/serialization.py
+@@ -157,6 +157,7 @@ def _decode_full_text_output(payload: object) -> FullTextOutputArtifact | None:
+         transcript_text=_str(mapping, "transcript_text"),
+         summary=_str(mapping, "summary"),
+         segment_count=_int(mapping, "segment_count"),
++        download_url=str(mapping["download_url"]) if mapping.get("download_url") else None,
+     )
+ 
+ 
+diff --git a/tests/test_http_api.py b/tests/test_http_api.py
+index b64ccec..1211107 100644
+--- a/tests/test_http_api.py
++++ b/tests/test_http_api.py
+@@ -7,7 +7,7 @@ from http.client import HTTPConnection
+ from http.server import ThreadingHTTPServer
+ from threading import Thread
+ 
+-from grand_wizard_backend.domain import ClipJobId, ClipJobState, PlatformId
++from grand_wizard_backend.domain import ClipJobId, ClipJobState, MediaAssetId, PlatformId
+ from grand_wizard_backend.http_api import route
+ from grand_wizard_backend.pipeline import (
+     RuntimeConfigurationError,
+@@ -130,6 +130,14 @@ class JobHttpApiTests(unittest.TestCase):
+         manifest = json.loads(delivery.body)
+         self.assertEqual(manifest, delivered["delivery"])
+         self.assertEqual(manifest["clip_assets"][0]["source_range"], delivered["highlights"][0]["source_range"])
++        full_text_output = delivered["full_text_output"]
++        self.assertEqual(full_text_output["download_url"], f"local://assets/{job_id}-full-text")
++        self.assertEqual(manifest["full_text_output"]["download_url"], full_text_output["download_url"])
++        sidecar_payload = json.loads(self.pipeline.asset_store.get_bytes(MediaAssetId(full_text_output["asset_id"])))
++        self.assertEqual(sidecar_payload["summary"], full_text_output["summary"])
++        self.assertEqual(sidecar_payload["transcript_text"], full_text_output["transcript_text"])
++        self.assertEqual(sidecar_payload["segments"][0]["text"], "Opening context sets up the source footage.")
++        self.assertIn("Milestone reaction: The transcript marks this range as the strongest standalone posting hook.", sidecar_payload["platform_copy"]["highlight-01"]["tiktok"]["caption"])
+ 
+ 
+     def test_delivered_job_library_is_owner_scoped_delivered_only_and_newest_first(self) -> None:
+@@ -335,6 +343,11 @@ class JobHttpApiTests(unittest.TestCase):
+         self.assertEqual(result["source_video"]["filename"], "source-available.mp4")
+         self.assertEqual(result["source_video"]["download_url"], "local://uploads/owner-browser/source-available.mp4")
+         self.assertIsNone(result["source_video"]["unavailable_reason"])
++        self.assertEqual(result["delivery"]["full_text_output"]["download_url"], delivered["full_text_output"]["download_url"])
++        self.assertEqual(result["job"]["full_text_output"]["download_url"], delivered["full_text_output"]["download_url"])
++        cross_owner_body = cross_owner.body.decode()
++        self.assertNotIn(delivered["full_text_output"]["download_url"], cross_owner_body)
++        self.assertNotIn(delivered["full_text_output"]["summary"], cross_owner_body)
+         self.assertEqual(cross_owner.status.value, 404)
+         self.assertEqual(json.loads(cross_owner.body), {"error": "not found"})
+ 
+@@ -465,8 +478,10 @@ class JobHttpApiTests(unittest.TestCase):
+         self.assertTrue(first_assets.isdisjoint(second_assets))
+         self.assertTrue(delivered[0]["audio_batches"][0]["uri"].endswith("/job-opaque-001-audio-00"))
+         self.assertTrue(delivered[1]["audio_batches"][0]["uri"].endswith("/job-opaque-002-audio-00"))
+-        self.assertEqual(delivered[0]["full_text_output"]["uri"], "local://jobs/job-opaque-001/full-text.json")
+-        self.assertEqual(delivered[1]["full_text_output"]["uri"], "local://jobs/job-opaque-002/full-text.json")
++        self.assertEqual(delivered[0]["full_text_output"]["uri"], "local://assets/job-opaque-001-full-text")
++        self.assertEqual(delivered[1]["full_text_output"]["uri"], "local://assets/job-opaque-002-full-text")
++        self.assertEqual(delivered[0]["full_text_output"]["download_url"], "local://assets/job-opaque-001-full-text")
++        self.assertEqual(delivered[1]["full_text_output"]["download_url"], "local://assets/job-opaque-002-full-text")
+         self.assertEqual(delivered[0]["rendered_clips"][0]["filename"], "raw-gameplay-highlight-01.mp4")
+         self.assertEqual(delivered[1]["rendered_clips"][0]["filename"], "raw-gameplay-highlight-01.mp4")
+         round_tripped = [to_primitive(decode_clip_job(job)) for job in delivered]
+@@ -476,6 +491,18 @@ class JobHttpApiTests(unittest.TestCase):
+             [job["delivery"]["full_text_output"]["asset_id"] for job in round_tripped],
+             ["job-opaque-001-full-text", "job-opaque-002-full-text"],
+         )
++        legacy_payload = json.loads(json.dumps(delivered[0]))
++        del legacy_payload["full_text_output"]["download_url"]
++        del legacy_payload["delivery"]["full_text_output"]["download_url"]
++        legacy_round_trip = to_primitive(decode_clip_job(legacy_payload))
++        self.assertIsNone(legacy_round_trip["full_text_output"]["download_url"])
++        self.assertIsNone(legacy_round_trip["delivery"]["full_text_output"]["download_url"])
++        nullable_payload = json.loads(json.dumps(delivered[1]))
++        nullable_payload["full_text_output"]["download_url"] = None
++        nullable_payload["delivery"]["full_text_output"]["download_url"] = None
++        nullable_round_trip = to_primitive(decode_clip_job(nullable_payload))
++        self.assertIsNone(nullable_round_trip["full_text_output"]["download_url"])
++        self.assertIsNone(nullable_round_trip["delivery"]["full_text_output"]["download_url"])
+ 
+     def test_default_upload_session_ids_are_uuid4(self) -> None:
+         response = route(
+@@ -935,6 +962,11 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+         self.assertEqual(openai_client.speech_requests, [])
+         self.assertGreaterEqual(len(bucket.blobs), 3)
+         self.assertTrue(all(name.startswith(("grand-wizard/", "uploads/")) for name in bucket.blobs))
++        self.assertIsNotNone(job.full_text_output)
++        self.assertTrue(job.full_text_output.download_url.startswith("https://firebasestorage.googleapis.com/"))
++        self.assertIn("grand-wizard%2F", job.full_text_output.download_url)
++        self.assertNotIn("gs://", job.full_text_output.download_url)
++        self.assertEqual(job.delivery.full_text_output.download_url, job.full_text_output.download_url)
+ 
+         result_response = route(
+             "GET",
+@@ -943,11 +975,14 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+             AUTH_HEADERS,
+             settings,
+         )
+-        source_video = json.loads(result_response.body)["source_video"]
++        result_payload = json.loads(result_response.body)
++        source_video = result_payload["source_video"]
+         self.assertEqual(result_response.status.value, 200)
+         self.assertTrue(source_video["download_url"].startswith("https://firebasestorage.googleapis.com/"))
+         self.assertIn("uploads%2Fowner-browser%2Fsession%2Fraw-gameplay.mp4", source_video["download_url"])
+         self.assertIsNone(source_video["unavailable_reason"])
++        self.assertEqual(result_payload["delivery"]["full_text_output"]["download_url"], job.full_text_output.download_url)
++        self.assertEqual(result_payload["job"]["full_text_output"]["download_url"], job.full_text_output.download_url)
+ 
+     def test_production_upload_session_uses_firebase_storage_resumable_boundary(self) -> None:
+         settings = RuntimeSettings.from_env(
+diff --git a/tests/test_production_media_pipeline.py b/tests/test_production_media_pipeline.py
+index 11513fd..b353f4f 100644
+--- a/tests/test_production_media_pipeline.py
++++ b/tests/test_production_media_pipeline.py
+@@ -653,6 +653,13 @@ class OpenAIResponsesValidationTests(unittest.TestCase):
+ 
+         self.assertEqual(result.full_text_output.summary, "A concise summary.")
+         self.assertIn(b"Short caption", asset_store.get_bytes(result.full_text_output.asset_id))
++        self.assertEqual(result.full_text_output.download_url, result.full_text_output.uri)
++        artifact_payload = json.loads(asset_store.get_bytes(result.full_text_output.asset_id))
++        self.assertEqual(artifact_payload["summary"], "A concise summary.")
++        self.assertEqual(artifact_payload["transcript_text"], "The hook lands clearly.")
++        self.assertEqual(artifact_payload["segments"][0]["start_ms"], 1_000)
++        self.assertEqual(artifact_payload["highlights"][0]["id"], "highlight-01")
++        self.assertEqual(artifact_payload["platform_copy"]["highlight-01"]["tiktok"]["caption"], "Short caption")
+ 
+         invalid_payloads = (
+             {"full_transcript_summary": "Bad", "highlights": [{"id": "highlight-01", "platforms": {"instagram": {"headline": "x", "caption": "x", "tags": []}}}]},
+@@ -672,6 +679,64 @@ class OpenAIResponsesValidationTests(unittest.TestCase):
+                     )
+ 
+ 
++    def test_text_generator_derives_browser_download_url_for_firebase_sidecar_and_tolerates_unavailable_urls(self) -> None:
++        source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw.mp4")
++        segment = transcript_segment("seg-01", 1_000, 4_000)
++        highlight = HighlightRange(
++            highlight_id=HighlightId("highlight-01"),
++            source_range=TimestampRange(1_000, 4_000),
++            title="Hook",
++            reason="Good",
++            source_segment_ids=(TranscriptSegmentId("seg-01"),),
++        )
++        config = PlatformTextConfig(
++            platform_id=PlatformId("tiktok"),
++            display_name="TikTok",
++            prompt_description="Short hook",
++            max_caption_chars=20,
++            headline_required=True,
++            hashtag_style="2 tags",
++        )
++        response_payload = {
++            "full_transcript_summary": "A concise summary.",
++            "highlights": [
++                {
++                    "id": "highlight-01",
++                    "platforms": {"tiktok": {"headline": "Hook", "caption": "Short caption", "tags": ["#gw"]}},
++                }
++            ],
++        }
++        request = TextGenerationRequest(
++            job_id=clip_job_id(),
++            source=source,
++            transcript_segments=(segment,),
++            highlights=(highlight,),
++            platform_configs=(config,),
++        )
++        firebase_store = FirebaseAssetStore(RecordingBucket("grand-wizard-test.appspot.com"))
++        firebase_result = OpenAIResponsesTextGenerationService(
++            RecordingResponsesClient(response_payload),
++            firebase_store,
++            model="gpt-test",
++        ).generate(request)
++
++        self.assertTrue(firebase_result.full_text_output.download_url.startswith("https://firebasestorage.googleapis.com/"))
++        self.assertIn("grand-wizard%2Fjob-raw-gameplay-full-text", firebase_result.full_text_output.download_url)
++        firebase_payload = json.loads(firebase_store.get_bytes(firebase_result.full_text_output.asset_id))
++        self.assertEqual(firebase_payload["platform_copy"]["highlight-01"]["tiktok"]["caption"], "Short caption")
++
++        for store in (NonBrowserDownloadAssetStore(), FailingDownloadUrlAssetStore()):
++            with self.subTest(store=store.__class__.__name__):
++                result = OpenAIResponsesTextGenerationService(
++                    RecordingResponsesClient(response_payload),
++                    store,
++                    model="gpt-test",
++                ).generate(request)
++
++                self.assertIsNone(result.full_text_output.download_url)
++                self.assertTrue(result.full_text_output.uri.startswith("local://assets/"))
++                self.assertIn(b"Short caption", store.get_bytes(result.full_text_output.asset_id))
++
+ class ProductionConfigurationFailureTests(unittest.TestCase):
+     def test_missing_openai_key_fails_closed_without_token_leakage(self) -> None:
+         settings = RuntimeSettings.from_env(
+@@ -764,6 +829,15 @@ class RecordingBlob:
+         self.data = file_obj.read()
+ 
+ 
++class NonBrowserDownloadAssetStore(LocalAssetStore):
++    def download_url(self, uri: str) -> str:
++        return "gs://private-bucket/grand-wizard/job-raw-gameplay-full-text"
++
++
++class FailingDownloadUrlAssetStore(LocalAssetStore):
++    def download_url(self, uri: str) -> str:
++        raise RuntimeError("token service unavailable")
++
+ class StaticMediaSourceLoader:
+     def __init__(self, local_path: str) -> None:
+         self.local_path = local_path
+diff --git a/web/app.js b/web/app.js
+index 53c0bcf..387d0ce 100644
+--- a/web/app.js
++++ b/web/app.js
+@@ -390,6 +390,7 @@
+       renderClips(clips, highlights),
+       "</article>",
+       "<article class=\"result-card result-card--wide\"><h3>Transcript and summary</h3>",
++      renderFullTextDownload(fullText, job),
+       "<p>" + escapeHtml(fullText.summary || "No summary returned.") + "</p>",
+       "<div class=\"transcript-box\">" + escapeHtml(fullText.transcript_text || "No transcript returned.") + "</div>",
+       "</article>",
+@@ -414,6 +415,25 @@
+       "</article>";
+   }
+ 
++  function renderFullTextDownload(fullText, job) {
++    var downloadUrl = fullText && fullText.download_url;
++    if (isBrowserReadableUrl(downloadUrl)) {
++      var safeUrl = String(downloadUrl).trim();
++      return "<a class=\"download-link\" href=\"" + escapeHtml(safeUrl) + "\" download=\"" + escapeHtml(transcriptMetadataFilename(job)) + "\" target=\"_blank\" rel=\"noopener\">Download transcript/metadata</a>";
++    }
++    return "<span class=\"download-link download-link--disabled\">Transcript/metadata download unavailable</span>";
++  }
++
++  function isBrowserReadableUrl(value) {
++    return typeof value === "string" && /^(https?:|file:|local:)/.test(value.trim());
++  }
++
++  function transcriptMetadataFilename(job) {
++    var rawJobId = String((job && job.job_id) || "grand-wizard");
++    var safeJobId = rawJobId.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "grand-wizard";
++    return safeJobId + "-transcript-metadata.json";
++  }
++
+   function renderLibrary(target, payload, onSelect) {
+     var jobs = payload && Array.isArray(payload.jobs) ? payload.jobs : [];
+     target.className = jobs.length ? "library-list" : "library-empty";
+diff --git a/web/app.test.js b/web/app.test.js
+index 1a253c1..979d50a 100644
+--- a/web/app.test.js
++++ b/web/app.test.js
+@@ -273,7 +273,7 @@ async function testWorkflowContract() {
+         },
+         delivery: {
+           clip_assets: [{ filename: "opening-hook.mp4", download_url: "https://storage.example/opening-hook.mp4?token=abc", byte_size: 1000, video_codec: "h264", audio_codec: "aac", source_range: { start_ms: 1000, end_ms: 9000 } }],
+-          full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 },
++          full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: "https://storage.example/full-text.json?token=full" },
+           highlight_text_outputs: [{ highlight_id: "highlight-1", by_platform: { tiktok: { platform_id: "tiktok", headline: "Opening hook", caption: "Post this hook", tags: ["#clip"] } } }]
+         },
+         source_video: { filename: "match-film.mov", content_type: "video/quicktime", download_url: "https://storage.example/source.mov?token=source", unavailable_reason: null }
+@@ -570,7 +570,7 @@ async function testUiDeliveredWorkflowRendering() {
+       resultCalls += 1;
+       return response(200, {
+         job: { job_id: "job-ui-delivered", owner_id: "owner-browser", state: "delivered", source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" }, highlights: [] },
+-        delivery: { clip_assets: [], full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 }, highlight_text_outputs: [] },
++        delivery: { clip_assets: [], full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: "https://storage.example/full-text.json?token=ui" }, highlight_text_outputs: [] },
+         source_video: null
+       });
+     }
+@@ -606,7 +606,7 @@ async function testRenderDownloadLinks() {
+     },
+     delivery: {
+       clip_assets: [{ filename: "opening-hook.mp4", download_url: "https://storage.example/opening-hook.mp4?token=abc", byte_size: 1000, video_codec: "h264", audio_codec: "aac", source_range: { start_ms: 1000, end_ms: 9000 } }],
+-      full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1 },
++      full_text_output: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: "https://storage.example/full-text.json?token=a&owner=owner-browser" },
+       highlight_text_outputs: []
+     },
+     source_video: { filename: "match-film.mov", content_type: "video/quicktime", download_url: "https://storage.example/source.mov?token=source", unavailable_reason: null }
+@@ -618,6 +618,47 @@ async function testRenderDownloadLinks() {
+   assert.match(target.innerHTML, />clips_ready</);
+   assert.match(target.innerHTML, />Open source video<\/a>/);
+   assert.match(target.innerHTML, /href="https:\/\/storage\.example\/source\.mov\?token=source"/);
++  assert.match(target.innerHTML, /href="https:\/\/storage\.example\/full-text\.json\?token=a&amp;owner=owner-browser"/);
++  assert.match(target.innerHTML, /download="job-123-transcript-metadata\.json"/);
++  assert.match(target.innerHTML, />Download transcript\/metadata<\/a>/);
++  assert.match(target.innerHTML, /Tight summary/);
++  assert.match(target.innerHTML, /Full transcript/);
++}
++
++async function testRenderUnavailableFullTextDownload() {
++  const unavailableCases = [
++    { label: "null", artifact: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: null } },
++    { label: "blank", artifact: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, download_url: "   " } },
++    { label: "internal", artifact: { transcript_text: "Full transcript", summary: "Tight summary", segment_count: 1, uri: "gs://private-bucket/full-text.json", download_url: "gs://private-bucket/full-text.json" } }
++  ];
++  unavailableCases.forEach((testCase) => {
++    const target = {
++      className: "",
++      innerHTML: "",
++      querySelectorAll: () => []
++    };
++    app.renderResults(target, {
++      job: {
++        job_id: "job-123",
++        state: "delivered",
++        source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
++        highlights: []
++      },
++      delivery: {
++        clip_assets: [],
++        full_text_output: testCase.artifact,
++        highlight_text_outputs: []
++      },
++      source_video: null
++    });
++
++    assert.match(target.innerHTML, /Transcript\/metadata download unavailable/);
++    assert.match(target.innerHTML, /Tight summary/);
++    assert.match(target.innerHTML, /Full transcript/);
++    assert.doesNotMatch(target.innerHTML, /Download transcript\/metadata<\/a>/);
++    assert.doesNotMatch(target.innerHTML, /href=/);
++    assert.doesNotMatch(target.innerHTML, /gs:\/\/private-bucket/);
++  });
+ }
+ 
+ async function testLibraryFetchRenderAndUnavailableSource() {
+@@ -773,6 +814,7 @@ async function main() {
+   await testUiDeliveredWorkflowRendering();
+   await testRenderDownloadLinks();
+   await testLibraryFetchRenderAndUnavailableSource();
++  await testRenderUnavailableFullTextDownload();
+   await testSafeErrorStages();
+   console.log("web console contract smoke passed");
+ }
