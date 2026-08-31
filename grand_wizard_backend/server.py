@@ -49,6 +49,23 @@ def make_handler(
                 )
             )
 
+        def do_PUT(self) -> None:
+            body = self.rfile.read(_content_length(self.headers))
+            self._write_response(
+                route(
+                    "PUT",
+                    self.path,
+                    make_pipeline,
+                    self.headers,
+                    runtime_settings,
+                    body=body,
+                    upload_session_factory=make_upload_session,
+                )
+            )
+
+        def do_DELETE(self) -> None:
+            self._write_response(route("DELETE", self.path, make_pipeline, self.headers, runtime_settings))
+
         def do_OPTIONS(self) -> None:
             self._write_response(route("OPTIONS", self.path, make_pipeline, self.headers, runtime_settings))
 

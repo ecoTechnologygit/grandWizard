@@ -6,6 +6,8 @@ Selected caption templates produce `by_caption_template` outputs beside the exis
 
 The website Settings area uses the backend caption-template API as source of truth. Local storage remains limited to backend URL, owner token, and owner id; prompts are not stored browser-only. Job creation and advancement send only selected `caption_template_ids`, preserving future iPhone/home-network client compatibility.
 
+The local development HTTP server now explicitly implements `PUT` and `DELETE` handlers and forwards them through the same shared `route()` owner-auth path as `GET`/`POST`. This keeps the static website's Settings edit/delete calls valid when pointed at `make dev` without adding a second routing convention.
+
 Rejected alternatives:
 - Browser-local templates: rejected because templates must survive browser changes and be shared across owner clients.
 - Sending raw prompt bodies in job payloads: rejected because it bypasses owner-gated backend resolution and prompt bounds.

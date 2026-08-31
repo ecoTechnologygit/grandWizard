@@ -1115,6 +1115,94 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertEqual(json.loads(state.body), delivered)
         self.assertEqual(json.loads(state.body)["source"]["filename"], "firebase-path.mp4")
 
+    def test_local_http_server_supports_caption_template_put_and_delete(self) -> None:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(pipeline_factory=self.pipeline_factory, settings=self.settings))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            def request(
+                method: str,
+                path: str,
+                payload: dict[str, object] | None = None,
+                headers: dict[str, str] | None = None,
+            ) -> tuple[int, dict[str, object]]:
+                request_headers = dict(AUTH_HEADERS if headers is None else headers)
+                body = None
+                if payload is not None:
+                    body = json.dumps(payload)
+                    request_headers["Content-Type"] = "application/json"
+                connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+                connection.request(method, path, body=body, headers=request_headers)
+                response = connection.getresponse()
+                response_payload = json.loads(response.read())
+                connection.close()
+                return response.status, response_payload
+
+            create_status, created = request(
+                "POST",
+                "/caption-templates",
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": "Local server hook",
+                    "platform_label": "TikTok",
+                    "display_label": "Hook caption",
+                    "caption_style_prompt": "Write one local-server caption with a sharp hook.",
+                },
+            )
+            template_id = str(created["template_id"])
+
+            unauthenticated_update_status, unauthenticated_update = request(
+                "PUT",
+                f"/caption-templates/{template_id}",
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": "Should not update",
+                    "platform_label": "TikTok",
+                    "display_label": "Unauthorized caption",
+                    "caption_style_prompt": "This must be rejected before template mutation.",
+                },
+                headers={},
+            )
+            update_status, updated = request(
+                "PUT",
+                f"/caption-templates/{template_id}",
+                {
+                    "owner_id": "owner-browser",
+                    "display_name": "Local server explainer",
+                    "platform_label": "LinkedIn clip",
+                    "display_label": "Explainer caption",
+                    "caption_style_prompt": "Write one local-server caption focused on the lesson.",
+                },
+            )
+            unauthenticated_delete_status, unauthenticated_delete = request(
+                "DELETE",
+                f"/caption-templates/{template_id}",
+                headers={},
+            )
+            delete_status, deleted = request("DELETE", f"/caption-templates/{template_id}")
+            list_status, relisted = request("GET", "/caption-templates?owner_id=owner-browser")
+
+            self.assertEqual(create_status, 201)
+            assert_uuid4(self, template_id)
+            self.assertEqual(created["owner_id"], "owner-browser")
+            self.assertEqual(unauthenticated_update_status, 401)
+            self.assertEqual(unauthenticated_update, {"error": "owner authentication required"})
+            self.assertEqual(update_status, 200)
+            self.assertEqual(updated["template_id"], template_id)
+            self.assertEqual(updated["created_at"], created["created_at"])
+            self.assertEqual(updated["display_name"], "Local server explainer")
+            self.assertEqual(updated["platform_label"], "LinkedIn clip")
+            self.assertEqual(updated["caption_style_prompt"], "Write one local-server caption focused on the lesson.")
+            self.assertEqual(unauthenticated_delete_status, 401)
+            self.assertEqual(unauthenticated_delete, {"error": "owner authentication required"})
+            self.assertEqual(delete_status, 200)
+            self.assertEqual(deleted, {"deleted": True})
+            self.assertEqual(list_status, 200)
+            self.assertEqual(relisted["templates"], [])
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_local_http_server_keeps_job_store_across_create_get_delivery_requests(self) -> None:
         server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(settings=self.settings))
         thread = Thread(target=server.serve_forever, daemon=True)

@@ -25,3 +25,13 @@
 ## Focused test plan
 - Run targeted Python tests in `tests/test_http_api.py` and `tests/test_foundation.py` for new/changed template and caption-generation behavior only.
 - Run `node web/app.test.js` for dependency-free website contract tests.
+
+## Rework approach
+- Add local HTTP server verb handlers for `PUT` and `DELETE` that use the same authenticated `route()` path and body/header plumbing as existing `GET`/`POST`.
+- Add a focused local-server regression in `tests/test_http_api.py` that exercises caption-template create/update/delete through `HTTPConnection`, proving the website's `PUT`/`DELETE` calls are reachable when pointed at `grand_wizard_backend.server`.
+- Keep the original caption-template storage, selection, delivery, and default no-template contracts unchanged.
+
+## Rework focused test plan
+- Run the new local-server caption-template test directly.
+- Re-run the focused caption-template CRUD/owner isolation and selected-template job/delivery tests touched by T20.
+- Re-run the dependency-free website contract tests to verify Settings CRUD/select behavior remains intact.
