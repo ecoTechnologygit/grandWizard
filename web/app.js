@@ -95,7 +95,7 @@
 
   function buildJobPayload(input) {
     assertVideoFile(input.file);
-    return {
+    var payload = {
       owner_id: sanitizeText(input.ownerId),
       source_uri: sanitizeText(input.session && input.session.source_uri),
       filename: sanitizeText((input.session && input.session.filename) || input.file.name),
@@ -103,6 +103,11 @@
       content_type: contentTypeFor(input.file, (input.session && input.session.content_type) || input.contentType),
       platform_ids: Array.isArray(input.platformIds) ? input.platformIds.slice() : []
     };
+    var uploadSessionId = sanitizeText(input.session && input.session.upload_session_id);
+    if (uploadSessionId) {
+      payload.upload_session_id = uploadSessionId;
+    }
+    return payload;
   }
 
   function authHeaders(token) {

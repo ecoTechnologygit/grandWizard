@@ -22,8 +22,10 @@ from .adapters import (
     OpenAIResponsesTextGenerationService,
     OpenAIWhisperTranscriptionService,
     audio_batch_file_loader,
+    safe_filename,
 )
 from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
+from .identifiers import OpaqueIdGenerator, generated_id
 from .platforms import PlatformRegistry, default_platform_registry
 from .ports import (
     AssetStore,
@@ -54,6 +56,7 @@ class PipelineComponents:
     text_generator: TextGenerationService
     delivery: DeliveryService
     platform_registry: PlatformRegistry
+    id_generator: OpaqueIdGenerator | None = None
 
 
 class RuntimeConfigurationError(RuntimeError):
@@ -187,29 +190,38 @@ class ClipPipeline:
             clips = tuple(executor.map(render_original_clip, job.highlights))
         return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=clips)
 
-    @staticmethod
-    def _new_job(request: ClipJobCreateRequest) -> ClipJob:
-        source_id = MediaSourceId(_slug(f"{request.owner_id}-{request.filename}"))
+    def _new_job(self, request: ClipJobCreateRequest) -> ClipJob:
+        source_id = MediaSourceId(
+            request.upload_session_id.strip()
+            if request.upload_session_id is not None
+            else generated_id(self._components.id_generator, "source_id")
+        )
         source = MediaSource(
             source_id=source_id,
             original_uri=request.source_uri,
-            filename=request.filename,
+            filename=safe_filename(request.filename),
             duration_ms=request.duration_ms,
             content_type=request.content_type,
         )
-        return ClipJob(job_id=ClipJobId(f"job-{source_id.value}"), owner_id=request.owner_id, source=source)
+        job_id = ClipJobId(generated_id(self._components.id_generator, "job_id"))
+        return ClipJob(job_id=job_id, owner_id=request.owner_id, source=source)
 
 
 def build_pipeline(components: PipelineComponents) -> ClipPipeline:
     return ClipPipeline(components)
 
 
-def build_local_pipeline(platform_registry: PlatformRegistry | None = None) -> ClipPipeline:
+def build_local_pipeline(
+    platform_registry: PlatformRegistry | None = None,
+    *,
+    id_generator: OpaqueIdGenerator | None = None,
+) -> ClipPipeline:
     asset_store = LocalAssetStore()
     return _build_deterministic_pipeline(
         job_store=LocalJobStateStore(),
         asset_store=asset_store,
         platform_registry=platform_registry,
+        id_generator=id_generator,
     )
 
 
@@ -222,10 +234,11 @@ def build_runtime_pipeline(
     ffmpeg_runner: Callable[[tuple[str, ...]], None] | None = None,
     ffmpeg_executable: str | None = None,
     platform_registry: PlatformRegistry | None = None,
+    id_generator: OpaqueIdGenerator | None = None,
 ) -> ClipPipeline:
     runtime_settings = settings or RuntimeSettings.from_env()
     if runtime_settings.grand_wizard_env == "local":
-        return build_local_pipeline(platform_registry=platform_registry)
+        return build_local_pipeline(platform_registry=platform_registry, id_generator=id_generator)
 
     _validate_production_job_settings(runtime_settings)
     if firestore_client is None or storage_bucket is None:
@@ -262,6 +275,7 @@ def build_runtime_pipeline(
             ),
             delivery=LocalDeliveryService(),
             platform_registry=platform_registry or default_platform_registry(),
+            id_generator=id_generator,
         )
     )
 
@@ -272,10 +286,11 @@ def runtime_pipeline_factory(
     firestore_client_factory: Callable[[], object] | None = None,
     storage_bucket_factory: Callable[[str], object] | None = None,
     platform_registry: PlatformRegistry | None = None,
+    id_generator: OpaqueIdGenerator | None = None,
 ) -> Callable[[], ClipPipeline]:
     runtime_settings = settings or RuntimeSettings.from_env()
     if runtime_settings.grand_wizard_env == "local":
-        pipeline = build_local_pipeline(platform_registry=platform_registry)
+        pipeline = build_local_pipeline(platform_registry=platform_registry, id_generator=id_generator)
         return lambda: pipeline
 
     def make_pipeline() -> ClipPipeline:
@@ -294,6 +309,7 @@ def runtime_pipeline_factory(
             firestore_client=firestore_client,
             storage_bucket=storage_bucket,
             platform_registry=platform_registry,
+            id_generator=id_generator,
         )
 
     return make_pipeline
@@ -302,25 +318,27 @@ def build_upload_session_creator(
     settings: RuntimeSettings | None = None,
     *,
     storage_bucket: object | None = None,
+    id_generator: OpaqueIdGenerator | None = None,
 ) -> RawVideoUploadSessionCreator:
     runtime_settings = settings or RuntimeSettings.from_env()
     if runtime_settings.grand_wizard_env == "local":
-        return LocalRawVideoUploadSessionCreator()
+        return LocalRawVideoUploadSessionCreator(id_generator)
 
     _validate_production_base_settings(runtime_settings)
     if storage_bucket is None:
         raise RuntimeConfigurationError("Firebase Storage bucket is required for upload sessions in production")
-    return FirebaseRawVideoUploadSessionCreator(storage_bucket)
+    return FirebaseRawVideoUploadSessionCreator(storage_bucket, id_generator)
 
 
 def upload_session_creator_factory(
     settings: RuntimeSettings | None = None,
     *,
     storage_bucket_factory: Callable[[str], object] | None = None,
+    id_generator: OpaqueIdGenerator | None = None,
 ) -> Callable[[], RawVideoUploadSessionCreator]:
     runtime_settings = settings or RuntimeSettings.from_env()
     if runtime_settings.grand_wizard_env == "local":
-        creator = LocalRawVideoUploadSessionCreator()
+        creator = LocalRawVideoUploadSessionCreator(id_generator)
         return lambda: creator
 
     def make_creator() -> RawVideoUploadSessionCreator:
@@ -333,7 +351,7 @@ def upload_session_creator_factory(
             )
         except Exception as exc:
             raise RuntimeConfigurationError(_FIREBASE_CLIENT_CONSTRUCTION_ERROR) from exc
-        return build_upload_session_creator(runtime_settings, storage_bucket=storage_bucket)
+        return build_upload_session_creator(runtime_settings, storage_bucket=storage_bucket, id_generator=id_generator)
 
     return make_creator
 
@@ -388,6 +406,7 @@ def _build_deterministic_pipeline(
     job_store: JobStateStore,
     asset_store: AssetStore,
     platform_registry: PlatformRegistry | None,
+    id_generator: OpaqueIdGenerator | None,
 ) -> ClipPipeline:
     return build_pipeline(
         PipelineComponents(
@@ -399,18 +418,6 @@ def _build_deterministic_pipeline(
             text_generator=DeterministicTextGenerationService(),
             delivery=LocalDeliveryService(),
             platform_registry=platform_registry or default_platform_registry(),
+            id_generator=id_generator,
         )
     )
-
-
-def _slug(value: str) -> str:
-    cleaned = []
-    previous_dash = False
-    for char in value.lower():
-        if char.isalnum():
-            cleaned.append(char)
-            previous_dash = False
-        elif not previous_dash:
-            cleaned.append("-")
-            previous_dash = True
-    return "".join(cleaned).strip("-") or "media-source"

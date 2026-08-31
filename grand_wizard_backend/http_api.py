@@ -346,6 +346,7 @@ def _create_request_from_payload(payload: Mapping[str, object]) -> ClipJobCreate
         content_type=_required_text(payload, "content_type"),
         platform_ids=_platform_ids(payload.get("platform_ids", ())),
         platform_config_selection=_optional_text(payload, "platform_config_selection"),
+        upload_session_id=_optional_text(payload, "upload_session_id"),
     )
 
 def _upload_request_from_payload(

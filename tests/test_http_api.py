@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from uuid import UUID
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from threading import Thread
@@ -15,6 +16,7 @@ from grand_wizard_backend.pipeline import (
     runtime_pipeline_factory,
     upload_session_creator_factory,
 )
+from grand_wizard_backend.serialization import decode_clip_job, to_primitive
 from grand_wizard_backend.settings import RuntimeSettings
 from grand_wizard_backend.server import make_handler
 
@@ -49,6 +51,21 @@ def upload_payload(**overrides: object) -> dict[str, object]:
     }
     payload.update(overrides)
     return payload
+
+
+def id_sequence(*values: str):
+    iterator = iter(values)
+
+    def next_id() -> str:
+        return next(iterator)
+
+    return next_id
+
+
+def assert_uuid4(test_case: unittest.TestCase, value: str) -> None:
+    parsed = UUID(value)
+    test_case.assertEqual(parsed.version, 4)
+    test_case.assertEqual(str(parsed), value)
 
 
 class JobHttpApiTests(unittest.TestCase):
@@ -97,6 +114,9 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertEqual(created["state"], ClipJobState.CREATED.value)
 
         job_id = created["job_id"]
+        assert_uuid4(self, job_id)
+        assert_uuid4(self, created["source"]["source_id"])
+        self.assertNotEqual(created["source"]["source_id"], "owner-browser-raw-gameplay-mp4")
         delivered = self.advance_to_delivered(job_id)
         platform_text = delivered["highlight_text_outputs"][0]["by_platform"]
         self.assertEqual(tuple(platform_text.keys()), ("tiktok",))
@@ -340,57 +360,222 @@ class JobHttpApiTests(unittest.TestCase):
         self.assertEqual(result["delivery"]["full_text_output"], delivered["delivery"]["full_text_output"])
         self.assertEqual(result["delivery"]["highlight_text_outputs"], delivered["delivery"]["highlight_text_outputs"])
 
-    def test_create_upload_session_returns_local_instructions_and_job_source_uri(self) -> None:
-        upload = route(
+    def test_upload_sessions_use_generated_ids_and_jobs_carry_source_ids(self) -> None:
+        upload_factory = upload_session_creator_factory(
+            self.settings,
+            id_generator=id_sequence("upload-session-001", "upload-session-002"),
+        )
+        first_upload = route(
             "POST",
             "/uploads",
             self.pipeline_factory,
             AUTH_HEADERS,
             self.settings,
             body=json.dumps(upload_payload(filename="../raw gameplay.mov", content_type="video/quicktime")),
+            upload_session_factory=upload_factory,
         )
-
-        self.assertEqual(upload.status.value, 201)
-        session = json.loads(upload.body)
-        self.assertEqual(session["owner_id"], "owner-browser")
-        self.assertEqual(session["filename"], "../raw gameplay.mov")
-        self.assertEqual(session["content_type"], "video/quicktime")
-        self.assertEqual(session["byte_size"], 524_288_000)
-        self.assertEqual(session["duration_ms"], 90_000)
-        self.assertTrue(session["source_uri"].startswith("local://uploads/owner-browser/"))
-        self.assertTrue(session["source_uri"].endswith("/raw-gameplay.mov"))
-        self.assertNotIn("..", session["source_uri"])
-        self.assertEqual(
-            session["upload"],
-            {
-                "headers": {"Content-Type": "video/quicktime"},
-                "method": "PUT",
-                "mode": "local-direct",
-                "storage_path": session["source_uri"].removeprefix("local://"),
-                "url": session["source_uri"],
-            },
-        )
-
-        create = route(
+        second_upload = route(
             "POST",
-            "/jobs",
+            "/uploads",
             self.pipeline_factory,
             AUTH_HEADERS,
             self.settings,
-            body=json.dumps(
-                create_payload(
-                    source_uri=session["source_uri"],
-                    filename=session["filename"],
-                    duration_ms=session["duration_ms"],
-                    content_type=session["content_type"],
-                )
-            ),
+            body=json.dumps(upload_payload(filename="../raw gameplay.mov", content_type="video/quicktime")),
+            upload_session_factory=upload_factory,
         )
-        created = json.loads(create.body)
 
-        self.assertEqual(create.status.value, 201)
-        self.assertEqual(created["source"]["original_uri"], session["source_uri"])
-        self.assertEqual(created["source"]["content_type"], "video/quicktime")
+        self.assertEqual(first_upload.status.value, 201)
+        self.assertEqual(second_upload.status.value, 201)
+        first_session = json.loads(first_upload.body)
+        second_session = json.loads(second_upload.body)
+        self.assertEqual(first_session["upload_session_id"], "upload-session-001")
+        self.assertEqual(second_session["upload_session_id"], "upload-session-002")
+        self.assertNotEqual(first_session["upload_session_id"], second_session["upload_session_id"])
+        self.assertEqual(first_session["filename"], "raw-gameplay.mov")
+        self.assertEqual(second_session["filename"], "raw-gameplay.mov")
+        self.assertEqual(first_session["content_type"], "video/quicktime")
+        self.assertEqual(first_session["byte_size"], 524_288_000)
+        self.assertEqual(first_session["duration_ms"], 90_000)
+        self.assertEqual(first_session["upload"]["storage_path"], "uploads/owner-browser/upload-session-001/raw-gameplay.mov")
+        self.assertEqual(second_session["upload"]["storage_path"], "uploads/owner-browser/upload-session-002/raw-gameplay.mov")
+        self.assertEqual(first_session["source_uri"], f"local://{first_session['upload']['storage_path']}")
+        self.assertEqual(second_session["source_uri"], f"local://{second_session['upload']['storage_path']}")
+        self.assertEqual(first_session["upload"]["url"], first_session["source_uri"])
+        self.assertEqual(second_session["upload"]["url"], second_session["source_uri"])
+        self.assertNotIn("..", first_session["source_uri"])
+        self.assertNotIn("..", second_session["source_uri"])
+
+        pipeline = build_local_pipeline(id_generator=id_sequence("job-opaque-001", "job-opaque-002"))
+        pipeline_factory = lambda: pipeline
+        create_responses = []
+        for session in (first_session, second_session):
+            create_responses.append(
+                route(
+                    "POST",
+                    "/jobs",
+                    pipeline_factory,
+                    AUTH_HEADERS,
+                    self.settings,
+                    body=json.dumps(
+                        create_payload(
+                            source_uri=session["source_uri"],
+                            upload_session_id=session["upload_session_id"],
+                            filename=session["filename"],
+                            duration_ms=session["duration_ms"],
+                            content_type=session["content_type"],
+                        )
+                    ),
+                )
+            )
+
+        first_job = json.loads(create_responses[0].body)
+        second_job = json.loads(create_responses[1].body)
+        self.assertEqual(create_responses[0].status.value, 201)
+        self.assertEqual(create_responses[1].status.value, 201)
+        self.assertEqual(first_job["job_id"], "job-opaque-001")
+        self.assertEqual(second_job["job_id"], "job-opaque-002")
+        self.assertNotEqual(first_job["job_id"], second_job["job_id"])
+        self.assertEqual(first_job["source"]["source_id"], "upload-session-001")
+        self.assertEqual(second_job["source"]["source_id"], "upload-session-002")
+        self.assertEqual(first_job["source"]["filename"], "raw-gameplay.mov")
+        self.assertEqual(second_job["source"]["filename"], "raw-gameplay.mov")
+
+        delivered = []
+        for created in (first_job, second_job):
+            job = pipeline.job_store.get(ClipJobId(created["job_id"]))
+            while job.state is not ClipJobState.DELIVERED:
+                job = pipeline.advance(job.job_id, platform_ids=(PlatformId("tiktok"),))
+            delivered.append(to_primitive(job))
+
+        self.assertEqual(pipeline.job_store.get(ClipJobId("job-opaque-001")).source.source_id.value, "upload-session-001")
+        self.assertEqual(pipeline.job_store.get(ClipJobId("job-opaque-002")).source.source_id.value, "upload-session-002")
+        self.assertEqual({job["job_id"] for job in delivered}, {"job-opaque-001", "job-opaque-002"})
+        first_assets = {
+            delivered[0]["audio_batches"][0]["asset_id"],
+            delivered[0]["rendered_clips"][0]["asset_id"],
+            delivered[0]["full_text_output"]["asset_id"],
+        }
+        second_assets = {
+            delivered[1]["audio_batches"][0]["asset_id"],
+            delivered[1]["rendered_clips"][0]["asset_id"],
+            delivered[1]["full_text_output"]["asset_id"],
+        }
+        self.assertTrue(all(asset_id.startswith("job-opaque-001") for asset_id in first_assets))
+        self.assertTrue(all(asset_id.startswith("job-opaque-002") for asset_id in second_assets))
+        self.assertTrue(first_assets.isdisjoint(second_assets))
+        self.assertTrue(delivered[0]["audio_batches"][0]["uri"].endswith("/job-opaque-001-audio-00"))
+        self.assertTrue(delivered[1]["audio_batches"][0]["uri"].endswith("/job-opaque-002-audio-00"))
+        self.assertEqual(delivered[0]["full_text_output"]["uri"], "local://jobs/job-opaque-001/full-text.json")
+        self.assertEqual(delivered[1]["full_text_output"]["uri"], "local://jobs/job-opaque-002/full-text.json")
+        self.assertEqual(delivered[0]["rendered_clips"][0]["filename"], "raw-gameplay-highlight-01.mp4")
+        self.assertEqual(delivered[1]["rendered_clips"][0]["filename"], "raw-gameplay-highlight-01.mp4")
+        round_tripped = [to_primitive(decode_clip_job(job)) for job in delivered]
+        self.assertEqual([job["job_id"] for job in round_tripped], ["job-opaque-001", "job-opaque-002"])
+        self.assertEqual([job["source"]["source_id"] for job in round_tripped], ["upload-session-001", "upload-session-002"])
+        self.assertEqual(
+            [job["delivery"]["full_text_output"]["asset_id"] for job in round_tripped],
+            ["job-opaque-001-full-text", "job-opaque-002-full-text"],
+        )
+
+    def test_default_upload_session_ids_are_uuid4(self) -> None:
+        response = route(
+            "POST",
+            "/uploads",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(upload_payload()),
+        )
+
+        self.assertEqual(response.status.value, 201)
+        session = json.loads(response.body)
+        assert_uuid4(self, session["upload_session_id"])
+        self.assertIn(f"/{session['upload_session_id']}/", session["source_uri"])
+
+    def test_direct_job_create_without_upload_session_mints_fresh_source_id(self) -> None:
+        pipeline = build_local_pipeline(
+            id_generator=id_sequence("direct-source-001", "direct-job-001", "direct-source-002", "direct-job-002")
+        )
+        pipeline_factory = lambda: pipeline
+        first = route(
+            "POST",
+            "/jobs",
+            pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(filename="same name.mp4")),
+        )
+        second = route(
+            "POST",
+            "/jobs",
+            pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+            body=json.dumps(create_payload(filename="same name.mp4")),
+        )
+
+        self.assertEqual(first.status.value, 201)
+        self.assertEqual(second.status.value, 201)
+        first_job = json.loads(first.body)
+        second_job = json.loads(second.body)
+        self.assertEqual(first_job["job_id"], "direct-job-001")
+        self.assertEqual(second_job["job_id"], "direct-job-002")
+        self.assertEqual(first_job["source"]["source_id"], "direct-source-001")
+        self.assertEqual(second_job["source"]["source_id"], "direct-source-002")
+        self.assertEqual(first_job["source"]["filename"], "same-name.mp4")
+        self.assertEqual(second_job["source"]["filename"], "same-name.mp4")
+        self.assertEqual(pipeline.job_store.get(ClipJobId("direct-job-001")).source.source_id.value, "direct-source-001")
+        self.assertEqual(pipeline.job_store.get(ClipJobId("direct-job-002")).source.source_id.value, "direct-source-002")
+
+    def test_legacy_serialized_slug_ids_and_display_name_remain_readable(self) -> None:
+        seeded = self.pipeline.run(
+            build_local_create_request(
+                filename="legacy-seed.mp4",
+                source_uri="local://uploads/owner-browser/legacy-seed.mp4",
+                platform_ids=["tiktok"],
+            )
+        )
+        legacy_payload = to_primitive(seeded)
+        legacy_payload["job_id"] = "job-owner-browser-legacy-final"
+        legacy_payload["owner_id"] = "owner-browser"
+        legacy_payload["source"]["source_id"] = "owner-browser-legacy-final"
+        legacy_payload["source"]["original_uri"] = "local://uploads/owner-browser/legacy/Legacy Final.mov"
+        legacy_payload["source"]["filename"] = "Legacy Final.mov"
+        legacy_payload["rendered_clips"][0]["filename"] = "Legacy Final-highlight-01.mp4"
+        legacy_payload["delivery"]["clip_assets"][0]["filename"] = "Legacy Final-highlight-01.mp4"
+        legacy_job = decode_clip_job(legacy_payload)
+        self.pipeline.job_store.save(legacy_job)
+
+        state = route(
+            "GET",
+            "/jobs/job-owner-browser-legacy-final",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+        )
+        library = route("GET", "/jobs?owner_id=owner-browser", self.pipeline_factory, AUTH_HEADERS, self.settings)
+        result = route(
+            "GET",
+            "/jobs/job-owner-browser-legacy-final/result?owner_id=owner-browser",
+            self.pipeline_factory,
+            AUTH_HEADERS,
+            self.settings,
+        )
+
+        self.assertEqual(state.status.value, 200)
+        self.assertEqual(result.status.value, 200)
+        state_payload = json.loads(state.body)
+        library_payload = json.loads(library.body)
+        result_payload = json.loads(result.body)
+        self.assertEqual(state_payload["job_id"], "job-owner-browser-legacy-final")
+        self.assertEqual(state_payload["source"]["source_id"], "owner-browser-legacy-final")
+        self.assertEqual(state_payload["source"]["filename"], "Legacy Final.mov")
+        self.assertEqual(library_payload["jobs"][0]["job_id"], "job-owner-browser-legacy-final")
+        self.assertEqual(library_payload["jobs"][0]["filename"], "Legacy Final.mov")
+        self.assertEqual(result_payload["job"]["source"]["filename"], "Legacy Final.mov")
+        self.assertEqual(result_payload["delivery"]["clip_assets"][0]["filename"], "Legacy Final-highlight-01.mp4")
+        self.assertEqual(result_payload["source_video"]["filename"], "Legacy Final.mov")
+        self.assertEqual(result_payload["source_video"]["download_url"], "local://uploads/owner-browser/legacy/Legacy Final.mov")
 
     def test_bad_json_and_validation_failures_return_safe_400_payloads(self) -> None:
         bad_json = route("POST", "/jobs", self.pipeline_factory, AUTH_HEADERS, self.settings, body="{")
@@ -773,9 +958,21 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
             }
         )
         bucket = RecordingBucket("grand-wizard-test.appspot.com")
-        upload_factory = upload_session_creator_factory(settings, storage_bucket_factory=lambda bucket_name: bucket)
+        upload_factory = upload_session_creator_factory(
+            settings,
+            storage_bucket_factory=lambda bucket_name: bucket,
+            id_generator=id_sequence("firebase-upload-001", "firebase-upload-002"),
+        )
 
         response = route(
+            "POST",
+            "/api/uploads",
+            headers={**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test"},
+            settings=settings,
+            body=json.dumps(upload_payload(filename="../../Final Match.MOV", content_type="video/quicktime")),
+            upload_session_factory=upload_factory,
+        )
+        second_response = route(
             "POST",
             "/api/uploads",
             headers={**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test"},
@@ -788,8 +985,9 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
         blob = bucket.blobs[storage_path]
 
         self.assertEqual(response.status.value, 201)
-        self.assertTrue(storage_path.startswith("uploads/owner-browser/"))
-        self.assertTrue(storage_path.endswith("/Final-Match.MOV"))
+        self.assertEqual(session["upload_session_id"], "firebase-upload-001")
+        self.assertEqual(session["filename"], "Final-Match.MOV")
+        self.assertEqual(storage_path, "uploads/owner-browser/firebase-upload-001/Final-Match.MOV")
         self.assertNotIn("..", storage_path)
         self.assertEqual(session["source_uri"], f"gs://grand-wizard-test.appspot.com/{storage_path}")
         self.assertEqual(session["upload"]["mode"], "firebase-resumable")
@@ -802,6 +1000,15 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
             [{"content_type": "video/quicktime", "size": 524_288_000, "origin": "https://console.grand-wizard.test"}],
         )
         self.assertEqual(blob.data, b"")
+        second_session = json.loads(second_response.body)
+        second_storage_path = second_session["upload"]["storage_path"]
+        self.assertEqual(second_response.status.value, 201)
+        self.assertEqual(second_session["upload_session_id"], "firebase-upload-002")
+        self.assertEqual(second_storage_path, "uploads/owner-browser/firebase-upload-002/Final-Match.MOV")
+        self.assertNotEqual(second_storage_path, storage_path)
+        self.assertNotEqual(second_session["source_uri"], session["source_uri"])
+        self.assertEqual(second_session["source_uri"], f"gs://grand-wizard-test.appspot.com/{second_storage_path}")
+        self.assertEqual(second_session["upload"]["url"], f"https://upload.test/{second_storage_path}")
 
     def test_production_upload_session_omits_origin_when_header_is_missing_or_malformed(self) -> None:
         settings = RuntimeSettings.from_env(
@@ -823,7 +1030,11 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
         for headers in header_cases:
             with self.subTest(origin=headers.get("Origin", "missing")):
                 bucket = RecordingBucket("grand-wizard-test.appspot.com")
-                upload_factory = upload_session_creator_factory(settings, storage_bucket_factory=lambda bucket_name: bucket)
+                upload_factory = upload_session_creator_factory(
+                    settings,
+                    storage_bucket_factory=lambda bucket_name: bucket,
+                    id_generator=id_sequence("firebase-origin-test"),
+                )
 
                 response = route(
                     "POST",

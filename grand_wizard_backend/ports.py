@@ -34,7 +34,7 @@ class ClipJobCreateRequest:
     content_type: str = "video/mp4"
     platform_ids: tuple[PlatformId, ...] = ()
     platform_config_selection: str | None = None
-
+    upload_session_id: str | None = None
     def __post_init__(self) -> None:
         if not self.owner_id.strip():
             raise ValueError("owner_id is required")
@@ -48,6 +48,8 @@ class ClipJobCreateRequest:
             raise ValueError("content_type is required")
         if self.platform_config_selection not in (None, "default"):
             raise ValueError("platform_config_selection must be default when provided")
+        if self.upload_session_id is not None and not self.upload_session_id.strip():
+            raise ValueError("upload_session_id cannot be blank when provided")
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +133,7 @@ class RawVideoUploadInstructions:
 
 @dataclass(frozen=True, slots=True)
 class RawVideoUploadSessionResponse:
+    upload_session_id: str
     owner_id: str
     filename: str
     content_type: str

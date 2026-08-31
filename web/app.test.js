@@ -42,10 +42,16 @@ async function testPayloadBuilders() {
     contentType: "video/mp4",
     durationMs: 90000,
     platformIds: ["tiktok", "youtube_shorts"],
-    session: { source_uri: "gs://bucket/raw/match-film.mov", filename: "stored.mov", content_type: "video/quicktime" }
+    session: {
+      upload_session_id: "upload-session-123",
+      source_uri: "gs://bucket/uploads/owner/upload-session-123/stored.mov",
+      filename: "stored.mov",
+      content_type: "video/quicktime"
+    }
   }), {
     owner_id: "owner-browser",
-    source_uri: "gs://bucket/raw/match-film.mov",
+    source_uri: "gs://bucket/uploads/owner/upload-session-123/stored.mov",
+    upload_session_id: "upload-session-123",
     filename: "stored.mov",
     duration_ms: 90000,
     content_type: "video/quicktime",
@@ -66,13 +72,14 @@ async function testWorkflowContract() {
         content_type: "video/quicktime",
         byte_size: file.size,
         duration_ms: 61000,
-        source_uri: "gs://grand-wizard-uploads/owner-browser/match-film.mov",
+        upload_session_id: "upload-session-abc",
+        source_uri: "gs://grand-wizard-uploads/uploads/owner-browser/upload-session-abc/match-film.mov",
         upload: {
           mode: "firebase-resumable",
           method: "PUT",
           url: "https://storage-upload.example/session-1",
           headers: { "Content-Type": "video/quicktime", "X-Goog-Upload-Command": "upload, finalize" },
-          storage_path: "raw/owner-browser/match-film.mov"
+          storage_path: "uploads/owner-browser/upload-session-abc/match-film.mov"
         }
       });
     }
@@ -157,7 +164,8 @@ async function testWorkflowContract() {
   const createJob = calls[2];
   assert.equal(createJob.url, "https://backend.example/jobs");
   const jobBody = JSON.parse(createJob.options.body);
-  assert.equal(jobBody.source_uri, "gs://grand-wizard-uploads/owner-browser/match-film.mov");
+  assert.equal(jobBody.source_uri, "gs://grand-wizard-uploads/uploads/owner-browser/upload-session-abc/match-film.mov");
+  assert.equal(jobBody.upload_session_id, "upload-session-abc");
   assert.deepEqual(jobBody.platform_ids, ["tiktok", "youtube_shorts"]);
 
   const firstAdvance = calls[3];

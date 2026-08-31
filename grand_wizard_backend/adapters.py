@@ -54,6 +54,7 @@ from .ports import (
     TranscriptionResult,
     UploadSessionConfigurationError,
 )
+from .identifiers import OpaqueIdGenerator, generated_id
 from .serialization import to_primitive
 
 
@@ -225,14 +226,19 @@ class FirebaseAssetStore:
         return raw_token.split(",", 1)[0].strip()
 
 class LocalRawVideoUploadSessionCreator:
-    """Deterministic upload-session adapter for local tests and development."""
+    """Direct-upload session adapter for local tests and development."""
+
+    def __init__(self, id_generator: OpaqueIdGenerator | None = None) -> None:
+        self._id_generator = id_generator
 
     def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
-        storage_path = raw_video_upload_path(request)
+        upload_session_id = generated_id(self._id_generator, "upload_session_id")
+        storage_path = raw_video_upload_path(request, upload_session_id)
         source_uri = f"local://{storage_path}"
         return RawVideoUploadSessionResponse(
+            upload_session_id=upload_session_id,
             owner_id=request.owner_id,
-            filename=request.filename,
+            filename=safe_filename(request.filename),
             content_type=request.content_type,
             byte_size=request.byte_size,
             duration_ms=request.duration_ms,
@@ -252,11 +258,13 @@ class FirebaseRawVideoUploadSessionCreator:
 
     _CONFIGURATION_ERROR = "Firebase Storage upload sessions could not be created from production configuration"
 
-    def __init__(self, storage_bucket: Any) -> None:
+    def __init__(self, storage_bucket: Any, id_generator: OpaqueIdGenerator | None = None) -> None:
         self._storage_bucket = storage_bucket
+        self._id_generator = id_generator
 
     def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
-        storage_path = raw_video_upload_path(request)
+        upload_session_id = generated_id(self._id_generator, "upload_session_id")
+        storage_path = raw_video_upload_path(request, upload_session_id)
         bucket_name = str(getattr(self._storage_bucket, "name", "")).strip()
         if not bucket_name:
             raise UploadSessionConfigurationError("Firebase Storage bucket name is required for upload sessions")
@@ -282,8 +290,9 @@ class FirebaseRawVideoUploadSessionCreator:
         except Exception as exc:
             raise UploadSessionConfigurationError(self._CONFIGURATION_ERROR) from exc
         return RawVideoUploadSessionResponse(
+            upload_session_id=upload_session_id,
             owner_id=request.owner_id,
-            filename=request.filename,
+            filename=safe_filename(request.filename),
             content_type=request.content_type,
             byte_size=request.byte_size,
             duration_ms=request.duration_ms,
@@ -298,19 +307,14 @@ class FirebaseRawVideoUploadSessionCreator:
         )
 
 
-def raw_video_upload_path(request: RawVideoUploadSessionRequest) -> str:
+def raw_video_upload_path(request: RawVideoUploadSessionRequest, upload_session_id: str) -> str:
     owner_segment = _safe_path_segment(request.owner_id, "owner")
-    filename = _safe_filename(request.filename)
-    size_token = request.byte_size if request.byte_size is not None else "unknown-size"
-    duration_token = request.duration_ms if request.duration_ms is not None else "unknown-duration"
-    session_segment = _safe_path_segment(
-        f"{request.owner_id}-{request.filename}-{size_token}-{duration_token}",
-        "raw-video",
-    )
+    filename = safe_filename(request.filename)
+    session_segment = _safe_generated_path_segment(upload_session_id)
     return f"uploads/{owner_segment}/{session_segment}/{filename}"
 
 
-def _safe_filename(filename: str) -> str:
+def safe_filename(filename: str) -> str:
     leaf = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
     if leaf in ("", ".", ".."):
         return "video-upload"
@@ -327,6 +331,10 @@ def _safe_filename(filename: str) -> str:
     return safe or "video-upload"
 
 
+def _safe_filename(filename: str) -> str:
+    return safe_filename(filename)
+
+
 def _safe_path_segment(value: str, fallback: str) -> str:
     cleaned = []
     previous_dash = False
@@ -338,6 +346,26 @@ def _safe_path_segment(value: str, fallback: str) -> str:
             cleaned.append("-")
             previous_dash = True
     return "".join(cleaned).strip("-_") or fallback
+
+
+def _safe_generated_path_segment(value: str) -> str:
+    cleaned = []
+    previous_dash = False
+    for char in value.strip():
+        if char.isalnum() or char in ("-", "_"):
+            cleaned.append(char)
+            previous_dash = False
+        elif not previous_dash:
+            cleaned.append("-")
+            previous_dash = True
+    return "".join(cleaned).strip("-_") or "upload-session"
+
+
+def _rendered_clip_filename(source_filename: str, highlight_id: HighlightId) -> str:
+    safe_source = safe_filename(source_filename)
+    stem = safe_source.rsplit(".", 1)[0] if "." in safe_source else safe_source
+    highlight_segment = _safe_path_segment(highlight_id.value, "highlight")
+    return f"{stem}-{highlight_segment}.mp4"
 
 
 class LocalMediaSourceLoader:
@@ -509,7 +537,7 @@ class FfmpegMediaProcessor:
             highlight_id=request.highlight.highlight_id,
             source_range=source_range,
             uri=uri,
-            filename=f"{request.job_id.value}-{request.highlight.highlight_id.value}.mp4",
+            filename=_rendered_clip_filename(request.source.filename, request.highlight.highlight_id),
             content_type="video/mp4",
             byte_size=output_path.stat().st_size,
             video_codec="source",
@@ -1179,7 +1207,7 @@ class DeterministicMediaProcessor:
             highlight_id=highlight.highlight_id,
             source_range=highlight.source_range,
             uri=uri,
-            filename=f"{request.job_id.value}-{highlight.highlight_id.value}.mp4",
+            filename=_rendered_clip_filename(request.source.filename, highlight.highlight_id),
             content_type="video/mp4",
             byte_size=max(1, highlight.source_range.duration_ms * 12),
             video_codec="source",
