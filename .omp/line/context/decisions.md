@@ -19,3 +19,4 @@ T12 — Advance and persist exactly one expensive pipeline boundary per call —
 T13 — Verify clip timing against source-relative decoded boundaries before upload — reset output PTS and duration checks alone cannot detect keyframe-snapped cuts.
 T15 — Store full-text sidecars through `AssetStore` and expose only nullable browser-readable `download_url`s — keeps internal URIs private while making transcript metadata downloadable.
 T18 — Reuse Firebase source materializations inside the source loader per pipeline instance — avoids duplicate media downloads without trusting temp files across invocations or owners.
+T16 — Keep the iOS client on the existing upload/job/result contract with bearer-only backend requests — direct storage auth stays entirely in the returned upload instructions.
