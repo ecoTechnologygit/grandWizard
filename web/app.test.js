@@ -39,6 +39,46 @@ async function boundedRejects(label, fn, validator) {
   }
 }
 
+function timelineStepsFromHtml() {
+  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  const listMatch = html.match(/<ol\b[^>]*\bid="run-steps"[^>]*>([\s\S]*?)<\/ol>/);
+  assert.notEqual(listMatch, null);
+  const steps = [];
+  const itemPattern = /<li\b([^>]*)\bdata-step="([^"]+)"([^>]*)>([\s\S]*?)<\/li>/g;
+  let match;
+  while ((match = itemPattern.exec(listMatch[1])) !== null) {
+    const attributes = (match[1] + " " + match[3]).trim();
+    steps.push({
+      step: match[2],
+      label: match[4].replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim(),
+      hidden: /\bhidden\b|aria-hidden="true"|display\s*:\s*none/i.test(attributes)
+    });
+  }
+  return steps;
+}
+
+function assertProgressTransition(progressEvents, step) {
+  const activeIndex = progressEvents.findIndex(([eventStep, state]) => eventStep === step && state === "active");
+  const doneIndex = progressEvents.findIndex(([eventStep, state]) => eventStep === step && state === "done");
+  assert.notEqual(activeIndex, -1, step + " should become active");
+  assert.notEqual(doneIndex, -1, step + " should complete");
+  assert.ok(activeIndex < doneIndex, step + " should become active before completion");
+}
+
+async function testTimelineMarkup() {
+  const steps = timelineStepsFromHtml();
+  assert.deepEqual(steps.map(({ step, label }) => ({ step, label })), [
+    { step: "upload-session", label: "Create upload session" },
+    { step: "direct-upload", label: "Direct Storage upload" },
+    { step: "job-create", label: "Create clip job" },
+    { step: "job-process", label: "Process clip job" },
+    { step: "delivery-fetch", label: "Fetch delivery manifest" }
+  ]);
+  const processingSteps = steps.filter(({ step }) => step === "job-process");
+  assert.equal(processingSteps.length, 1);
+  assert.equal(processingSteps[0].hidden, false);
+}
+
 function makeClassList() {
   const names = new Set();
   return {
@@ -176,6 +216,7 @@ async function testWorkflowContract() {
   const file = makeFile();
   let advanceCalls = 0;
   const progressEvents = [];
+  const timelineEvents = [];
   const fetchImpl = async (url, options) => {
     calls.push({ url, options });
     if (url.endsWith("/uploads")) {
@@ -210,15 +251,18 @@ async function testWorkflowContract() {
     }
     if (url.endsWith("/jobs/job-123/advance")) {
       advanceCalls += 1;
+      const state = advanceCalls === 1 ? "transcribed" : "delivered";
+      timelineEvents.push(["advance", state]);
       return response(200, {
         job_id: "job-123",
         owner_id: "owner-browser",
-        state: advanceCalls === 1 ? "transcribed" : "delivered",
+        state,
         source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
         highlights: [{ highlight_id: "highlight-1", title: "Opening hook", reason: "Strong first beat", source_range: { start_ms: 1000, end_ms: 9000 } }]
       });
     }
     if (url.endsWith("/jobs/job-123/result?owner_id=owner-browser")) {
+      timelineEvents.push(["result-fetch"]);
       return response(200, {
         job: {
           job_id: "job-123",
@@ -247,7 +291,10 @@ async function testWorkflowContract() {
     durationMs: 61000,
     platformIds: ["tiktok", "youtube_shorts"],
     fetchImpl,
-    progress: (step, state) => { progressEvents.push([step, state]); }
+    progress: (step, state) => {
+      progressEvents.push([step, state]);
+      timelineEvents.push(["progress", step, state]);
+    }
   });
 
   assert.equal(result.job.job_id, "job-123");
@@ -289,7 +336,29 @@ async function testWorkflowContract() {
   assert.equal(calls[4].url, "https://backend.example/jobs/job-123/advance");
   assert.equal(calls[5].url, "https://backend.example/jobs/job-123/result?owner_id=owner-browser");
   assert.equal(calls[5].options.method, "GET");
-  assert.deepEqual(progressEvents.filter(([step, state]) => step === "job-process" && state === "done"), [["job-process", "done"]]);
+  assertProgressTransition(progressEvents, "upload-session");
+  assertProgressTransition(progressEvents, "direct-upload");
+  assertProgressTransition(progressEvents, "job-create");
+  assertProgressTransition(progressEvents, "delivery-fetch");
+  const processActiveIndexes = timelineEvents
+    .map((event, index) => ({ event, index }))
+    .filter(({ event }) => event[0] === "progress" && event[1] === "job-process" && event[2] === "active")
+    .map(({ index }) => index);
+  const processDoneIndex = timelineEvents.findIndex((event) => event[0] === "progress" && event[1] === "job-process" && event[2] === "done");
+  const deliveredAdvanceIndex = timelineEvents.findIndex((event) => event[0] === "advance" && event[1] === "delivered");
+  const deliveryActiveIndex = timelineEvents.findIndex((event) => event[0] === "progress" && event[1] === "delivery-fetch" && event[2] === "active");
+  const resultFetchIndex = timelineEvents.findIndex((event) => event[0] === "result-fetch");
+  assert.deepEqual(progressEvents.filter(([step, state]) => step === "job-process"), [
+    ["job-process", "active"],
+    ["job-process", "active"],
+    ["job-process", "done"]
+  ]);
+  assert.equal(progressEvents.filter(([step, state]) => step === "job-process" && state === "done").length, 1);
+  assert.ok(processActiveIndexes.length >= 1);
+  assert.ok(processActiveIndexes[0] < processDoneIndex);
+  assert.ok(deliveredAdvanceIndex < processDoneIndex);
+  assert.ok(processDoneIndex < deliveryActiveIndex);
+  assert.ok(deliveryActiveIndex < resultFetchIndex);
   assert.deepEqual(progressEvents.filter(([step, state]) => step === "delivery-fetch" && state === "done"), [["delivery-fetch", "done"]]);
 }
 
@@ -428,8 +497,8 @@ async function testBlankFailureReasonUsesGenericMessage() {
 }
 
 async function testUiProcessingFailureRendering() {
-  const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
-  assert.match(html, /data-step="job-create"[\s\S]*data-step="job-process"[\s\S]*data-step="delivery-fetch"/);
+  let advanceCalls = 0;
+  let resultCalls = 0;
   const fetchImpl = async (url) => {
     if (url.endsWith("/uploads")) {
       return response(201, { source_uri: "gs://bucket/raw.mov", filename: "raw.mov", content_type: "video/quicktime", upload: { method: "PUT", url: "https://storage.example/session", headers: {} } });
@@ -441,24 +510,38 @@ async function testUiProcessingFailureRendering() {
       return response(201, { job_id: "job-ui-failed", owner_id: "owner-browser", state: "created" });
     }
     if (url.endsWith("/jobs/job-ui-failed/advance")) {
-      return response(200, {
-        job_id: "job-ui-failed",
-        owner_id: "owner-browser",
-        state: "failed",
-        failure_reason: "Decoder saw <script>alert(1)</script>\u0001bad input"
+      advanceCalls += 1;
+      return response(503, {
+        error: "processing service unavailable",
+        message: "Retry after rendering workers recover\u0001",
+        owner_token: "fixture-owner-token",
+        trace: "Traceback"
       });
     }
-    throw new Error("failed job UI must not fetch results");
+    if (url.endsWith("/jobs/job-ui-failed/result?owner_id=owner-browser")) {
+      resultCalls += 1;
+      throw new Error("failed job UI must not fetch results");
+    }
+    return response(404, { error: "not found" });
   };
   const fixture = makeUiFixture(fetchImpl);
   try {
     fixture.elements["clip-form"].dispatch("submit", { preventDefault: () => {} });
     await waitFor("processing error card", () => fixture.submit.disabled === false && fixture.elements["error-card"].hidden === false);
+    assert.equal(advanceCalls, 1);
+    assert.equal(resultCalls, 0);
+    assert.equal(fixture.steps["upload-session"].classList.contains("is-done"), true);
+    assert.equal(fixture.steps["direct-upload"].classList.contains("is-done"), true);
     assert.equal(fixture.steps["job-create"].classList.contains("is-done"), true);
     assert.equal(fixture.steps["job-process"].classList.contains("is-error"), true);
     assert.equal(fixture.steps["job-process"].classList.contains("is-done"), false);
     assert.equal(fixture.steps["job-process"].classList.contains("is-active"), false);
-    assert.equal(fixture.elements["error-card"].textContent, "clip job processing: Processing failed: Decoder saw <script>alert(1)</script> bad input");
+    assert.equal(fixture.steps["delivery-fetch"].classList.contains("is-active"), false);
+    assert.equal(fixture.steps["delivery-fetch"].classList.contains("is-done"), false);
+    assert.equal(fixture.steps["delivery-fetch"].classList.contains("is-error"), false);
+    assert.equal(fixture.elements["error-card"].textContent, "clip job processing: processing service unavailable: Retry after rendering workers recover");
+    assert.equal(fixture.elements["error-card"].textContent.includes("fixture-owner-token"), false);
+    assert.equal(fixture.elements["error-card"].textContent.includes("Traceback"), false);
     assert.equal(fixture.elements["error-card"].innerHTML, "");
     assert.equal(fixture.elements["results"].innerHTML, "");
   } finally {
@@ -680,6 +763,7 @@ async function testSafeErrorStages() {
 }
 
 async function main() {
+  await testTimelineMarkup();
   await testPayloadBuilders();
   await testWorkflowContract();
   await testFailedAdvanceIsTerminal();
