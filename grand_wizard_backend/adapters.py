@@ -415,38 +415,187 @@ class LocalMediaSourceLoader:
         return LoadedMediaSource(source=request.source, local_path=path)
 
 
+def _metadata_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file_obj:
+        for chunk in iter(lambda: file_obj.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class _FirebaseSourceIdentity:
+    job_id: str
+    owner_id: str
+    source_id: str
+    bucket_name: str
+    blob_name: str
+    generation: str | None
+    freshness: str | None
+
+    def to_json(self) -> dict[str, str | None]:
+        return {
+            "job_id": self.job_id,
+            "owner_id": self.owner_id,
+            "source_id": self.source_id,
+            "bucket_name": self.bucket_name,
+            "blob_name": self.blob_name,
+            "generation": self.generation,
+            "freshness": self.freshness,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _MaterializedFirebaseSource:
+    local_path: str
+    metadata_path: str
+    identity: _FirebaseSourceIdentity
+    local_size: int
+    local_sha256: str
+    local_mtime_ns: int
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "identity": self.identity.to_json(),
+            "local_size": self.local_size,
+            "local_sha256": self.local_sha256,
+        }
+
+
 class FirebaseStorageMediaSourceLoader:
-    """Validate owner-scoped Storage source URIs and materialize them under temp."""
+    """Validate and run-scope materialize Firebase Storage sources under temp."""
 
     def __init__(self, storage_bucket: Any, configured_bucket: str, temp_dir: str | None = None) -> None:
         self._storage_bucket = storage_bucket
         self._configured_bucket = configured_bucket.strip()
         self._temp_dir = Path(temp_dir or tempfile.gettempdir())
-        self._loaded_paths: dict[tuple[str, str], str] = {}
+        self._loaded_sources: dict[tuple[str, str, str, str, str], _MaterializedFirebaseSource] = {}
         self._load_lock = Lock()
 
     def load_source(self, request: MediaSourceLoadRequest) -> LoadedMediaSource:
         bucket_name, blob_name = self._validated_blob_name(request)
-        cache_key = (request.job_id.value, bucket_name, blob_name)
+        blob = self._storage_bucket.blob(blob_name)
+        self._refresh_blob_metadata(blob)
+        identity = self._source_identity(request, bucket_name, blob_name, blob)
+        cache_key = (identity.job_id, identity.owner_id, identity.source_id, identity.bucket_name, identity.blob_name)
         with self._load_lock:
-            cached = self._loaded_paths.get(cache_key)
-            if cached and Path(cached).is_file():
-                return LoadedMediaSource(source=request.source, local_path=cached)
+            cached = self._loaded_sources.get(cache_key)
+            if cached is not None and self._materialization_is_valid(cached, identity):
+                return LoadedMediaSource(source=request.source, local_path=cached.local_path)
 
-            source_dir = self._temp_dir / "grand-wizard" / request.job_id.value / "source"
-            source_dir.mkdir(parents=True, exist_ok=True)
-            local_path = source_dir / _safe_filename(request.source.filename)
-            partial_path = local_path.with_name(f".{local_path.name}.part")
-            blob = self._storage_bucket.blob(blob_name)
-            download = getattr(blob, "download_to_filename", None)
-            if not callable(download):
-                raise ValueError("Firebase Storage blob does not support source downloads")
-            download(str(partial_path))
-            if not partial_path.is_file() or partial_path.stat().st_size <= 0:
-                raise ValueError("downloaded source video is empty")
-            partial_path.replace(local_path)
-            self._loaded_paths[cache_key] = str(local_path)
-            return LoadedMediaSource(source=request.source, local_path=str(local_path))
+            materialized = self._materialize_source(request, blob, identity)
+            self._loaded_sources[cache_key] = materialized
+            return LoadedMediaSource(source=request.source, local_path=materialized.local_path)
+
+    def _materialize_source(
+        self,
+        request: MediaSourceLoadRequest,
+        blob: Any,
+        identity: _FirebaseSourceIdentity,
+    ) -> _MaterializedFirebaseSource:
+        source_dir = (
+            self._temp_dir
+            / "grand-wizard"
+            / _safe_path_segment(request.owner_id, "owner")
+            / request.job_id.value
+            / "source"
+        )
+        source_dir.mkdir(parents=True, exist_ok=True)
+        local_path = source_dir / _safe_filename(request.source.filename)
+        partial_path = local_path.with_name(f".{local_path.name}.part")
+        metadata_path = local_path.with_name(f"{local_path.name}.source.json")
+        partial_metadata_path = metadata_path.with_name(f".{metadata_path.name}.part")
+
+        download = getattr(blob, "download_to_filename", None)
+        if not callable(download):
+            raise ValueError("Firebase Storage blob does not support source downloads")
+        download(str(partial_path))
+        if not partial_path.is_file() or partial_path.stat().st_size <= 0:
+            raise ValueError("downloaded source video is empty")
+
+        local_sha256 = _file_sha256(partial_path)
+        partial_path.replace(local_path)
+        stat = local_path.stat()
+        materialized = _MaterializedFirebaseSource(
+            local_path=str(local_path),
+            metadata_path=str(metadata_path),
+            identity=identity,
+            local_size=stat.st_size,
+            local_sha256=local_sha256,
+            local_mtime_ns=stat.st_mtime_ns,
+        )
+        partial_metadata_path.write_text(json.dumps(materialized.to_json(), sort_keys=True), encoding="utf-8")
+        partial_metadata_path.replace(metadata_path)
+        return materialized
+
+    def _materialization_is_valid(
+        self,
+        materialized: _MaterializedFirebaseSource,
+        identity: _FirebaseSourceIdentity,
+    ) -> bool:
+        if materialized.identity != identity:
+            return False
+        local_path = Path(materialized.local_path)
+        metadata_path = Path(materialized.metadata_path)
+        if not local_path.is_file() or not metadata_path.is_file():
+            return False
+        stat = local_path.stat()
+        if stat.st_size <= 0 or stat.st_size != materialized.local_size:
+            return False
+        try:
+            stored_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if stored_metadata != materialized.to_json():
+            return False
+        if stat.st_mtime_ns == materialized.local_mtime_ns:
+            return True
+        return _file_sha256(local_path) == materialized.local_sha256
+
+    def _source_identity(
+        self,
+        request: MediaSourceLoadRequest,
+        bucket_name: str,
+        blob_name: str,
+        blob: Any,
+    ) -> _FirebaseSourceIdentity:
+        return _FirebaseSourceIdentity(
+            job_id=request.job_id.value,
+            owner_id=request.owner_id,
+            source_id=request.source.source_id.value,
+            bucket_name=bucket_name,
+            blob_name=blob_name,
+            generation=_metadata_value(getattr(blob, "generation", None)),
+            freshness=self._blob_freshness_signal(blob),
+        )
+
+    @staticmethod
+    def _refresh_blob_metadata(blob: Any) -> None:
+        reload = getattr(blob, "reload", None)
+        if callable(reload):
+            reload()
+
+    @staticmethod
+    def _blob_freshness_signal(blob: Any) -> str | None:
+        fields: list[str] = []
+        for name in ("size", "crc32c", "md5_hash", "etag", "updated"):
+            value = _metadata_value(getattr(blob, name, None))
+            if value is not None:
+                fields.append(f"{name}={value}")
+        custom_metadata = getattr(blob, "metadata", None)
+        if isinstance(custom_metadata, Mapping):
+            for name in ("size", "crc32c", "md5_hash", "sha256", "checksum"):
+                value = _metadata_value(custom_metadata.get(name))
+                if value is not None:
+                    fields.append(f"metadata.{name}={value}")
+        return "|".join(fields) if fields else None
 
     def _validated_blob_name(self, request: MediaSourceLoadRequest) -> tuple[str, str]:
         source = request.source

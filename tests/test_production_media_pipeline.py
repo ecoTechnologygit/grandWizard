@@ -78,7 +78,108 @@ class FirebaseProductionStorageTests(unittest.TestCase):
 
             self.assertEqual(Path(loaded.local_path).read_bytes(), b"video-source")
             self.assertTrue(str(loaded.local_path).startswith(temp_dir))
+            metadata = json.loads(Path(f"{loaded.local_path}.source.json").read_text())
+            self.assertEqual(metadata["identity"]["job_id"], clip_job_id().value)
+            self.assertEqual(metadata["identity"]["owner_id"], "owner-browser")
+            self.assertEqual(metadata["identity"]["bucket_name"], "grand-wizard-test.appspot.com")
+            self.assertEqual(metadata["identity"]["blob_name"], "uploads/owner-browser/session/raw-gameplay.mp4")
+            self.assertEqual(metadata["identity"]["generation"], "1")
             self.assertEqual(bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"].downloads, 1)
+
+    def test_ffmpeg_extraction_and_render_reuse_one_verified_firebase_source(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bucket = RecordingBucket("grand-wizard-test.appspot.com")
+            source_blob = RecordingBlob(data=b"video-source", generation="source-generation-01")
+            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = source_blob
+            runner = RecordingFfmpegRunner()
+            processor = FfmpegMediaProcessor(
+                LocalAssetStore(),
+                FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir),
+                temp_dir=temp_dir,
+                ffmpeg_executable="ffmpeg-test",
+                runner=runner,
+                probe_runner=RecordingClipProbe(duration_ms=4_000),
+            )
+            source = media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4")
+
+            processor.extract_audio(
+                AudioExtractionRequest(job_id=clip_job_id(), owner_id="owner-browser", source=source, batch_duration_ms=30_000)
+            )
+            processor.render_clip(
+                ClipRenderRequest(
+                    job_id=clip_job_id(),
+                    owner_id="owner-browser",
+                    source=source,
+                    highlight=HighlightRange(
+                        highlight_id=HighlightId("highlight-01"),
+                        source_range=TimestampRange(1_000, 5_000),
+                        title="Hook",
+                        reason="Strong standalone moment",
+                        source_segment_ids=(TranscriptSegmentId("seg-01"),),
+                    ),
+                )
+            )
+
+            self.assertEqual(source_blob.downloads, 1)
+            audio_source_path = runner.commands[0][runner.commands[0].index("-i") + 1]
+            clip_source_path = runner.commands[1][runner.commands[1].index("-i") + 1]
+            self.assertEqual(audio_source_path, clip_source_path)
+            self.assertEqual(Path(audio_source_path).read_bytes(), b"video-source")
+
+    def test_loader_refreshes_missing_empty_or_stale_materialized_source_before_reuse(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bucket = RecordingBucket("grand-wizard-test.appspot.com")
+            source_blob = RecordingBlob(data=b"source", generation=None)
+            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = source_blob
+            loader = FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir)
+            request = MediaSourceLoadRequest(
+                job_id=clip_job_id(),
+                owner_id="owner-browser",
+                source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4"),
+            )
+
+            loaded = loader.load_source(request)
+            materialized_path = Path(loaded.local_path)
+            metadata = json.loads(Path(f"{loaded.local_path}.source.json").read_text())
+            self.assertIsNone(metadata["identity"]["generation"])
+            self.assertIn("size=6", metadata["identity"]["freshness"])
+            self.assertEqual(source_blob.downloads, 1)
+
+            materialized_path.unlink()
+            source_blob.data = b"fresh"
+            self.assertEqual(Path(loader.load_source(request).local_path).read_bytes(), b"fresh")
+            self.assertEqual(source_blob.downloads, 2)
+
+            materialized_path.write_bytes(b"")
+            self.assertEqual(Path(loader.load_source(request).local_path).read_bytes(), b"fresh")
+            self.assertEqual(source_blob.downloads, 3)
+
+            materialized_path.write_bytes(b"stale")
+            os.utime(materialized_path, (1, 1))
+            self.assertEqual(Path(loader.load_source(request).local_path).read_bytes(), b"fresh")
+            self.assertEqual(source_blob.downloads, 4)
+
+    def test_loader_refreshes_when_firebase_generation_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bucket = RecordingBucket("grand-wizard-test.appspot.com")
+            source_blob = RecordingBlob(data=b"first-generation", generation="1")
+            bucket.blobs["uploads/owner-browser/session/raw-gameplay.mp4"] = source_blob
+            loader = FirebaseStorageMediaSourceLoader(bucket, "grand-wizard-test.appspot.com", temp_dir)
+            request = MediaSourceLoadRequest(
+                job_id=clip_job_id(),
+                owner_id="owner-browser",
+                source=media_source("gs://grand-wizard-test.appspot.com/uploads/owner-browser/session/raw-gameplay.mp4"),
+            )
+
+            loaded = loader.load_source(request)
+            self.assertEqual(Path(loaded.local_path).read_bytes(), b"first-generation")
+            source_blob.data = b"second-generation"
+            source_blob.generation = "2"
+
+            refreshed = loader.load_source(request)
+
+            self.assertEqual(Path(refreshed.local_path).read_bytes(), b"second-generation")
+            self.assertEqual(source_blob.downloads, 2)
 
 
     def test_firebase_assets_include_signed_download_urls(self) -> None:
@@ -805,12 +906,18 @@ class RecordingBucket:
 
 
 class RecordingBlob:
-    def __init__(self, data: bytes = b"") -> None:
+    def __init__(self, data: bytes = b"", *, generation: str | None = "1") -> None:
         self.data = data
         self.downloads = 0
         self.name = ""
         self.metadata = {}
         self.content_type = ""
+        self.generation = generation
+        self.crc32c = "recording-crc32c"
+
+    @property
+    def size(self) -> int:
+        return len(self.data)
 
     def generate_signed_url(self, *, version: str, expiration, method: str) -> str:
         if version != "v4" or method != "GET":
