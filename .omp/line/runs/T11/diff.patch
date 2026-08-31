@@ -1,0 +1,908 @@
+3471c70 T11: add opaque upload and job identifiers
+
+diff --git a/.omp/line/runs/T11/decision.md b/.omp/line/runs/T11/decision.md
+new file mode 100644
+index 0000000..cdcf545
+--- /dev/null
++++ b/.omp/line/runs/T11/decision.md
+@@ -0,0 +1,21 @@
++# Decision
++
++T11 replaces metadata-derived upload/job identity with generated opaque IDs using a narrow `OpaqueIdGenerator` callable seam and UUIDv4 default.
++
++## Chosen approach
++- Added a tiny shared identifier module so upload creators and the pipeline use the same default UUIDv4 generator while tests can inject deterministic sequences.
++- Upload creators mint `upload_session_id` before constructing paths and use `uploads/{safe-owner}/{safe-session}/{safe-filename}` for both local and Firebase instructions.
++- Job creation accepts optional `upload_session_id`; when present it becomes `MediaSource.source_id`, while every create always mints a fresh generated `job_id`.
++- Direct job creation without an upload session mints a fresh generated source ID and job ID, preventing identical owner/filename/duration inputs from colliding.
++- New job/source display filenames are normalized with the existing safe filename logic; persisted legacy decoded filenames are left untouched.
++- Derived asset IDs and URIs keep their existing job-rooted shape, so switching `job_id` to a generated value automatically roots audio batches, rendered clips, full-text outputs, Firebase object keys, and temp paths in the opaque job ID.
++
++## Tradeoffs
++- The generated ID is accepted as metadata on `/jobs`; authorization still comes from the authenticated owner and source URI validation, preserving the existing private single-owner model.
++- Rendered clip download/display filenames now use the safe source filename plus highlight ID instead of the generated job ID, keeping asset identity opaque but human-facing names readable.
++- Existing legacy documents are not rewritten or re-normalized; decode preserves their old slug IDs and display filenames exactly.
++
++## Alternatives rejected
++- Hashing owner/filename/size/duration was rejected because it preserves the collision/overwrite class this task removes.
++- Prefixing UUIDs with `job-`/`source-` was rejected because the UUID string alone is already a safe opaque document/object root and keeps the contract narrow.
++- Validating that `upload_session_id` appears in `source_uri` was rejected for now because source authorization is already enforced by bucket/path/owner checks and client-supplied session IDs are routing metadata, not an authorization boundary.
+diff --git a/.omp/line/runs/T11/handoff.md b/.omp/line/runs/T11/handoff.md
+new file mode 100644
+index 0000000..6046918
+--- /dev/null
++++ b/.omp/line/runs/T11/handoff.md
+@@ -0,0 +1,9 @@
++# Handoff
++
++- New upload responses include `upload_session_id`; browser job creation forwards it as `upload_session_id`.
++- `ClipPipeline._new_job` uses `upload_session_id` as `MediaSource.source_id` when present; otherwise it generates a fresh source ID.
++- Every new `job_id` is generated via the injectable `id_generator`; do not reintroduce filename/owner-derived job IDs.
++- Upload object paths are `uploads/{safe-owner}/{generated-session-id}/{safe-filename}` for local and Firebase.
++- New job/source display filenames are safe-normalized; legacy decoded jobs keep their serialized filenames exactly.
++- Asset IDs/URIs/temp paths remain job-rooted, so generated job IDs now separate all derived outputs.
++- Production source validation still requires gs://, configured bucket, safe path, and authenticated owner prefix.
+diff --git a/.omp/line/runs/T11/plan.md b/.omp/line/runs/T11/plan.md
+new file mode 100644
+index 0000000..6588e30
+--- /dev/null
++++ b/.omp/line/runs/T11/plan.md
+@@ -0,0 +1,22 @@
++# Plan
++
++## Approach
++- Add a narrow injectable identifier generator for opaque upload-session and job/source/asset roots using UUIDv4 by default.
++- Extend upload contracts to expose `upload_session_id` and use it in owner-scoped upload paths while retaining the sanitized filename leaf.
++- Carry the upload session ID through browser/API job creation into `MediaSource.source_id`; mint fresh IDs for direct/legacy job creation and every new job.
++- Root deterministic local and production asset IDs, URIs, and temp/storage paths in the generated job ID while preserving legacy serialized IDs on decode/load.
++- Preserve all existing owner auth, bucket, traversal, and owner-prefix source validation checks.
++
++## Files expected to touch
++- `grand_wizard_backend/ports.py`
++- `grand_wizard_backend/pipeline.py`
++- `grand_wizard_backend/adapters.py`
++- `grand_wizard_backend/http_api.py`
++- `grand_wizard_backend/serialization.py` if decode defaults need adjustment
++- `web/app.js`
++- focused tests under `tests/` and `web/app.test.js`
++
++## Test plan
++- Focused backend pytest cases for upload uniqueness/path shape, job/source/asset ID uniqueness, serialization/legacy readability, auth/source validation, and Firebase-shaped persistence.
++- Focused browser console test proving upload response session ID is carried into job creation.
++- Avoid project-wide suites/formatters; run only targeted test files/cases touched by this task.
+diff --git a/grand_wizard_backend/adapters.py b/grand_wizard_backend/adapters.py
+index 21fb725..c32e5db 100644
+--- a/grand_wizard_backend/adapters.py
++++ b/grand_wizard_backend/adapters.py
+@@ -54,6 +54,7 @@ from .ports import (
+     TranscriptionResult,
+     UploadSessionConfigurationError,
+ )
++from .identifiers import OpaqueIdGenerator, generated_id
+ from .serialization import to_primitive
+ 
+ 
+@@ -225,14 +226,19 @@ class FirebaseAssetStore:
+         return raw_token.split(",", 1)[0].strip()
+ 
+ class LocalRawVideoUploadSessionCreator:
+-    """Deterministic upload-session adapter for local tests and development."""
++    """Direct-upload session adapter for local tests and development."""
++
++    def __init__(self, id_generator: OpaqueIdGenerator | None = None) -> None:
++        self._id_generator = id_generator
+ 
+     def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
+-        storage_path = raw_video_upload_path(request)
++        upload_session_id = generated_id(self._id_generator, "upload_session_id")
++        storage_path = raw_video_upload_path(request, upload_session_id)
+         source_uri = f"local://{storage_path}"
+         return RawVideoUploadSessionResponse(
++            upload_session_id=upload_session_id,
+             owner_id=request.owner_id,
+-            filename=request.filename,
++            filename=safe_filename(request.filename),
+             content_type=request.content_type,
+             byte_size=request.byte_size,
+             duration_ms=request.duration_ms,
+@@ -252,11 +258,13 @@ class FirebaseRawVideoUploadSessionCreator:
+ 
+     _CONFIGURATION_ERROR = "Firebase Storage upload sessions could not be created from production configuration"
+ 
+-    def __init__(self, storage_bucket: Any) -> None:
++    def __init__(self, storage_bucket: Any, id_generator: OpaqueIdGenerator | None = None) -> None:
+         self._storage_bucket = storage_bucket
++        self._id_generator = id_generator
+ 
+     def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
+-        storage_path = raw_video_upload_path(request)
++        upload_session_id = generated_id(self._id_generator, "upload_session_id")
++        storage_path = raw_video_upload_path(request, upload_session_id)
+         bucket_name = str(getattr(self._storage_bucket, "name", "")).strip()
+         if not bucket_name:
+             raise UploadSessionConfigurationError("Firebase Storage bucket name is required for upload sessions")
+@@ -282,8 +290,9 @@ class FirebaseRawVideoUploadSessionCreator:
+         except Exception as exc:
+             raise UploadSessionConfigurationError(self._CONFIGURATION_ERROR) from exc
+         return RawVideoUploadSessionResponse(
++            upload_session_id=upload_session_id,
+             owner_id=request.owner_id,
+-            filename=request.filename,
++            filename=safe_filename(request.filename),
+             content_type=request.content_type,
+             byte_size=request.byte_size,
+             duration_ms=request.duration_ms,
+@@ -298,19 +307,14 @@ class FirebaseRawVideoUploadSessionCreator:
+         )
+ 
+ 
+-def raw_video_upload_path(request: RawVideoUploadSessionRequest) -> str:
++def raw_video_upload_path(request: RawVideoUploadSessionRequest, upload_session_id: str) -> str:
+     owner_segment = _safe_path_segment(request.owner_id, "owner")
+-    filename = _safe_filename(request.filename)
+-    size_token = request.byte_size if request.byte_size is not None else "unknown-size"
+-    duration_token = request.duration_ms if request.duration_ms is not None else "unknown-duration"
+-    session_segment = _safe_path_segment(
+-        f"{request.owner_id}-{request.filename}-{size_token}-{duration_token}",
+-        "raw-video",
+-    )
++    filename = safe_filename(request.filename)
++    session_segment = _safe_generated_path_segment(upload_session_id)
+     return f"uploads/{owner_segment}/{session_segment}/{filename}"
+ 
+ 
+-def _safe_filename(filename: str) -> str:
++def safe_filename(filename: str) -> str:
+     leaf = filename.replace("\\", "/").rsplit("/", 1)[-1].strip()
+     if leaf in ("", ".", ".."):
+         return "video-upload"
+@@ -327,6 +331,10 @@ def _safe_filename(filename: str) -> str:
+     return safe or "video-upload"
+ 
+ 
++def _safe_filename(filename: str) -> str:
++    return safe_filename(filename)
++
++
+ def _safe_path_segment(value: str, fallback: str) -> str:
+     cleaned = []
+     previous_dash = False
+@@ -340,6 +348,26 @@ def _safe_path_segment(value: str, fallback: str) -> str:
+     return "".join(cleaned).strip("-_") or fallback
+ 
+ 
++def _safe_generated_path_segment(value: str) -> str:
++    cleaned = []
++    previous_dash = False
++    for char in value.strip():
++        if char.isalnum() or char in ("-", "_"):
++            cleaned.append(char)
++            previous_dash = False
++        elif not previous_dash:
++            cleaned.append("-")
++            previous_dash = True
++    return "".join(cleaned).strip("-_") or "upload-session"
++
++
++def _rendered_clip_filename(source_filename: str, highlight_id: HighlightId) -> str:
++    safe_source = safe_filename(source_filename)
++    stem = safe_source.rsplit(".", 1)[0] if "." in safe_source else safe_source
++    highlight_segment = _safe_path_segment(highlight_id.value, "highlight")
++    return f"{stem}-{highlight_segment}.mp4"
++
++
+ class LocalMediaSourceLoader:
+     """Deterministic local source loader; production uses Firebase Storage."""
+ 
+@@ -509,7 +537,7 @@ class FfmpegMediaProcessor:
+             highlight_id=request.highlight.highlight_id,
+             source_range=source_range,
+             uri=uri,
+-            filename=f"{request.job_id.value}-{request.highlight.highlight_id.value}.mp4",
++            filename=_rendered_clip_filename(request.source.filename, request.highlight.highlight_id),
+             content_type="video/mp4",
+             byte_size=output_path.stat().st_size,
+             video_codec="source",
+@@ -1179,7 +1207,7 @@ class DeterministicMediaProcessor:
+             highlight_id=highlight.highlight_id,
+             source_range=highlight.source_range,
+             uri=uri,
+-            filename=f"{request.job_id.value}-{highlight.highlight_id.value}.mp4",
++            filename=_rendered_clip_filename(request.source.filename, highlight.highlight_id),
+             content_type="video/mp4",
+             byte_size=max(1, highlight.source_range.duration_ms * 12),
+             video_codec="source",
+diff --git a/grand_wizard_backend/http_api.py b/grand_wizard_backend/http_api.py
+index 32d4404..26cb59e 100644
+--- a/grand_wizard_backend/http_api.py
++++ b/grand_wizard_backend/http_api.py
+@@ -346,6 +346,7 @@ def _create_request_from_payload(payload: Mapping[str, object]) -> ClipJobCreate
+         content_type=_required_text(payload, "content_type"),
+         platform_ids=_platform_ids(payload.get("platform_ids", ())),
+         platform_config_selection=_optional_text(payload, "platform_config_selection"),
++        upload_session_id=_optional_text(payload, "upload_session_id"),
+     )
+ 
+ def _upload_request_from_payload(
+diff --git a/grand_wizard_backend/identifiers.py b/grand_wizard_backend/identifiers.py
+new file mode 100644
+index 0000000..1e54dd8
+--- /dev/null
++++ b/grand_wizard_backend/identifiers.py
+@@ -0,0 +1,18 @@
++from __future__ import annotations
++
++from typing import Callable
++from uuid import uuid4
++
++OpaqueIdGenerator = Callable[[], str]
++
++
++def new_opaque_id() -> str:
++    """Return a collision-resistant opaque identifier safe for object keys."""
++    return str(uuid4())
++
++
++def generated_id(generator: OpaqueIdGenerator | None, label: str) -> str:
++    value = (generator or new_opaque_id)()
++    if not isinstance(value, str) or not value.strip():
++        raise ValueError(f"{label} cannot be blank")
++    return value.strip()
+diff --git a/grand_wizard_backend/pipeline.py b/grand_wizard_backend/pipeline.py
+index f95952e..d9464e2 100644
+--- a/grand_wizard_backend/pipeline.py
++++ b/grand_wizard_backend/pipeline.py
+@@ -22,8 +22,10 @@ from .adapters import (
+     OpenAIResponsesTextGenerationService,
+     OpenAIWhisperTranscriptionService,
+     audio_batch_file_loader,
++    safe_filename,
+ )
+ from .domain import ClipJob, ClipJobId, ClipJobState, MediaSource, MediaSourceId, PlatformId, RenderedClipAsset
++from .identifiers import OpaqueIdGenerator, generated_id
+ from .platforms import PlatformRegistry, default_platform_registry
+ from .ports import (
+     AssetStore,
+@@ -54,6 +56,7 @@ class PipelineComponents:
+     text_generator: TextGenerationService
+     delivery: DeliveryService
+     platform_registry: PlatformRegistry
++    id_generator: OpaqueIdGenerator | None = None
+ 
+ 
+ class RuntimeConfigurationError(RuntimeError):
+@@ -187,29 +190,38 @@ class ClipPipeline:
+             clips = tuple(executor.map(render_original_clip, job.highlights))
+         return rendered_job.transition(ClipJobState.NARRATION_ATTACHED, rendered_clips=clips)
+ 
+-    @staticmethod
+-    def _new_job(request: ClipJobCreateRequest) -> ClipJob:
+-        source_id = MediaSourceId(_slug(f"{request.owner_id}-{request.filename}"))
++    def _new_job(self, request: ClipJobCreateRequest) -> ClipJob:
++        source_id = MediaSourceId(
++            request.upload_session_id.strip()
++            if request.upload_session_id is not None
++            else generated_id(self._components.id_generator, "source_id")
++        )
+         source = MediaSource(
+             source_id=source_id,
+             original_uri=request.source_uri,
+-            filename=request.filename,
++            filename=safe_filename(request.filename),
+             duration_ms=request.duration_ms,
+             content_type=request.content_type,
+         )
+-        return ClipJob(job_id=ClipJobId(f"job-{source_id.value}"), owner_id=request.owner_id, source=source)
++        job_id = ClipJobId(generated_id(self._components.id_generator, "job_id"))
++        return ClipJob(job_id=job_id, owner_id=request.owner_id, source=source)
+ 
+ 
+ def build_pipeline(components: PipelineComponents) -> ClipPipeline:
+     return ClipPipeline(components)
+ 
+ 
+-def build_local_pipeline(platform_registry: PlatformRegistry | None = None) -> ClipPipeline:
++def build_local_pipeline(
++    platform_registry: PlatformRegistry | None = None,
++    *,
++    id_generator: OpaqueIdGenerator | None = None,
++) -> ClipPipeline:
+     asset_store = LocalAssetStore()
+     return _build_deterministic_pipeline(
+         job_store=LocalJobStateStore(),
+         asset_store=asset_store,
+         platform_registry=platform_registry,
++        id_generator=id_generator,
+     )
+ 
+ 
+@@ -222,10 +234,11 @@ def build_runtime_pipeline(
+     ffmpeg_runner: Callable[[tuple[str, ...]], None] | None = None,
+     ffmpeg_executable: str | None = None,
+     platform_registry: PlatformRegistry | None = None,
++    id_generator: OpaqueIdGenerator | None = None,
+ ) -> ClipPipeline:
+     runtime_settings = settings or RuntimeSettings.from_env()
+     if runtime_settings.grand_wizard_env == "local":
+-        return build_local_pipeline(platform_registry=platform_registry)
++        return build_local_pipeline(platform_registry=platform_registry, id_generator=id_generator)
+ 
+     _validate_production_job_settings(runtime_settings)
+     if firestore_client is None or storage_bucket is None:
+@@ -262,6 +275,7 @@ def build_runtime_pipeline(
+             ),
+             delivery=LocalDeliveryService(),
+             platform_registry=platform_registry or default_platform_registry(),
++            id_generator=id_generator,
+         )
+     )
+ 
+@@ -272,10 +286,11 @@ def runtime_pipeline_factory(
+     firestore_client_factory: Callable[[], object] | None = None,
+     storage_bucket_factory: Callable[[str], object] | None = None,
+     platform_registry: PlatformRegistry | None = None,
++    id_generator: OpaqueIdGenerator | None = None,
+ ) -> Callable[[], ClipPipeline]:
+     runtime_settings = settings or RuntimeSettings.from_env()
+     if runtime_settings.grand_wizard_env == "local":
+-        pipeline = build_local_pipeline(platform_registry=platform_registry)
++        pipeline = build_local_pipeline(platform_registry=platform_registry, id_generator=id_generator)
+         return lambda: pipeline
+ 
+     def make_pipeline() -> ClipPipeline:
+@@ -294,6 +309,7 @@ def runtime_pipeline_factory(
+             firestore_client=firestore_client,
+             storage_bucket=storage_bucket,
+             platform_registry=platform_registry,
++            id_generator=id_generator,
+         )
+ 
+     return make_pipeline
+@@ -302,25 +318,27 @@ def build_upload_session_creator(
+     settings: RuntimeSettings | None = None,
+     *,
+     storage_bucket: object | None = None,
++    id_generator: OpaqueIdGenerator | None = None,
+ ) -> RawVideoUploadSessionCreator:
+     runtime_settings = settings or RuntimeSettings.from_env()
+     if runtime_settings.grand_wizard_env == "local":
+-        return LocalRawVideoUploadSessionCreator()
++        return LocalRawVideoUploadSessionCreator(id_generator)
+ 
+     _validate_production_base_settings(runtime_settings)
+     if storage_bucket is None:
+         raise RuntimeConfigurationError("Firebase Storage bucket is required for upload sessions in production")
+-    return FirebaseRawVideoUploadSessionCreator(storage_bucket)
++    return FirebaseRawVideoUploadSessionCreator(storage_bucket, id_generator)
+ 
+ 
+ def upload_session_creator_factory(
+     settings: RuntimeSettings | None = None,
+     *,
+     storage_bucket_factory: Callable[[str], object] | None = None,
++    id_generator: OpaqueIdGenerator | None = None,
+ ) -> Callable[[], RawVideoUploadSessionCreator]:
+     runtime_settings = settings or RuntimeSettings.from_env()
+     if runtime_settings.grand_wizard_env == "local":
+-        creator = LocalRawVideoUploadSessionCreator()
++        creator = LocalRawVideoUploadSessionCreator(id_generator)
+         return lambda: creator
+ 
+     def make_creator() -> RawVideoUploadSessionCreator:
+@@ -333,7 +351,7 @@ def upload_session_creator_factory(
+             )
+         except Exception as exc:
+             raise RuntimeConfigurationError(_FIREBASE_CLIENT_CONSTRUCTION_ERROR) from exc
+-        return build_upload_session_creator(runtime_settings, storage_bucket=storage_bucket)
++        return build_upload_session_creator(runtime_settings, storage_bucket=storage_bucket, id_generator=id_generator)
+ 
+     return make_creator
+ 
+@@ -388,6 +406,7 @@ def _build_deterministic_pipeline(
+     job_store: JobStateStore,
+     asset_store: AssetStore,
+     platform_registry: PlatformRegistry | None,
++    id_generator: OpaqueIdGenerator | None,
+ ) -> ClipPipeline:
+     return build_pipeline(
+         PipelineComponents(
+@@ -399,18 +418,6 @@ def _build_deterministic_pipeline(
+             text_generator=DeterministicTextGenerationService(),
+             delivery=LocalDeliveryService(),
+             platform_registry=platform_registry or default_platform_registry(),
++            id_generator=id_generator,
+         )
+     )
+-
+-
+-def _slug(value: str) -> str:
+-    cleaned = []
+-    previous_dash = False
+-    for char in value.lower():
+-        if char.isalnum():
+-            cleaned.append(char)
+-            previous_dash = False
+-        elif not previous_dash:
+-            cleaned.append("-")
+-            previous_dash = True
+-    return "".join(cleaned).strip("-") or "media-source"
+diff --git a/grand_wizard_backend/ports.py b/grand_wizard_backend/ports.py
+index ef44cbf..5c45c9c 100644
+--- a/grand_wizard_backend/ports.py
++++ b/grand_wizard_backend/ports.py
+@@ -34,7 +34,7 @@ class ClipJobCreateRequest:
+     content_type: str = "video/mp4"
+     platform_ids: tuple[PlatformId, ...] = ()
+     platform_config_selection: str | None = None
+-
++    upload_session_id: str | None = None
+     def __post_init__(self) -> None:
+         if not self.owner_id.strip():
+             raise ValueError("owner_id is required")
+@@ -48,6 +48,8 @@ class ClipJobCreateRequest:
+             raise ValueError("content_type is required")
+         if self.platform_config_selection not in (None, "default"):
+             raise ValueError("platform_config_selection must be default when provided")
++        if self.upload_session_id is not None and not self.upload_session_id.strip():
++            raise ValueError("upload_session_id cannot be blank when provided")
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+@@ -131,6 +133,7 @@ class RawVideoUploadInstructions:
+ 
+ @dataclass(frozen=True, slots=True)
+ class RawVideoUploadSessionResponse:
++    upload_session_id: str
+     owner_id: str
+     filename: str
+     content_type: str
+diff --git a/tests/test_http_api.py b/tests/test_http_api.py
+index a46bcdd..70da37c 100644
+--- a/tests/test_http_api.py
++++ b/tests/test_http_api.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ import json
+ import unittest
++from uuid import UUID
+ from http.client import HTTPConnection
+ from http.server import ThreadingHTTPServer
+ from threading import Thread
+@@ -15,6 +16,7 @@ from grand_wizard_backend.pipeline import (
+     runtime_pipeline_factory,
+     upload_session_creator_factory,
+ )
++from grand_wizard_backend.serialization import decode_clip_job, to_primitive
+ from grand_wizard_backend.settings import RuntimeSettings
+ from grand_wizard_backend.server import make_handler
+ 
+@@ -51,6 +53,21 @@ def upload_payload(**overrides: object) -> dict[str, object]:
+     return payload
+ 
+ 
++def id_sequence(*values: str):
++    iterator = iter(values)
++
++    def next_id() -> str:
++        return next(iterator)
++
++    return next_id
++
++
++def assert_uuid4(test_case: unittest.TestCase, value: str) -> None:
++    parsed = UUID(value)
++    test_case.assertEqual(parsed.version, 4)
++    test_case.assertEqual(str(parsed), value)
++
++
+ class JobHttpApiTests(unittest.TestCase):
+     def setUp(self) -> None:
+         self.settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": OWNER_TOKEN, "GRAND_WIZARD_OWNER_ID": "owner-browser"})
+@@ -97,6 +114,9 @@ class JobHttpApiTests(unittest.TestCase):
+         self.assertEqual(created["state"], ClipJobState.CREATED.value)
+ 
+         job_id = created["job_id"]
++        assert_uuid4(self, job_id)
++        assert_uuid4(self, created["source"]["source_id"])
++        self.assertNotEqual(created["source"]["source_id"], "owner-browser-raw-gameplay-mp4")
+         delivered = self.advance_to_delivered(job_id)
+         platform_text = delivered["highlight_text_outputs"][0]["by_platform"]
+         self.assertEqual(tuple(platform_text.keys()), ("tiktok",))
+@@ -340,57 +360,222 @@ class JobHttpApiTests(unittest.TestCase):
+         self.assertEqual(result["delivery"]["full_text_output"], delivered["delivery"]["full_text_output"])
+         self.assertEqual(result["delivery"]["highlight_text_outputs"], delivered["delivery"]["highlight_text_outputs"])
+ 
+-    def test_create_upload_session_returns_local_instructions_and_job_source_uri(self) -> None:
+-        upload = route(
++    def test_upload_sessions_use_generated_ids_and_jobs_carry_source_ids(self) -> None:
++        upload_factory = upload_session_creator_factory(
++            self.settings,
++            id_generator=id_sequence("upload-session-001", "upload-session-002"),
++        )
++        first_upload = route(
++            "POST",
++            "/uploads",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(upload_payload(filename="../raw gameplay.mov", content_type="video/quicktime")),
++            upload_session_factory=upload_factory,
++        )
++        second_upload = route(
+             "POST",
+             "/uploads",
+             self.pipeline_factory,
+             AUTH_HEADERS,
+             self.settings,
+             body=json.dumps(upload_payload(filename="../raw gameplay.mov", content_type="video/quicktime")),
++            upload_session_factory=upload_factory,
+         )
+ 
+-        self.assertEqual(upload.status.value, 201)
+-        session = json.loads(upload.body)
+-        self.assertEqual(session["owner_id"], "owner-browser")
+-        self.assertEqual(session["filename"], "../raw gameplay.mov")
+-        self.assertEqual(session["content_type"], "video/quicktime")
+-        self.assertEqual(session["byte_size"], 524_288_000)
+-        self.assertEqual(session["duration_ms"], 90_000)
+-        self.assertTrue(session["source_uri"].startswith("local://uploads/owner-browser/"))
+-        self.assertTrue(session["source_uri"].endswith("/raw-gameplay.mov"))
+-        self.assertNotIn("..", session["source_uri"])
++        self.assertEqual(first_upload.status.value, 201)
++        self.assertEqual(second_upload.status.value, 201)
++        first_session = json.loads(first_upload.body)
++        second_session = json.loads(second_upload.body)
++        self.assertEqual(first_session["upload_session_id"], "upload-session-001")
++        self.assertEqual(second_session["upload_session_id"], "upload-session-002")
++        self.assertNotEqual(first_session["upload_session_id"], second_session["upload_session_id"])
++        self.assertEqual(first_session["filename"], "raw-gameplay.mov")
++        self.assertEqual(second_session["filename"], "raw-gameplay.mov")
++        self.assertEqual(first_session["content_type"], "video/quicktime")
++        self.assertEqual(first_session["byte_size"], 524_288_000)
++        self.assertEqual(first_session["duration_ms"], 90_000)
++        self.assertEqual(first_session["upload"]["storage_path"], "uploads/owner-browser/upload-session-001/raw-gameplay.mov")
++        self.assertEqual(second_session["upload"]["storage_path"], "uploads/owner-browser/upload-session-002/raw-gameplay.mov")
++        self.assertEqual(first_session["source_uri"], f"local://{first_session['upload']['storage_path']}")
++        self.assertEqual(second_session["source_uri"], f"local://{second_session['upload']['storage_path']}")
++        self.assertEqual(first_session["upload"]["url"], first_session["source_uri"])
++        self.assertEqual(second_session["upload"]["url"], second_session["source_uri"])
++        self.assertNotIn("..", first_session["source_uri"])
++        self.assertNotIn("..", second_session["source_uri"])
++
++        pipeline = build_local_pipeline(id_generator=id_sequence("job-opaque-001", "job-opaque-002"))
++        pipeline_factory = lambda: pipeline
++        create_responses = []
++        for session in (first_session, second_session):
++            create_responses.append(
++                route(
++                    "POST",
++                    "/jobs",
++                    pipeline_factory,
++                    AUTH_HEADERS,
++                    self.settings,
++                    body=json.dumps(
++                        create_payload(
++                            source_uri=session["source_uri"],
++                            upload_session_id=session["upload_session_id"],
++                            filename=session["filename"],
++                            duration_ms=session["duration_ms"],
++                            content_type=session["content_type"],
++                        )
++                    ),
++                )
++            )
++
++        first_job = json.loads(create_responses[0].body)
++        second_job = json.loads(create_responses[1].body)
++        self.assertEqual(create_responses[0].status.value, 201)
++        self.assertEqual(create_responses[1].status.value, 201)
++        self.assertEqual(first_job["job_id"], "job-opaque-001")
++        self.assertEqual(second_job["job_id"], "job-opaque-002")
++        self.assertNotEqual(first_job["job_id"], second_job["job_id"])
++        self.assertEqual(first_job["source"]["source_id"], "upload-session-001")
++        self.assertEqual(second_job["source"]["source_id"], "upload-session-002")
++        self.assertEqual(first_job["source"]["filename"], "raw-gameplay.mov")
++        self.assertEqual(second_job["source"]["filename"], "raw-gameplay.mov")
++
++        delivered = []
++        for created in (first_job, second_job):
++            job = pipeline.job_store.get(ClipJobId(created["job_id"]))
++            while job.state is not ClipJobState.DELIVERED:
++                job = pipeline.advance(job.job_id, platform_ids=(PlatformId("tiktok"),))
++            delivered.append(to_primitive(job))
++
++        self.assertEqual(pipeline.job_store.get(ClipJobId("job-opaque-001")).source.source_id.value, "upload-session-001")
++        self.assertEqual(pipeline.job_store.get(ClipJobId("job-opaque-002")).source.source_id.value, "upload-session-002")
++        self.assertEqual({job["job_id"] for job in delivered}, {"job-opaque-001", "job-opaque-002"})
++        first_assets = {
++            delivered[0]["audio_batches"][0]["asset_id"],
++            delivered[0]["rendered_clips"][0]["asset_id"],
++            delivered[0]["full_text_output"]["asset_id"],
++        }
++        second_assets = {
++            delivered[1]["audio_batches"][0]["asset_id"],
++            delivered[1]["rendered_clips"][0]["asset_id"],
++            delivered[1]["full_text_output"]["asset_id"],
++        }
++        self.assertTrue(all(asset_id.startswith("job-opaque-001") for asset_id in first_assets))
++        self.assertTrue(all(asset_id.startswith("job-opaque-002") for asset_id in second_assets))
++        self.assertTrue(first_assets.isdisjoint(second_assets))
++        self.assertTrue(delivered[0]["audio_batches"][0]["uri"].endswith("/job-opaque-001-audio-00"))
++        self.assertTrue(delivered[1]["audio_batches"][0]["uri"].endswith("/job-opaque-002-audio-00"))
++        self.assertEqual(delivered[0]["full_text_output"]["uri"], "local://jobs/job-opaque-001/full-text.json")
++        self.assertEqual(delivered[1]["full_text_output"]["uri"], "local://jobs/job-opaque-002/full-text.json")
++        self.assertEqual(delivered[0]["rendered_clips"][0]["filename"], "raw-gameplay-highlight-01.mp4")
++        self.assertEqual(delivered[1]["rendered_clips"][0]["filename"], "raw-gameplay-highlight-01.mp4")
++        round_tripped = [to_primitive(decode_clip_job(job)) for job in delivered]
++        self.assertEqual([job["job_id"] for job in round_tripped], ["job-opaque-001", "job-opaque-002"])
++        self.assertEqual([job["source"]["source_id"] for job in round_tripped], ["upload-session-001", "upload-session-002"])
+         self.assertEqual(
+-            session["upload"],
+-            {
+-                "headers": {"Content-Type": "video/quicktime"},
+-                "method": "PUT",
+-                "mode": "local-direct",
+-                "storage_path": session["source_uri"].removeprefix("local://"),
+-                "url": session["source_uri"],
+-            },
++            [job["delivery"]["full_text_output"]["asset_id"] for job in round_tripped],
++            ["job-opaque-001-full-text", "job-opaque-002-full-text"],
+         )
+ 
+-        create = route(
++    def test_default_upload_session_ids_are_uuid4(self) -> None:
++        response = route(
++            "POST",
++            "/uploads",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(upload_payload()),
++        )
++
++        self.assertEqual(response.status.value, 201)
++        session = json.loads(response.body)
++        assert_uuid4(self, session["upload_session_id"])
++        self.assertIn(f"/{session['upload_session_id']}/", session["source_uri"])
++
++    def test_direct_job_create_without_upload_session_mints_fresh_source_id(self) -> None:
++        pipeline = build_local_pipeline(
++            id_generator=id_sequence("direct-source-001", "direct-job-001", "direct-source-002", "direct-job-002")
++        )
++        pipeline_factory = lambda: pipeline
++        first = route(
+             "POST",
+             "/jobs",
++            pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(create_payload(filename="same name.mp4")),
++        )
++        second = route(
++            "POST",
++            "/jobs",
++            pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(create_payload(filename="same name.mp4")),
++        )
++
++        self.assertEqual(first.status.value, 201)
++        self.assertEqual(second.status.value, 201)
++        first_job = json.loads(first.body)
++        second_job = json.loads(second.body)
++        self.assertEqual(first_job["job_id"], "direct-job-001")
++        self.assertEqual(second_job["job_id"], "direct-job-002")
++        self.assertEqual(first_job["source"]["source_id"], "direct-source-001")
++        self.assertEqual(second_job["source"]["source_id"], "direct-source-002")
++        self.assertEqual(first_job["source"]["filename"], "same-name.mp4")
++        self.assertEqual(second_job["source"]["filename"], "same-name.mp4")
++        self.assertEqual(pipeline.job_store.get(ClipJobId("direct-job-001")).source.source_id.value, "direct-source-001")
++        self.assertEqual(pipeline.job_store.get(ClipJobId("direct-job-002")).source.source_id.value, "direct-source-002")
++
++    def test_legacy_serialized_slug_ids_and_display_name_remain_readable(self) -> None:
++        seeded = self.pipeline.run(
++            build_local_create_request(
++                filename="legacy-seed.mp4",
++                source_uri="local://uploads/owner-browser/legacy-seed.mp4",
++                platform_ids=["tiktok"],
++            )
++        )
++        legacy_payload = to_primitive(seeded)
++        legacy_payload["job_id"] = "job-owner-browser-legacy-final"
++        legacy_payload["owner_id"] = "owner-browser"
++        legacy_payload["source"]["source_id"] = "owner-browser-legacy-final"
++        legacy_payload["source"]["original_uri"] = "local://uploads/owner-browser/legacy/Legacy Final.mov"
++        legacy_payload["source"]["filename"] = "Legacy Final.mov"
++        legacy_payload["rendered_clips"][0]["filename"] = "Legacy Final-highlight-01.mp4"
++        legacy_payload["delivery"]["clip_assets"][0]["filename"] = "Legacy Final-highlight-01.mp4"
++        legacy_job = decode_clip_job(legacy_payload)
++        self.pipeline.job_store.save(legacy_job)
++
++        state = route(
++            "GET",
++            "/jobs/job-owner-browser-legacy-final",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++        )
++        library = route("GET", "/jobs?owner_id=owner-browser", self.pipeline_factory, AUTH_HEADERS, self.settings)
++        result = route(
++            "GET",
++            "/jobs/job-owner-browser-legacy-final/result?owner_id=owner-browser",
+             self.pipeline_factory,
+             AUTH_HEADERS,
+             self.settings,
+-            body=json.dumps(
+-                create_payload(
+-                    source_uri=session["source_uri"],
+-                    filename=session["filename"],
+-                    duration_ms=session["duration_ms"],
+-                    content_type=session["content_type"],
+-                )
+-            ),
+         )
+-        created = json.loads(create.body)
+ 
+-        self.assertEqual(create.status.value, 201)
+-        self.assertEqual(created["source"]["original_uri"], session["source_uri"])
+-        self.assertEqual(created["source"]["content_type"], "video/quicktime")
++        self.assertEqual(state.status.value, 200)
++        self.assertEqual(result.status.value, 200)
++        state_payload = json.loads(state.body)
++        library_payload = json.loads(library.body)
++        result_payload = json.loads(result.body)
++        self.assertEqual(state_payload["job_id"], "job-owner-browser-legacy-final")
++        self.assertEqual(state_payload["source"]["source_id"], "owner-browser-legacy-final")
++        self.assertEqual(state_payload["source"]["filename"], "Legacy Final.mov")
++        self.assertEqual(library_payload["jobs"][0]["job_id"], "job-owner-browser-legacy-final")
++        self.assertEqual(library_payload["jobs"][0]["filename"], "Legacy Final.mov")
++        self.assertEqual(result_payload["job"]["source"]["filename"], "Legacy Final.mov")
++        self.assertEqual(result_payload["delivery"]["clip_assets"][0]["filename"], "Legacy Final-highlight-01.mp4")
++        self.assertEqual(result_payload["source_video"]["filename"], "Legacy Final.mov")
++        self.assertEqual(result_payload["source_video"]["download_url"], "local://uploads/owner-browser/legacy/Legacy Final.mov")
+ 
+     def test_bad_json_and_validation_failures_return_safe_400_payloads(self) -> None:
+         bad_json = route("POST", "/jobs", self.pipeline_factory, AUTH_HEADERS, self.settings, body="{")
+@@ -773,7 +958,11 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+             }
+         )
+         bucket = RecordingBucket("grand-wizard-test.appspot.com")
+-        upload_factory = upload_session_creator_factory(settings, storage_bucket_factory=lambda bucket_name: bucket)
++        upload_factory = upload_session_creator_factory(
++            settings,
++            storage_bucket_factory=lambda bucket_name: bucket,
++            id_generator=id_sequence("firebase-upload-001", "firebase-upload-002"),
++        )
+ 
+         response = route(
+             "POST",
+@@ -783,13 +972,22 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+             body=json.dumps(upload_payload(filename="../../Final Match.MOV", content_type="video/quicktime")),
+             upload_session_factory=upload_factory,
+         )
++        second_response = route(
++            "POST",
++            "/api/uploads",
++            headers={**AUTH_HEADERS, "Origin": "https://console.grand-wizard.test"},
++            settings=settings,
++            body=json.dumps(upload_payload(filename="../../Final Match.MOV", content_type="video/quicktime")),
++            upload_session_factory=upload_factory,
++        )
+         session = json.loads(response.body)
+         storage_path = session["upload"]["storage_path"]
+         blob = bucket.blobs[storage_path]
+ 
+         self.assertEqual(response.status.value, 201)
+-        self.assertTrue(storage_path.startswith("uploads/owner-browser/"))
+-        self.assertTrue(storage_path.endswith("/Final-Match.MOV"))
++        self.assertEqual(session["upload_session_id"], "firebase-upload-001")
++        self.assertEqual(session["filename"], "Final-Match.MOV")
++        self.assertEqual(storage_path, "uploads/owner-browser/firebase-upload-001/Final-Match.MOV")
+         self.assertNotIn("..", storage_path)
+         self.assertEqual(session["source_uri"], f"gs://grand-wizard-test.appspot.com/{storage_path}")
+         self.assertEqual(session["upload"]["mode"], "firebase-resumable")
+@@ -802,6 +1000,15 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+             [{"content_type": "video/quicktime", "size": 524_288_000, "origin": "https://console.grand-wizard.test"}],
+         )
+         self.assertEqual(blob.data, b"")
++        second_session = json.loads(second_response.body)
++        second_storage_path = second_session["upload"]["storage_path"]
++        self.assertEqual(second_response.status.value, 201)
++        self.assertEqual(second_session["upload_session_id"], "firebase-upload-002")
++        self.assertEqual(second_storage_path, "uploads/owner-browser/firebase-upload-002/Final-Match.MOV")
++        self.assertNotEqual(second_storage_path, storage_path)
++        self.assertNotEqual(second_session["source_uri"], session["source_uri"])
++        self.assertEqual(second_session["source_uri"], f"gs://grand-wizard-test.appspot.com/{second_storage_path}")
++        self.assertEqual(second_session["upload"]["url"], f"https://upload.test/{second_storage_path}")
+ 
+     def test_production_upload_session_omits_origin_when_header_is_missing_or_malformed(self) -> None:
+         settings = RuntimeSettings.from_env(
+@@ -823,7 +1030,11 @@ class RuntimePipelineSelectionTests(unittest.TestCase):
+         for headers in header_cases:
+             with self.subTest(origin=headers.get("Origin", "missing")):
+                 bucket = RecordingBucket("grand-wizard-test.appspot.com")
+-                upload_factory = upload_session_creator_factory(settings, storage_bucket_factory=lambda bucket_name: bucket)
++                upload_factory = upload_session_creator_factory(
++                    settings,
++                    storage_bucket_factory=lambda bucket_name: bucket,
++                    id_generator=id_sequence("firebase-origin-test"),
++                )
+ 
+                 response = route(
+                     "POST",
+diff --git a/web/app.js b/web/app.js
+index dca81f0..51e9db9 100644
+--- a/web/app.js
++++ b/web/app.js
+@@ -95,7 +95,7 @@
+ 
+   function buildJobPayload(input) {
+     assertVideoFile(input.file);
+-    return {
++    var payload = {
+       owner_id: sanitizeText(input.ownerId),
+       source_uri: sanitizeText(input.session && input.session.source_uri),
+       filename: sanitizeText((input.session && input.session.filename) || input.file.name),
+@@ -103,6 +103,11 @@
+       content_type: contentTypeFor(input.file, (input.session && input.session.content_type) || input.contentType),
+       platform_ids: Array.isArray(input.platformIds) ? input.platformIds.slice() : []
+     };
++    var uploadSessionId = sanitizeText(input.session && input.session.upload_session_id);
++    if (uploadSessionId) {
++      payload.upload_session_id = uploadSessionId;
++    }
++    return payload;
+   }
+ 
+   function authHeaders(token) {
+diff --git a/web/app.test.js b/web/app.test.js
+index ee3be45..a7eeaa7 100644
+--- a/web/app.test.js
++++ b/web/app.test.js
+@@ -42,10 +42,16 @@ async function testPayloadBuilders() {
+     contentType: "video/mp4",
+     durationMs: 90000,
+     platformIds: ["tiktok", "youtube_shorts"],
+-    session: { source_uri: "gs://bucket/raw/match-film.mov", filename: "stored.mov", content_type: "video/quicktime" }
++    session: {
++      upload_session_id: "upload-session-123",
++      source_uri: "gs://bucket/uploads/owner/upload-session-123/stored.mov",
++      filename: "stored.mov",
++      content_type: "video/quicktime"
++    }
+   }), {
+     owner_id: "owner-browser",
+-    source_uri: "gs://bucket/raw/match-film.mov",
++    source_uri: "gs://bucket/uploads/owner/upload-session-123/stored.mov",
++    upload_session_id: "upload-session-123",
+     filename: "stored.mov",
+     duration_ms: 90000,
+     content_type: "video/quicktime",
+@@ -66,13 +72,14 @@ async function testWorkflowContract() {
+         content_type: "video/quicktime",
+         byte_size: file.size,
+         duration_ms: 61000,
+-        source_uri: "gs://grand-wizard-uploads/owner-browser/match-film.mov",
++        upload_session_id: "upload-session-abc",
++        source_uri: "gs://grand-wizard-uploads/uploads/owner-browser/upload-session-abc/match-film.mov",
+         upload: {
+           mode: "firebase-resumable",
+           method: "PUT",
+           url: "https://storage-upload.example/session-1",
+           headers: { "Content-Type": "video/quicktime", "X-Goog-Upload-Command": "upload, finalize" },
+-          storage_path: "raw/owner-browser/match-film.mov"
++          storage_path: "uploads/owner-browser/upload-session-abc/match-film.mov"
+         }
+       });
+     }
+@@ -157,7 +164,8 @@ async function testWorkflowContract() {
+   const createJob = calls[2];
+   assert.equal(createJob.url, "https://backend.example/jobs");
+   const jobBody = JSON.parse(createJob.options.body);
+-  assert.equal(jobBody.source_uri, "gs://grand-wizard-uploads/owner-browser/match-film.mov");
++  assert.equal(jobBody.source_uri, "gs://grand-wizard-uploads/uploads/owner-browser/upload-session-abc/match-film.mov");
++  assert.equal(jobBody.upload_session_id, "upload-session-abc");
+   assert.deepEqual(jobBody.platform_ids, ["tiktok", "youtube_shorts"]);
+ 
+   const firstAdvance = calls[3];
