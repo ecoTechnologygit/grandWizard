@@ -1,0 +1,2335 @@
+3c556d5 T10: fix backend worker rework
+7be792a T10: add queued job worker execution
+
+diff --git a/.omp/line/runs/T10/decision.md b/.omp/line/runs/T10/decision.md
+new file mode 100644
+index 0000000..4957219
+--- /dev/null
++++ b/.omp/line/runs/T10/decision.md
+@@ -0,0 +1,23 @@
++# T10 decision
++
++## Decision
++Implement backend-owned execution as a durable Firestore queue intent plus an owner-scoped worker lease/CAS layer around the existing `ClipJob` state machine, and expose production execution through a Firebase Firestore trigger rather than an owner/browser advance route.
++
++## Why
++- `ClipJobState` already names the observable media workflow that the API and console expose. Reusing it avoids a second state convention and keeps persisted job responses readable.
++- `POST /jobs` writes the job and `clip_job_queue/{job_id}` intent in one store boundary; the exported Firebase `clip_job_queue_worker` trigger is the concrete production handoff that leases work after that durable write.
++- Worker leases now carry owner id, platform ids, attempt budget, lease id, expected job version, and expected state-history step. Store operations compare both version and state-history step before saving, retrying, failing, or completing queue state.
++- Firebase store lease/save/retry/fail/complete operations use Firestore-shaped transactions that re-read both queue and job documents before writes. Duplicate or expired workers cannot overwrite newer progress with stale expected versions.
++- `ClipJobWorker.run_lease()` checks the loaded job against the lease before every stage. Stale duplicate deliveries return the current job without media, OpenAI, storage, or delivery work.
++- Public owner HTTP routes no longer include `/jobs/{job_id}/advance`; the browser creates, polls owner-scoped state, fetches delivered results, and never starts media execution.
++- Worker and legacy direct-pipeline failures persist the same owner-safe generic failure reason. Raw exception text, stack traces, credentials, signed URLs, and source URI details stay out of durable failed-job API payloads and browser errors.
++
++## Tradeoffs
++- The Firestore trigger is `on_document_written` instead of create-only so retry releases to `queued` can wake a worker as well as initial creates. The handler no-ops unless the post-write queue payload is `queued`.
++- Owner-facing failed jobs intentionally show a generic failure reason. This sacrifices precise browser-visible diagnostics to keep credentials and signed URLs out of durable job state; operational detail belongs in backend logs.
++- Focused Firebase transaction tests use a deterministic Firestore-shaped fake rather than emulator IO, so they assert the transaction/precondition contract and duplicate behavior without adding emulator requirements to builder verification.
++
++## Alternatives rejected
++- Running the full pipeline synchronously inside `POST /jobs` was rejected because long media jobs would keep the owner request open and would not provide recoverable queue/retry semantics.
++- Keeping `/jobs/{job_id}/advance` as an authenticated owner compatibility path was rejected after review because any owner-facing route that calls `pipeline.advance(...)` violates backend-owned execution.
++- Sanitizing only the browser error was rejected because the unsafe text was already persisted in job state; the persistence boundary now stores only an owner-safe durable reason.
+diff --git a/.omp/line/runs/T10/handoff.md b/.omp/line/runs/T10/handoff.md
+new file mode 100644
+index 0000000..40e5d76
+--- /dev/null
++++ b/.omp/line/runs/T10/handoff.md
+@@ -0,0 +1,11 @@
++# T10 handoff
++
++- `main.py` now exports both public `api` and Firestore `clip_job_queue_worker` on `clip_job_queue/{job_id}` writes; the worker only runs for post-write `queue_state == "queued"`.
++- `ClipPipeline.create()` still writes `JobStateStore.save_and_enqueue(job, platform_ids)`; production execution starts from the Firestore trigger and `ClipJobWorker`, not browser HTTP.
++- Public owner HTTP routing intentionally has no `/jobs/{job_id}/advance` match and no route path that calls `pipeline.advance(...)`.
++- `JobExecutionLease` includes `state_history_step`; custom stores must CAS on owner, lease id, job version, and state-history step for save/retry/fail/complete.
++- `FirebaseJobStateStore` lease/save/retry/fail/complete paths re-read queue and job docs inside transactions before writing.
++- `ClipJobWorker.run_lease()` treats stale duplicate leases as no-ops before media/OpenAI/storage/delivery work.
++- Durable worker failures use the generic owner-safe reason: `Clip job failed during backend processing. Check worker logs and retry the upload if needed.`
++- `GET /jobs/{id}` also normalizes failed-job `failure_reason`, so older/raw persisted failures are not owner-visible through the API.
++- Focused coverage lives in `tests/test_job_worker.py`, `tests/test_http_api.py`, `tests/test_foundation.py::FirebaseEntrypointTests`, and `web/app.test.js`.
+diff --git a/.omp/line/runs/T10/plan.md b/.omp/line/runs/T10/plan.md
+new file mode 100644
+index 0000000..2cbac7d
+--- /dev/null
++++ b/.omp/line/runs/T10/plan.md
+@@ -0,0 +1,25 @@
++# T10 plan
++
++## Approach
++- Keep `ClipJobState` as the persisted workflow state machine and tighten the queue/lease layer around it instead of replacing it with a separate processing model.
++- Add a concrete Firebase Functions background entry point in `main.py` for `clip_job_queue` Firestore writes so production has a backend-owned worker trigger after `POST /jobs` durably records the job and queue intent.
++- Remove the owner-facing `/jobs/{job_id}/advance` execution path from the shared HTTP router; no public owner route may call `pipeline.advance(...)`.
++- Implement Firebase Firestore lease/save/retry/fail/complete operations with transactions and job-version/state-history compare-and-set checks so duplicate production workers cannot lease or save the same expected version.
++- Make `ClipJobWorker.run_lease()` validate the loaded job still matches the lease’s expected version and state-history step before any media/external stage work, acknowledging stale duplicate deliveries as no-ops.
++- Sanitize worker failure persistence to an owner-safe generic reason and prove unsafe exception details do not appear in API/browser-visible failed-job payloads.
++
++## Files expected to touch
++- `main.py`
++- `grand_wizard_backend/adapters.py`
++- `grand_wizard_backend/http_api.py`
++- `grand_wizard_backend/pipeline.py`
++- `tests/test_job_worker.py`
++- `tests/test_http_api.py`
++- `tests/test_foundation.py`
++- `web/app.test.js`
++- `.omp/line/runs/T10/{plan,decision,handoff}.md`
++
++## Focused verification plan
++- Focused Python unittest cases in `tests.test_job_worker` for local worker progression/retry plus stale lease no-op before external work.
++- Focused Python unittest cases for Firebase-shaped trigger construction, no owner advance route, Firestore transaction/precondition lease/CAS behavior, and safe failure serialization.
++- Focused browser API-contract test proving failed job errors expose only the durable sanitized failure reason and not unsafe source/credential data.
+diff --git a/.omp/line/runs/T10/task.md b/.omp/line/runs/T10/task.md
+new file mode 100644
+index 0000000..78a87b3
+--- /dev/null
++++ b/.omp/line/runs/T10/task.md
+@@ -0,0 +1,32 @@
++# T10 — Backend-owned job execution after job creation
++
++## Target
++Task T10 in `/Users/nahomamanuel/grandWizard/.omp/line/worktrees/T10` on branch `line/T10`. Run directory: `/Users/nahomamanuel/grandWizard/.omp/line/worktrees/T10/.omp/line/runs/T10`.
++
++## Context
++Context files read first inside the worktree:
++- `.omp/line/context/conventions.md`
++- `.omp/line/context/decisions.md`
++- `.omp/line/context/repo-map.md`
++- `.omp/line/context/vision.md`
++
++## Change
++Implement backend-owned job execution after `POST /jobs`, durable queue/outbox intent, worker lease/CAS/version semantics, idempotent retries, browser polling with zero owner-facing `/advance` calls, owner isolation, terminal failure surfacing, and focused backend/web tests. Use the existing typed `ClipJob` state machine and deterministic local test seams. If a new focused `tests/test_job_worker.py` is clearer, create it. Update `.omp/line/runs/T10/plan.md`, `.omp/line/runs/T10/decision.md`, and `.omp/line/runs/T10/handoff.md` and commit them with the implementation.
++
++## Acceptance criteria
++- Focused tests demonstrate create-plus-enqueue ordering/failure.
++- Focused tests demonstrate worker progression through persisted states.
++- Focused tests demonstrate lease/CAS duplicate delivery.
++- Focused tests demonstrate retry/restart behavior.
++- Focused tests demonstrate terminal failure persistence.
++- Focused tests demonstrate owner isolation.
++- Focused tests demonstrate browser polling/no-advance behavior.
++- Focused tests demonstrate failed-terminal handling.
++- Commit all changes.
++
++## Non-goals
++- No source edits outside the worktree.
++- No public multi-user accounts.
++- No browser-held service credentials.
++- No unrelated UI or media-quality redesign.
++- No project-wide test suites or formatters.
+diff --git a/grand_wizard_backend/adapters.py b/grand_wizard_backend/adapters.py
+index 21fb725..521566d 100644
+--- a/grand_wizard_backend/adapters.py
++++ b/grand_wizard_backend/adapters.py
+@@ -17,6 +17,9 @@ from .domain import (
+     ClipJob,
+     ClipJobId,
+     ClipJobState,
++    JobExecutionLease,
++    JobQueueIntent,
++    JobQueueState,
+     DeliveryManifest,
+     FullTextOutputArtifact,
+     HighlightId,
+@@ -57,31 +60,208 @@ from .ports import (
+ from .serialization import to_primitive
+ 
+ 
++def _state_history_step(job: ClipJob) -> int:
++    return job.state_history[-1].step
++
++
+ class LocalJobStateStore:
+-    def __init__(self) -> None:
++    def __init__(self, *, default_max_attempts: int = 3) -> None:
+         self._jobs: dict[ClipJobId, ClipJob] = {}
++        self._queue: dict[ClipJobId, JobQueueIntent] = {}
+         self._save_order: dict[ClipJobId, int] = {}
+         self._next_save_order = 0
++        self._default_max_attempts = default_max_attempts
++        self._lock = Lock()
+ 
+     def save(self, job: ClipJob) -> None:
+-        self._next_save_order += 1
+-        self._jobs[job.job_id] = job
+-        self._save_order[job.job_id] = self._next_save_order
++        with self._lock:
++            self._save(job)
++            intent = self._queue.get(job.job_id)
++            if intent is not None:
++                self._queue[job.job_id] = replace(intent, job_version=job.version)
++
++    def save_and_enqueue(self, job: ClipJob, platform_ids: tuple[PlatformId, ...]) -> None:
++        with self._lock:
++            self._save(job)
++            self._queue[job.job_id] = JobQueueIntent(
++                job_id=job.job_id,
++                owner_id=job.owner_id,
++                platform_ids=platform_ids,
++                max_attempts=self._default_max_attempts,
++                job_version=job.version,
++            )
+ 
+     def get(self, job_id: ClipJobId) -> ClipJob:
+-        try:
+-            return self._jobs[job_id]
+-        except KeyError as exc:
+-            raise KeyError(f"unknown clip job {job_id.value}") from exc
++        with self._lock:
++            try:
++                return self._jobs[job_id]
++            except KeyError as exc:
++                raise KeyError(f"unknown clip job {job_id.value}") from exc
+ 
+     def list_delivered(self, owner_id: str) -> tuple[ClipJob, ...]:
+         owner = owner_id.strip()
+-        jobs = (
+-            job
+-            for job in self._jobs.values()
+-            if job.owner_id == owner and job.state is ClipJobState.DELIVERED and job.delivery is not None
++        with self._lock:
++            jobs = (
++                job
++                for job in self._jobs.values()
++                if job.owner_id == owner and job.state is ClipJobState.DELIVERED and job.delivery is not None
++            )
++            return tuple(sorted(jobs, key=lambda job: self._save_order.get(job.job_id, 0), reverse=True))
++
++    def lease_next_job(
++        self,
++        owner_id: str,
++        *,
++        worker_id: str,
++        now_ms: int,
++        lease_ms: int,
++    ) -> JobExecutionLease | None:
++        owner = owner_id.strip()
++        if not owner:
++            raise ValueError("owner_id is required")
++        if not worker_id.strip():
++            raise ValueError("worker_id is required")
++        if lease_ms <= 0:
++            raise ValueError("lease_ms must be positive")
++        with self._lock:
++            ordered_job_ids = sorted(self._queue, key=lambda job_id: self._save_order.get(job_id, 0))
++            for job_id in ordered_job_ids:
++                intent = self._queue[job_id]
++                job = self._jobs.get(job_id)
++                if (
++                    job is None
++                    or intent.owner_id != owner
++                    or job.owner_id != owner
++                    or job.state in (ClipJobState.DELIVERED, ClipJobState.FAILED)
++                    or not intent.can_lease(now_ms)
++                ):
++                    continue
++                attempt = intent.attempts + 1
++                lease_id = f"{worker_id.strip()}:{job_id.value}:{attempt}"
++                leased = replace(
++                    intent,
++                    queue_state=JobQueueState.LEASED,
++                    attempts=attempt,
++                    lease_id=lease_id,
++                    leased_until_ms=now_ms + lease_ms,
++                    job_version=job.version,
++                )
++                self._queue[job_id] = leased
++                return JobExecutionLease(
++                    job_id=job_id,
++                    owner_id=owner,
++                    platform_ids=leased.platform_ids,
++                    lease_id=lease_id,
++                    job_version=job.version,
++                    state_history_step=_state_history_step(job),
++                    attempt=attempt,
++                    max_attempts=leased.max_attempts,
++                )
++        return None
++
++    def save_leased_job(self, lease: JobExecutionLease, job: ClipJob) -> JobExecutionLease | None:
++        with self._lock:
++            if not self._lease_matches(lease):
++                return None
++            current = self._jobs.get(lease.job_id)
++            if (
++                current is None
++                or current.version != lease.job_version
++                or _state_history_step(current) != lease.state_history_step
++                or job.job_id != lease.job_id
++                or job.owner_id != lease.owner_id
++            ):
++                return None
++            next_version = lease.job_version + 1
++            versioned_job = replace(job, version=next_version)
++            self._save(versioned_job)
++            intent = self._queue[lease.job_id]
++            self._queue[lease.job_id] = replace(intent, job_version=next_version)
++            return replace(lease, job_version=next_version, state_history_step=_state_history_step(versioned_job))
++
++    def release_leased_job_for_retry(self, lease: JobExecutionLease, reason: str) -> bool:
++        with self._lock:
++            if not self._lease_matches(lease):
++                return False
++            current = self._jobs.get(lease.job_id)
++            if current is None or current.version != lease.job_version or _state_history_step(current) != lease.state_history_step:
++                return False
++            intent = self._queue[lease.job_id]
++            self._queue[lease.job_id] = replace(
++                intent,
++                queue_state=JobQueueState.QUEUED,
++                lease_id=None,
++                leased_until_ms=0,
++                last_error=reason,
++            )
++            return True
++
++    def fail_leased_job(self, lease: JobExecutionLease, failed_job: ClipJob, reason: str) -> bool:
++        with self._lock:
++            if not self._lease_matches(lease):
++                return False
++            current = self._jobs.get(lease.job_id)
++            if (
++                current is None
++                or current.version != lease.job_version
++                or _state_history_step(current) != lease.state_history_step
++                or failed_job.job_id != lease.job_id
++                or failed_job.owner_id != lease.owner_id
++                or failed_job.state is not ClipJobState.FAILED
++            ):
++                return False
++            versioned_job = replace(failed_job, version=lease.job_version + 1)
++            self._save(versioned_job)
++            intent = self._queue[lease.job_id]
++            self._queue[lease.job_id] = replace(
++                intent,
++                queue_state=JobQueueState.FAILED,
++                lease_id=None,
++                leased_until_ms=0,
++                job_version=versioned_job.version,
++                last_error=reason,
++            )
++            return True
++
++    def complete_leased_job(self, lease: JobExecutionLease) -> bool:
++        with self._lock:
++            if not self._lease_matches(lease):
++                return False
++            current = self._jobs.get(lease.job_id)
++            if (
++                current is None
++                or current.version != lease.job_version
++                or _state_history_step(current) != lease.state_history_step
++                or current.state is not ClipJobState.DELIVERED
++            ):
++                return False
++            intent = self._queue[lease.job_id]
++            self._queue[lease.job_id] = replace(
++                intent,
++                queue_state=JobQueueState.COMPLETED,
++                lease_id=None,
++                leased_until_ms=0,
++                job_version=current.version,
++            )
++            return True
++
++    def queue_intent(self, job_id: ClipJobId) -> JobQueueIntent:
++        with self._lock:
++            return self._queue[job_id]
++
++    def _save(self, job: ClipJob) -> None:
++        self._next_save_order += 1
++        self._jobs[job.job_id] = job
++        self._save_order[job.job_id] = self._next_save_order
++
++    def _lease_matches(self, lease: JobExecutionLease) -> bool:
++        intent = self._queue.get(lease.job_id)
++        return (
++            intent is not None
++            and intent.queue_state is JobQueueState.LEASED
++            and intent.lease_id == lease.lease_id
++            and intent.owner_id == lease.owner_id
+         )
+-        return tuple(sorted(jobs, key=lambda job: self._save_order.get(job.job_id, 0), reverse=True))
+ 
+ 
+ 
+@@ -114,10 +294,22 @@ class FirebaseJobStateStore:
+         self._decode_job = decode_job
+ 
+     def save(self, job: ClipJob) -> None:
+-        self._firestore_client.collection("clip_jobs").document(job.job_id.value).set(to_primitive(job))
++        self._job_ref(job.job_id).set(to_primitive(job))
++
++    def save_and_enqueue(self, job: ClipJob, platform_ids: tuple[PlatformId, ...]) -> None:
++        intent = JobQueueIntent(
++            job_id=job.job_id,
++            owner_id=job.owner_id,
++            platform_ids=platform_ids,
++            job_version=job.version,
++        )
++        batch = self._firestore_client.batch()
++        batch.set(self._job_ref(job.job_id), to_primitive(job))
++        batch.set(self._queue_ref(job.job_id), to_primitive(intent))
++        batch.commit()
+ 
+     def get(self, job_id: ClipJobId) -> ClipJob:
+-        snapshot = self._firestore_client.collection("clip_jobs").document(job_id.value).get()
++        snapshot = self._job_ref(job_id).get()
+         data = snapshot.to_dict()
+         if data is None:
+             raise KeyError(f"unknown clip job {job_id.value}")
+@@ -140,6 +332,268 @@ class FirebaseJobStateStore:
+                     jobs.append(job)
+         return tuple(jobs)
+ 
++    def lease_next_job(
++        self,
++        owner_id: str,
++        *,
++        worker_id: str,
++        now_ms: int,
++        lease_ms: int,
++    ) -> JobExecutionLease | None:
++        owner = owner_id.strip()
++        if not owner:
++            raise ValueError("owner_id is required")
++        worker = worker_id.strip()
++        if not worker:
++            raise ValueError("worker_id is required")
++        if lease_ms <= 0:
++            raise ValueError("lease_ms must be positive")
++        query = self._firestore_client.collection("clip_job_queue").where("owner_id", "==", owner)
++        for snapshot in query.stream():
++            data = snapshot.to_dict()
++            if data is None:
++                continue
++            candidate = _decode_queue_intent(data)
++
++            def lease_candidate(transaction: Any) -> JobExecutionLease | None:
++                intent = self._transaction_queue_intent(transaction, candidate.job_id)
++                if intent is None or intent.owner_id != owner or not intent.can_lease(now_ms):
++                    return None
++                job = self._transaction_job(transaction, intent.job_id)
++                if (
++                    job is None
++                    or job.owner_id != owner
++                    or job.state in (ClipJobState.DELIVERED, ClipJobState.FAILED)
++                    or intent.job_version != job.version
++                ):
++                    return None
++                attempt = intent.attempts + 1
++                lease_id = f"{worker}:{intent.job_id.value}:{attempt}"
++                leased = replace(
++                    intent,
++                    queue_state=JobQueueState.LEASED,
++                    attempts=attempt,
++                    lease_id=lease_id,
++                    leased_until_ms=now_ms + lease_ms,
++                    job_version=job.version,
++                )
++                self._transaction_set(transaction, self._queue_ref(intent.job_id), to_primitive(leased))
++                return JobExecutionLease(
++                    job_id=intent.job_id,
++                    owner_id=owner,
++                    platform_ids=leased.platform_ids,
++                    lease_id=lease_id,
++                    job_version=job.version,
++                    state_history_step=_state_history_step(job),
++                    attempt=attempt,
++                    max_attempts=leased.max_attempts,
++                )
++
++            lease = self._run_transaction(lease_candidate)
++            if lease is not None:
++                return lease
++        return None
++
++    def save_leased_job(self, lease: JobExecutionLease, job: ClipJob) -> JobExecutionLease | None:
++        def save_progress(transaction: Any) -> JobExecutionLease | None:
++            intent = self._transaction_queue_intent(transaction, lease.job_id)
++            current = self._transaction_job(transaction, lease.job_id)
++            if (
++                intent is None
++                or current is None
++                or not _lease_matches(intent, lease)
++                or current.version != lease.job_version
++                or _state_history_step(current) != lease.state_history_step
++                or job.job_id != lease.job_id
++                or job.owner_id != lease.owner_id
++            ):
++                return None
++            versioned_job = replace(job, version=lease.job_version + 1)
++            self._transaction_set(transaction, self._job_ref(lease.job_id), to_primitive(versioned_job))
++            self._transaction_set(
++                transaction,
++                self._queue_ref(lease.job_id),
++                to_primitive(replace(intent, job_version=versioned_job.version)),
++            )
++            return replace(
++                lease,
++                job_version=versioned_job.version,
++                state_history_step=_state_history_step(versioned_job),
++            )
++
++        return self._run_transaction(save_progress)
++
++    def release_leased_job_for_retry(self, lease: JobExecutionLease, reason: str) -> bool:
++        def release_progress(transaction: Any) -> bool:
++            intent = self._transaction_queue_intent(transaction, lease.job_id)
++            current = self._transaction_job(transaction, lease.job_id)
++            if (
++                intent is None
++                or current is None
++                or not _lease_matches(intent, lease)
++                or current.version != lease.job_version
++                or _state_history_step(current) != lease.state_history_step
++            ):
++                return False
++            self._transaction_set(
++                transaction,
++                self._queue_ref(lease.job_id),
++                to_primitive(
++                    replace(
++                        intent,
++                        queue_state=JobQueueState.QUEUED,
++                        lease_id=None,
++                        leased_until_ms=0,
++                        last_error=reason,
++                    )
++                ),
++            )
++            return True
++
++        return self._run_transaction(release_progress)
++
++    def fail_leased_job(self, lease: JobExecutionLease, failed_job: ClipJob, reason: str) -> bool:
++        def fail_progress(transaction: Any) -> bool:
++            intent = self._transaction_queue_intent(transaction, lease.job_id)
++            current = self._transaction_job(transaction, lease.job_id)
++            if (
++                intent is None
++                or current is None
++                or not _lease_matches(intent, lease)
++                or current.version != lease.job_version
++                or _state_history_step(current) != lease.state_history_step
++                or failed_job.job_id != lease.job_id
++                or failed_job.owner_id != lease.owner_id
++                or failed_job.state is not ClipJobState.FAILED
++            ):
++                return False
++            versioned_job = replace(failed_job, version=lease.job_version + 1)
++            self._transaction_set(transaction, self._job_ref(lease.job_id), to_primitive(versioned_job))
++            self._transaction_set(
++                transaction,
++                self._queue_ref(lease.job_id),
++                to_primitive(
++                    replace(
++                        intent,
++                        queue_state=JobQueueState.FAILED,
++                        lease_id=None,
++                        leased_until_ms=0,
++                        job_version=versioned_job.version,
++                        last_error=reason,
++                    )
++                ),
++            )
++            return True
++
++        return self._run_transaction(fail_progress)
++
++    def complete_leased_job(self, lease: JobExecutionLease) -> bool:
++        def complete_progress(transaction: Any) -> bool:
++            intent = self._transaction_queue_intent(transaction, lease.job_id)
++            current = self._transaction_job(transaction, lease.job_id)
++            if (
++                intent is None
++                or current is None
++                or not _lease_matches(intent, lease)
++                or current.version != lease.job_version
++                or _state_history_step(current) != lease.state_history_step
++                or current.state is not ClipJobState.DELIVERED
++            ):
++                return False
++            self._transaction_set(
++                transaction,
++                self._queue_ref(lease.job_id),
++                to_primitive(
++                    replace(
++                        intent,
++                        queue_state=JobQueueState.COMPLETED,
++                        lease_id=None,
++                        leased_until_ms=0,
++                        job_version=current.version,
++                    )
++                ),
++            )
++            return True
++
++        return self._run_transaction(complete_progress)
++
++    def _run_transaction(self, callback: Callable[[Any], Any]) -> Any:
++        transaction_factory = getattr(self._firestore_client, "transaction", None)
++        if not callable(transaction_factory):
++            raise RuntimeError("Firestore client must provide transactions")
++        transaction = transaction_factory()
++        result = callback(transaction)
++        commit = getattr(transaction, "commit", None)
++        if callable(commit):
++            commit()
++        return result
++
++    def _transaction_queue_intent(self, transaction: Any, job_id: ClipJobId) -> JobQueueIntent | None:
++        snapshot = self._transaction_get(transaction, self._queue_ref(job_id))
++        data = snapshot.to_dict()
++        if data is None:
++            return None
++        return _decode_queue_intent(data)
++
++    def _transaction_job(self, transaction: Any, job_id: ClipJobId) -> ClipJob | None:
++        snapshot = self._transaction_get(transaction, self._job_ref(job_id))
++        data = snapshot.to_dict()
++        if data is None:
++            return None
++        return self._decode_job(data)
++
++    @staticmethod
++    def _transaction_get(transaction: Any, document_ref: Any) -> Any:
++        get = getattr(transaction, "get", None)
++        if callable(get):
++            return get(document_ref)
++        return document_ref.get(transaction=transaction)
++
++    @staticmethod
++    def _transaction_set(transaction: Any, document_ref: Any, data: Mapping[str, Any]) -> None:
++        set_doc = getattr(transaction, "set", None)
++        if callable(set_doc):
++            set_doc(document_ref, data)
++            return
++        document_ref.set(data, transaction=transaction)
++
++    def _job_ref(self, job_id: ClipJobId) -> Any:
++        return self._firestore_client.collection("clip_jobs").document(job_id.value)
++
++    def _queue_ref(self, job_id: ClipJobId) -> Any:
++        return self._firestore_client.collection("clip_job_queue").document(job_id.value)
++
++    def _queue_intent(self, job_id: ClipJobId) -> JobQueueIntent:
++        snapshot = self._queue_ref(job_id).get()
++        data = snapshot.to_dict()
++        if data is None:
++            raise KeyError(f"unknown queued clip job {job_id.value}")
++        return _decode_queue_intent(data)
++
++
++
++def _decode_queue_intent(data: Mapping[str, Any]) -> JobQueueIntent:
++    return JobQueueIntent(
++        job_id=ClipJobId(str(data["job_id"])),
++        owner_id=str(data["owner_id"]),
++        platform_ids=tuple(PlatformId(str(item)) for item in data.get("platform_ids", ())),
++        queue_state=JobQueueState(str(data["queue_state"])),
++        attempts=int(data.get("attempts", 0)),
++        max_attempts=int(data.get("max_attempts", 3)),
++        lease_id=str(data["lease_id"]) if data.get("lease_id") else None,
++        leased_until_ms=int(data.get("leased_until_ms", 0)),
++        job_version=int(data.get("job_version", 0)),
++        last_error=str(data["last_error"]) if data.get("last_error") else None,
++    )
++
++
++def _lease_matches(intent: JobQueueIntent, lease: JobExecutionLease) -> bool:
++    return (
++        intent.queue_state is JobQueueState.LEASED
++        and intent.lease_id == lease.lease_id
++        and intent.owner_id == lease.owner_id
++        and intent.job_id == lease.job_id
++    )
+ 
+ 
+ def _snapshot_updated_at(snapshot: Any) -> object:
+diff --git a/grand_wizard_backend/domain.py b/grand_wizard_backend/domain.py
+index 1be931a..26482b2 100644
+--- a/grand_wizard_backend/domain.py
++++ b/grand_wizard_backend/domain.py
+@@ -251,6 +251,70 @@ class JobStateEvent:
+     step: int
+ 
+ 
++
++class JobQueueState(str, Enum):
++    QUEUED = "queued"
++    LEASED = "leased"
++    COMPLETED = "completed"
++    FAILED = "failed"
++
++
++@dataclass(frozen=True, slots=True)
++class JobQueueIntent:
++    job_id: ClipJobId
++    owner_id: str
++    platform_ids: tuple[PlatformId, ...] = ()
++    queue_state: JobQueueState = JobQueueState.QUEUED
++    attempts: int = 0
++    max_attempts: int = 3
++    lease_id: str | None = None
++    leased_until_ms: int = 0
++    job_version: int = 0
++    last_error: str | None = None
++
++    def __post_init__(self) -> None:
++        if not self.owner_id.strip():
++            raise ValueError("owner_id cannot be blank")
++        if self.attempts < 0:
++            raise ValueError("attempts cannot be negative")
++        if self.max_attempts <= 0:
++            raise ValueError("max_attempts must be positive")
++        if self.job_version < 0:
++            raise ValueError("job_version cannot be negative")
++        if self.queue_state is JobQueueState.LEASED and not self.lease_id:
++            raise ValueError("leased jobs require lease_id")
++
++    def can_lease(self, now_ms: int) -> bool:
++        if self.queue_state is JobQueueState.QUEUED:
++            return True
++        return self.queue_state is JobQueueState.LEASED and self.leased_until_ms <= now_ms
++
++
++@dataclass(frozen=True, slots=True)
++class JobExecutionLease:
++    job_id: ClipJobId
++    owner_id: str
++    platform_ids: tuple[PlatformId, ...]
++    lease_id: str
++    job_version: int
++    state_history_step: int
++    attempt: int
++    max_attempts: int
++
++    def __post_init__(self) -> None:
++        if not self.owner_id.strip():
++            raise ValueError("owner_id cannot be blank")
++        if not self.lease_id.strip():
++            raise ValueError("lease_id cannot be blank")
++        if self.job_version < 0:
++            raise ValueError("job_version cannot be negative")
++        if self.state_history_step < 0:
++            raise ValueError("state_history_step cannot be negative")
++        if self.attempt <= 0:
++            raise ValueError("attempt must be positive")
++        if self.max_attempts <= 0:
++            raise ValueError("max_attempts must be positive")
++
+ @dataclass(frozen=True, slots=True)
+ class ClipJob:
+     job_id: ClipJobId
+@@ -266,6 +330,7 @@ class ClipJob:
+     highlight_text_outputs: tuple[HighlightTextOutputArtifact, ...] = ()
+     delivery: DeliveryManifest | None = None
+     failure_reason: str | None = None
++    version: int = 0
+ 
+     def __post_init__(self) -> None:
+         if not self.owner_id.strip():
+@@ -274,6 +339,8 @@ class ClipJob:
+             raise ValueError("state_history must end at the current state")
+         if self.state is ClipJobState.FAILED and not self.failure_reason:
+             raise ValueError("failed jobs require failure_reason")
++        if self.version < 0:
++            raise ValueError("job version cannot be negative")
+ 
+     def transition(self, state: ClipJobState, **changes: object) -> "ClipJob":
+         if self.state is ClipJobState.FAILED:
+diff --git a/grand_wizard_backend/http_api.py b/grand_wizard_backend/http_api.py
+index 32d4404..5e2343c 100644
+--- a/grand_wizard_backend/http_api.py
++++ b/grand_wizard_backend/http_api.py
+@@ -1,6 +1,6 @@
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ import json
+ from http import HTTPStatus
+ from typing import Callable, Mapping
+@@ -10,6 +10,7 @@ from .domain import ClipJob, ClipJobId, ClipJobState, PlatformId
+ from .pipeline import (
+     ClipPipeline,
+     RuntimeConfigurationError,
++    owner_safe_failure_reason,
+     runtime_pipeline_factory,
+     sample_video_request,
+     upload_session_creator_factory,
+@@ -85,15 +86,13 @@ def route(
+ 
+     make_pipeline = pipeline_factory or _default_pipeline_factory(runtime_settings)
+     if normalized_method == "POST" and normalized_path == "/jobs":
+-        return _create_job(make_pipeline, body)
++        return _create_job(make_pipeline, runtime_settings.owner_id, body)
+     if normalized_method == "GET" and normalized_path == "/jobs":
+         return _list_delivered_jobs(make_pipeline, runtime_settings.owner_id, query_params)
+     if normalized_method == "POST" and normalized_path == "/jobs/sample":
+         return _run_sample_job(make_pipeline)
+ 
+     job_id, job_action = _match_job_route(normalized_path)
+-    if normalized_method == "POST" and job_id and job_action == "advance":
+-        return _advance_job(make_pipeline, job_id, runtime_settings.owner_id, query_params, body)
+     if normalized_method == "GET" and job_id and job_action == "delivery":
+         return _get_job_delivery(make_pipeline, job_id, runtime_settings.owner_id, query_params)
+     if normalized_method == "GET" and job_id and job_action == "result":
+@@ -137,12 +136,14 @@ def _create_upload_session(
+     return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(session))
+ 
+ 
+-def _create_job(pipeline_factory: Callable[[], ClipPipeline], body: bytes | str | None) -> HttpJsonResponse:
++def _create_job(pipeline_factory: Callable[[], ClipPipeline], authenticated_owner_id: str, body: bytes | str | None) -> HttpJsonResponse:
+     request_payload = _json_payload(body)
+     if isinstance(request_payload, HttpJsonResponse):
+         return request_payload
+     try:
+         request = _create_request_from_payload(request_payload)
++        if request.owner_id != authenticated_owner_id.strip():
++            return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+         job = pipeline_factory().create(request)
+     except RuntimeConfigurationError as exc:
+         return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+@@ -152,47 +153,6 @@ def _create_job(pipeline_factory: Callable[[], ClipPipeline], body: bytes | str
+         return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job processing failed"})
+     return HttpJsonResponse(HTTPStatus.CREATED, to_primitive(ClipJobCreateResponse(job).job))
+ 
+-def _advance_job(
+-    pipeline_factory: Callable[[], ClipPipeline],
+-    job_id: str,
+-    authenticated_owner_id: str,
+-    query_params: Mapping[str, tuple[str, ...]],
+-    body: bytes | str | None,
+-) -> HttpJsonResponse:
+-    owner_id = _authenticated_owner_scope_from_optional_query(query_params, authenticated_owner_id)
+-    if isinstance(owner_id, HttpJsonResponse):
+-        return owner_id
+-    request_payload: Mapping[str, object] = {}
+-    if body not in (None, b"", ""):
+-        parsed_payload = _json_payload(body)
+-        if isinstance(parsed_payload, HttpJsonResponse):
+-            return parsed_payload
+-        request_payload = parsed_payload
+-    asserted_owner_id = _optional_owner_id_from_payload(request_payload)
+-    if isinstance(asserted_owner_id, HttpJsonResponse):
+-        return asserted_owner_id
+-    if asserted_owner_id is not None and asserted_owner_id != owner_id:
+-        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+-    try:
+-        pipeline = pipeline_factory()
+-        job = pipeline.job_store.get(ClipJobId(job_id))
+-        if job.owner_id != owner_id:
+-            return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+-        unknown_fields = sorted(str(key) for key in request_payload if key not in {"owner_id", "platform_ids", "platform_config_selection"})
+-        if unknown_fields:
+-            return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": f"unsupported advance request field {unknown_fields[0]}"})
+-        if request_payload.get("platform_config_selection") not in (None, "default"):
+-            return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": "platform_config_selection must be default when provided"})
+-        job = pipeline.advance(ClipJobId(job_id), platform_ids=_platform_ids(request_payload.get("platform_ids", ())))
+-    except RuntimeConfigurationError as exc:
+-        return HttpJsonResponse(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "runtime configuration error", "message": str(exc)})
+-    except KeyError:
+-        return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+-    except (TypeError, ValueError) as exc:
+-        return HttpJsonResponse(HTTPStatus.BAD_REQUEST, {"error": "invalid request", "message": _safe_message(exc)})
+-    except Exception:
+-        return HttpJsonResponse(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "job processing failed"})
+-    return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobStateResponse(job).job))
+ 
+ 
+ def _run_sample_job(pipeline_factory: Callable[[], ClipPipeline]) -> HttpJsonResponse:
+@@ -238,7 +198,7 @@ def _get_job(
+         return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+     if job.owner_id != owner_id:
+         return HttpJsonResponse(HTTPStatus.NOT_FOUND, {"error": "not found"})
+-    return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobStateResponse(job).job))
++    return HttpJsonResponse(HTTPStatus.OK, to_primitive(ClipJobStateResponse(_owner_safe_job_response(job)).job))
+ 
+ 
+ def _get_job_delivery(
+@@ -287,6 +247,12 @@ def _get_job_result(
+     return HttpJsonResponse(HTTPStatus.OK, to_primitive(response))
+ 
+ 
++def _owner_safe_job_response(job: ClipJob) -> ClipJob:
++    if job.state is not ClipJobState.FAILED:
++        return job
++    return replace(job, failure_reason=owner_safe_failure_reason(RuntimeError("stored failure reason hidden")))
++
++
+ def _library_item(job: ClipJob) -> ClipJobLibraryItem:
+     return ClipJobLibraryItem(
+         job_id=job.job_id,
+@@ -497,8 +463,6 @@ def _match_job_route(path: str) -> tuple[str | None, str | None]:
+         return parts[1], "delivery"
+     if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "result":
+         return parts[1], "result"
+-    if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "advance":
+-        return parts[1], "advance"
+     return None, None
+ 
+ 
+diff --git a/grand_wizard_backend/pipeline.py b/grand_wizard_backend/pipeline.py
+index f95952e..0033674 100644
+--- a/grand_wizard_backend/pipeline.py
++++ b/grand_wizard_backend/pipeline.py
+@@ -2,6 +2,7 @@ from __future__ import annotations
+ 
+ from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass
++from time import monotonic_ns
+ from typing import Callable
+ 
+ from .adapters import (
+@@ -38,6 +39,7 @@ from .ports import (
+     TextGenerationRequest,
+     TextGenerationService,
+     TranscriptionRequest,
++    JobExecutionLease,
+     TranscriptionService,
+ )
+ from .serialization import decode_clip_job
+@@ -69,6 +71,17 @@ _OPENAI_CLIENT_CONSTRUCTION_ERROR = (
+ )
+ 
+ _CLIP_ASSET_WORKER_LIMIT = 3
++_OWNER_SAFE_FAILURE_REASON = "Clip job failed during backend processing. Check worker logs and retry the upload if needed."
++
++
++def owner_safe_failure_reason(_exc: BaseException) -> str:
++    return _OWNER_SAFE_FAILURE_REASON
++
++
++def _lease_matches_loaded_job(job: ClipJob, lease: JobExecutionLease) -> bool:
++    return job.version == lease.job_version and job.state_history[-1].step == lease.state_history_step
++
++
+ 
+ 
+ class ClipPipeline:
+@@ -85,7 +98,7 @@ class ClipPipeline:
+ 
+     def create(self, request: ClipJobCreateRequest) -> ClipJob:
+         job = self._new_job(request)
+-        self._components.job_store.save(job)
++        self._components.job_store.save_and_enqueue(job, request.platform_ids)
+         return job
+ 
+     def run(self, request: ClipJobCreateRequest) -> ClipJob:
+@@ -94,55 +107,68 @@ class ClipPipeline:
+             job = self.advance(job.job_id, platform_ids=request.platform_ids)
+         return job
+ 
+-    def advance(self, job_id: ClipJobId, *, platform_ids: tuple[PlatformId, ...] = ()) -> ClipJob:
++    def advance(
++        self,
++        job_id: ClipJobId,
++        *,
++        platform_ids: tuple[PlatformId, ...] = (),
++        fail_on_error: bool = True,
++    ) -> ClipJob:
+         job = self._components.job_store.get(job_id)
+         if job.state in (ClipJobState.DELIVERED, ClipJobState.FAILED):
+             return job
+         try:
+-            if job.state is ClipJobState.CREATED:
+-                job = job.transition(ClipJobState.VIDEO_INGESTED)
+-            elif job.state is ClipJobState.VIDEO_INGESTED:
+-                job = self._extract_and_transcribe(job)
+-            elif job.state is ClipJobState.AUDIO_EXTRACTED:
+-                job = self._extract_and_transcribe(job)
+-            elif job.state is ClipJobState.TRANSCRIBED:
+-                highlight_result = self._components.highlight_selector.select(
+-                    HighlightSelectionRequest(
+-                        job_id=job.job_id,
+-                        source=job.source,
+-                        transcript_segments=job.transcript_segments,
+-                    )
+-                )
+-                job = job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlight_result.highlights)
+-            elif job.state is ClipJobState.HIGHLIGHTS_SELECTED:
+-                job = self._render_original_clips(job)
+-            elif job.state is ClipJobState.CLIPS_RENDERED:
+-                job = self._render_original_clips(job, record_clips_rendered=False)
+-            elif job.state is ClipJobState.NARRATION_ATTACHED:
+-                text_result = self._components.text_generator.generate(
+-                    TextGenerationRequest(
+-                        job_id=job.job_id,
+-                        source=job.source,
+-                        transcript_segments=job.transcript_segments,
+-                        highlights=job.highlights,
+-                        platform_configs=self._platform_configs_for_ids(platform_ids),
+-                    )
+-                )
+-                job = job.transition(
+-                    ClipJobState.TEXT_OUTPUTS_GENERATED,
+-                    full_text_output=text_result.full_text_output,
+-                    highlight_text_outputs=text_result.highlight_text_outputs,
+-                )
+-            elif job.state is ClipJobState.TEXT_OUTPUTS_GENERATED:
+-                delivery = self._components.delivery.deliver(job)
+-                job = job.transition(ClipJobState.DELIVERED, delivery=delivery)
+-            self._components.job_store.save(job)
+-            return job
++            next_job = self.advance_loaded(job, platform_ids=platform_ids)
++            self._components.job_store.save(next_job)
++            return next_job
+         except Exception as exc:
+-            failed_job = job.fail(str(exc))
+-            self._components.job_store.save(failed_job)
++            if fail_on_error:
++                failed_job = job.fail(owner_safe_failure_reason(exc))
++                self._components.job_store.save(failed_job)
+             raise
+ 
++    def advance_loaded(self, job: ClipJob, *, platform_ids: tuple[PlatformId, ...] = ()) -> ClipJob:
++        if job.state in (ClipJobState.DELIVERED, ClipJobState.FAILED):
++            return job
++        if job.state is ClipJobState.CREATED:
++            return job.transition(ClipJobState.VIDEO_INGESTED)
++        if job.state is ClipJobState.VIDEO_INGESTED:
++            return self._extract_and_transcribe(job)
++        if job.state is ClipJobState.AUDIO_EXTRACTED:
++            return self._extract_and_transcribe(job)
++        if job.state is ClipJobState.TRANSCRIBED:
++            highlight_result = self._components.highlight_selector.select(
++                HighlightSelectionRequest(
++                    job_id=job.job_id,
++                    source=job.source,
++                    transcript_segments=job.transcript_segments,
++                )
++            )
++            return job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlight_result.highlights)
++        if job.state is ClipJobState.HIGHLIGHTS_SELECTED:
++            return self._render_original_clips(job)
++        if job.state is ClipJobState.CLIPS_RENDERED:
++            return self._render_original_clips(job, record_clips_rendered=False)
++        if job.state is ClipJobState.NARRATION_ATTACHED:
++            text_result = self._components.text_generator.generate(
++                TextGenerationRequest(
++                    job_id=job.job_id,
++                    source=job.source,
++                    transcript_segments=job.transcript_segments,
++                    highlights=job.highlights,
++                    platform_configs=self._platform_configs_for_ids(platform_ids),
++                )
++            )
++            return job.transition(
++                ClipJobState.TEXT_OUTPUTS_GENERATED,
++                full_text_output=text_result.full_text_output,
++                highlight_text_outputs=text_result.highlight_text_outputs,
++            )
++        if job.state is ClipJobState.TEXT_OUTPUTS_GENERATED:
++            delivery = self._components.delivery.deliver(job)
++            return job.transition(ClipJobState.DELIVERED, delivery=delivery)
++        raise ValueError(f"unsupported job state {job.state.value}")
++
+     def _platform_configs_for_ids(self, platform_ids: tuple[PlatformId, ...]):
+         if not platform_ids:
+             return self._components.platform_registry.configs()
+@@ -200,6 +226,72 @@ class ClipPipeline:
+         return ClipJob(job_id=ClipJobId(f"job-{source_id.value}"), owner_id=request.owner_id, source=source)
+ 
+ 
++class ClipJobWorker:
++    def __init__(
++        self,
++        pipeline: ClipPipeline,
++        *,
++        lease_ms: int = 60_000,
++        clock_ms: Callable[[], int] | None = None,
++    ) -> None:
++        if lease_ms <= 0:
++            raise ValueError("lease_ms must be positive")
++        self._pipeline = pipeline
++        self._lease_ms = lease_ms
++        self._clock_ms = clock_ms or (lambda: monotonic_ns() // 1_000_000)
++
++    def run_once(self, owner_id: str, *, worker_id: str = "clip-worker") -> ClipJob | None:
++        lease = self._pipeline.job_store.lease_next_job(
++            owner_id,
++            worker_id=worker_id,
++            now_ms=self._clock_ms(),
++            lease_ms=self._lease_ms,
++        )
++        if lease is None:
++            return None
++        return self.run_lease(lease)
++
++    def run_until_idle(self, owner_id: str, *, worker_id: str = "clip-worker") -> ClipJob | None:
++        last_job: ClipJob | None = None
++        while True:
++            job = self.run_once(owner_id, worker_id=worker_id)
++            if job is None:
++                return last_job
++            last_job = job
++
++    def run_lease(self, lease: JobExecutionLease) -> ClipJob | None:
++        current_lease = lease
++        while True:
++            job = self._pipeline.job_store.get(current_lease.job_id)
++            if job.owner_id != current_lease.owner_id:
++                return None
++            if not _lease_matches_loaded_job(job, current_lease):
++                return job
++            if job.state is ClipJobState.DELIVERED:
++                self._pipeline.job_store.complete_leased_job(current_lease)
++                return self._pipeline.job_store.get(current_lease.job_id)
++            if job.state is ClipJobState.FAILED:
++                return job
++            try:
++                progressed = self._pipeline.advance_loaded(job, platform_ids=current_lease.platform_ids)
++            except Exception as exc:
++                reason = owner_safe_failure_reason(exc)
++                current = self._pipeline.job_store.get(current_lease.job_id)
++                if not _lease_matches_loaded_job(current, current_lease):
++                    return current
++                if current_lease.attempt >= current_lease.max_attempts:
++                    failed_job = current if current.state is ClipJobState.FAILED else current.fail(reason)
++                    if self._pipeline.job_store.fail_leased_job(current_lease, failed_job, reason):
++                        return self._pipeline.job_store.get(current_lease.job_id)
++                    return None
++                self._pipeline.job_store.release_leased_job_for_retry(current_lease, reason)
++                return current
++            next_lease = self._pipeline.job_store.save_leased_job(current_lease, progressed)
++            if next_lease is None:
++                return self._pipeline.job_store.get(current_lease.job_id)
++            current_lease = next_lease
++
++
+ def build_pipeline(components: PipelineComponents) -> ClipPipeline:
+     return ClipPipeline(components)
+ 
+diff --git a/grand_wizard_backend/ports.py b/grand_wizard_backend/ports.py
+index ef44cbf..0b1ac6f 100644
+--- a/grand_wizard_backend/ports.py
++++ b/grand_wizard_backend/ports.py
+@@ -7,6 +7,7 @@ from .domain import (
+     AudioBatch,
+     ClipJob,
+     ClipJobId,
++    JobExecutionLease,
+     DeliveryManifest,
+     FullTextOutputArtifact,
+     HighlightRange,
+@@ -234,12 +235,36 @@ class JobStateStore(Protocol):
+     def save(self, job: ClipJob) -> None:
+         """Persist the complete job state."""
+ 
++    def save_and_enqueue(self, job: ClipJob, platform_ids: tuple[PlatformId, ...]) -> None:
++        """Persist a newly-created job and its durable execution intent atomically."""
++
+     def get(self, job_id: ClipJobId) -> ClipJob:
+         """Load the latest complete job state."""
+ 
+     def list_delivered(self, owner_id: str) -> tuple[ClipJob, ...]:
+         """List delivered jobs for one owner, newest completed first."""
+ 
++    def lease_next_job(
++        self,
++        owner_id: str,
++        *,
++        worker_id: str,
++        now_ms: int,
++        lease_ms: int,
++    ) -> JobExecutionLease | None:
++        """Lease the next retryable job for one owner using compare-and-set semantics."""
++
++    def save_leased_job(self, lease: JobExecutionLease, job: ClipJob) -> JobExecutionLease | None:
++        """Persist worker progress if the lease and job version still match."""
++
++    def release_leased_job_for_retry(self, lease: JobExecutionLease, reason: str) -> bool:
++        """Release a leased job back to the queue after a retryable failure."""
++
++    def fail_leased_job(self, lease: JobExecutionLease, failed_job: ClipJob, reason: str) -> bool:
++        """Persist a terminal failed job if the lease and job version still match."""
++
++    def complete_leased_job(self, lease: JobExecutionLease) -> bool:
++        """Mark a delivered leased job's queue intent complete."""
+ class AssetStore(Protocol):
+     def put_bytes(self, asset_id: MediaAssetId, content_type: str, data: bytes) -> str:
+         """Persist asset bytes and return a delivery URI."""
+diff --git a/grand_wizard_backend/serialization.py b/grand_wizard_backend/serialization.py
+index 6884007..e63bd99 100644
+--- a/grand_wizard_backend/serialization.py
++++ b/grand_wizard_backend/serialization.py
+@@ -65,6 +65,7 @@ def decode_clip_job(payload: Mapping[str, Any]) -> ClipJob:
+         highlight_text_outputs=highlight_text_outputs,
+         delivery=_decode_delivery(payload.get("delivery")),
+         failure_reason=payload.get("failure_reason"),
++        version=_optional_int(payload, "version") or 0,
+     )
+ 
+ 
+@@ -206,6 +207,15 @@ def _int(payload: Mapping[str, Any], key: str) -> int:
+     return value
+ 
+ 
++def _optional_int(payload: Mapping[str, Any], key: str) -> int | None:
++    value = payload.get(key)
++    if value is None:
++        return None
++    if not isinstance(value, int):
++        raise ValueError(f"{key} must be an integer")
++    return value
++
++
+ def _ensure_mapping(value: object) -> Mapping[str, Any]:
+     if not isinstance(value, Mapping):
+         raise ValueError("expected object payload")
+diff --git a/main.py b/main.py
+index 3af0cdc..2b3119e 100644
+--- a/main.py
++++ b/main.py
+@@ -1,10 +1,13 @@
+ from __future__ import annotations
+ 
++from collections.abc import Mapping
++from typing import Any
++
+ from firebase_admin import firestore, initialize_app, storage
+-from firebase_functions import https_fn, options
++from firebase_functions import firestore_fn, https_fn, options
+ 
+ from grand_wizard_backend.http_api import route
+-from grand_wizard_backend.pipeline import runtime_pipeline_factory, upload_session_creator_factory
++from grand_wizard_backend.pipeline import ClipJobWorker, runtime_pipeline_factory, upload_session_creator_factory
+ from grand_wizard_backend.settings import RuntimeSettings
+ initialize_app()
+ 
+@@ -42,6 +45,39 @@ def api(req: https_fn.Request) -> https_fn.Response:
+     )
+ 
+ 
++@firestore_fn.on_document_written(
++    document="clip_job_queue/{job_id}",
++    region="us-central1",
++    timeout_sec=1800,
++    memory=options.MemoryOption.GB_2,
++    max_instances=1,
++)
++def clip_job_queue_worker(event: firestore_fn.Event[firestore_fn.Change[firestore_fn.DocumentSnapshot]]) -> None:
++    queue_payload = _event_after_payload(event)
++    if queue_payload is None or queue_payload.get("queue_state") != "queued":
++        return
++    owner_id = str(queue_payload.get("owner_id") or "").strip()
++    if not owner_id:
++        return
++    settings = RuntimeSettings.from_env()
++    pipeline = runtime_pipeline_factory(
++        settings,
++        firestore_client_factory=firestore.client,
++        storage_bucket_factory=lambda bucket_name: storage.bucket(bucket_name),
++    )()
++    ClipJobWorker(pipeline).run_once(owner_id, worker_id="firebase-firestore-trigger")
++
++
++def _event_after_payload(event: object) -> Mapping[str, Any] | None:
++    event_data = getattr(event, "data", None)
++    after = getattr(event_data, "after", None)
++    if after is None:
++        return None
++    to_dict = getattr(after, "to_dict", None)
++    payload = to_dict() if callable(to_dict) else None
++    return payload if isinstance(payload, Mapping) else None
++
++
+ def _request_path(req: https_fn.Request) -> str:
+     path = getattr(req, "path", "/") or "/"
+     if "?" in path:
+@@ -53,6 +89,7 @@ def _request_path(req: https_fn.Request) -> str:
+         query_string = query_string.decode("utf-8")
+     return f"{path}?{query_string}"
+ 
++
+ def _request_body(req: https_fn.Request) -> bytes:
+     get_data = getattr(req, "get_data", None)
+     if callable(get_data):
+diff --git a/tests/test_foundation.py b/tests/test_foundation.py
+index 45483a2..e6f6670 100644
+--- a/tests/test_foundation.py
++++ b/tests/test_foundation.py
+@@ -445,6 +445,7 @@ class FirebaseEntrypointTests(unittest.TestCase):
+     def test_firebase_function_entrypoint_loads_and_uses_shared_router_auth(self) -> None:
+         initialized = []
+         function_options = {}
++        firestore_options = {}
+ 
+         class FakeResponse:
+             def __init__(self, body: bytes, status: int, headers: dict[str, str]) -> None:
+@@ -466,6 +467,12 @@ class FirebaseEntrypointTests(unittest.TestCase):
+             Response=FakeResponse,
+             on_request=lambda **kwargs: function_options.update(kwargs) or (lambda handler: handler),
+         )
++        firebase_functions.firestore_fn = types.SimpleNamespace(
++            Event=object,
++            Change=object,
++            DocumentSnapshot=object,
++            on_document_written=lambda **kwargs: firestore_options.update(kwargs) or (lambda handler: handler),
++        )
+ 
+         previous_main = sys.modules.pop("main", None)
+         module_names = ("firebase_admin", "firebase_functions")
+@@ -480,6 +487,10 @@ class FirebaseEntrypointTests(unittest.TestCase):
+                 self.assertEqual(function_options["memory"], "2GiB")
+                 self.assertEqual(function_options["max_instances"], 1)
+                 self.assertEqual(function_options["concurrency"], 4)
++                self.assertEqual(firestore_options["document"], "clip_job_queue/{job_id}")
++                self.assertEqual(firestore_options["timeout_sec"], 1800)
++                self.assertEqual(firestore_options["memory"], "2GiB")
++                self.assertEqual(firestore_options["max_instances"], 1)
+                 rejected = main_module.api(types.SimpleNamespace(method="POST", path="/jobs/sample", headers={}))
+                 accepted = main_module.api(
+                     types.SimpleNamespace(
+@@ -506,6 +517,7 @@ class FirebaseEntrypointTests(unittest.TestCase):
+     def test_firebase_function_entrypoint_preserves_query_strings_for_owner_scoped_routes(self) -> None:
+         initialized = []
+         function_options = {}
++        firestore_options = {}
+ 
+         class FakeResponse:
+             def __init__(self, body: bytes, status: int, headers: dict[str, str]) -> None:
+@@ -543,6 +555,12 @@ class FirebaseEntrypointTests(unittest.TestCase):
+             Response=FakeResponse,
+             on_request=lambda **kwargs: function_options.update(kwargs) or (lambda handler: handler),
+         )
++        firebase_functions.firestore_fn = types.SimpleNamespace(
++            Event=object,
++            Change=object,
++            DocumentSnapshot=object,
++            on_document_written=lambda **kwargs: firestore_options.update(kwargs) or (lambda handler: handler),
++        )
+ 
+         previous_main = sys.modules.pop("main", None)
+         module_names = ("firebase_admin", "firebase_functions")
+@@ -569,9 +587,19 @@ class FirebaseEntrypointTests(unittest.TestCase):
+                 created = main_module.api(FakeRequest("POST", "/jobs", headers=auth_headers, body=create_body))
+                 self.assertEqual(created.status, 201)
+                 job_id = json.loads(created.body)["job_id"]
+-                job = pipeline.job_store.get(ClipJobId(job_id))
+-                while job.state is not ClipJobState.DELIVERED:
+-                    job = pipeline.advance(ClipJobId(job_id), platform_ids=(PlatformId("tiktok"),))
++                main_module.clip_job_queue_worker(
++                    types.SimpleNamespace(
++                        data=types.SimpleNamespace(
++                            after=types.SimpleNamespace(
++                                to_dict=lambda: {
++                                    "job_id": job_id,
++                                    "owner_id": "owner-browser",
++                                    "queue_state": "queued",
++                                }
++                            )
++                        )
++                    )
++                )
+ 
+                 library = main_module.api(
+                     FakeRequest("GET", "/jobs", query_string=b"owner_id=owner-browser", headers=auth_headers)
+@@ -595,11 +623,11 @@ class FirebaseEntrypointTests(unittest.TestCase):
+                         headers=auth_headers,
+                     )
+                 )
+-                advance_spoofed = main_module.api(
++                advance_removed = main_module.api(
+                     FakeRequest(
+                         "POST",
+                         f"/jobs/{job_id}/advance",
+-                        query_string=b"owner_id=other-owner",
++                        query_string=b"owner_id=owner-browser",
+                         headers=auth_headers,
+                         body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}).encode("utf-8"),
+                     )
+@@ -615,7 +643,7 @@ class FirebaseEntrypointTests(unittest.TestCase):
+             self.assertEqual(result_payload["job"]["job_id"], job_id)
+             self.assertEqual(result_payload["delivery"], result_payload["job"]["delivery"])
+             self.assertEqual(result_payload["source_video"]["download_url"], "local://uploads/owner-browser/cloud-query.mp4")
+-            for response in (state_spoofed, delivery_spoofed, advance_spoofed):
++            for response in (state_spoofed, delivery_spoofed, advance_removed):
+                 self.assertEqual(response.status, 404)
+                 self.assertEqual(json.loads(response.body), {"error": "not found"})
+                 self.assertNotIn("cloud-query.mp4", response.body.decode())
+diff --git a/tests/test_http_api.py b/tests/test_http_api.py
+index a46bcdd..81a4a27 100644
+--- a/tests/test_http_api.py
++++ b/tests/test_http_api.py
+@@ -9,6 +9,7 @@ from threading import Thread
+ from grand_wizard_backend.domain import ClipJobId, ClipJobState, PlatformId
+ from grand_wizard_backend.http_api import route
+ from grand_wizard_backend.pipeline import (
++    ClipJobWorker,
+     RuntimeConfigurationError,
+     build_local_pipeline,
+     build_runtime_pipeline,
+@@ -25,7 +26,11 @@ SAFE_FIREBASE_CONSTRUCTION_MESSAGE = (
+     "Firebase clients could not be constructed from production configuration; "
+     "verify Firebase credentials, project, billing, and storage bucket configuration"
+ )
+-
++SAFE_FAILURE_REASON = "Clip job failed during backend processing. Check worker logs and retry the upload if needed."
++UNSAFE_FAILURE_DETAIL = (
++    "Traceback (most recent call last): signed=https://storage.example/raw.mp4?X-Goog-Signature=abc "
++    "token=owner-secret gs://grand-wizard-uploads/owner-browser/private-source.mov"
++)
+ 
+ def create_payload(**overrides: object) -> dict[str, object]:
+     payload: dict[str, object] = {
+@@ -58,18 +63,19 @@ class JobHttpApiTests(unittest.TestCase):
+         self.pipeline_factory = lambda: self.pipeline
+ 
+     def advance_to_delivered(self, job_id: str, prefix: str = "") -> dict[str, object]:
+-        job: dict[str, object] = {"state": None}
+-        while job["state"] != ClipJobState.DELIVERED.value:
+-            response = route(
+-                "POST",
+-                f"{prefix}/jobs/{job_id}/advance",
+-                self.pipeline_factory,
+-                AUTH_HEADERS,
+-                self.settings,
+-                body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}),
+-            )
+-            self.assertEqual(response.status.value, 200)
+-            job = json.loads(response.body)
++        job_model = self.pipeline.job_store.get(ClipJobId(job_id))
++        while job_model.state is not ClipJobState.DELIVERED:
++            job_model = self.pipeline.advance(ClipJobId(job_id), platform_ids=(PlatformId("tiktok"),))
++        response = route(
++            "GET",
++            f"{prefix}/jobs/{job_id}",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++        )
++        self.assertEqual(response.status.value, 200)
++        job = json.loads(response.body)
++        self.assertEqual(job["state"], ClipJobState.DELIVERED.value)
+         return job
+ 
+     def advance_persisted_job_to_delivered(self, job_id: str) -> None:
+@@ -111,6 +117,48 @@ class JobHttpApiTests(unittest.TestCase):
+         self.assertEqual(manifest, delivered["delivery"])
+         self.assertEqual(manifest["clip_assets"][0]["source_range"], delivered["highlights"][0]["source_range"])
+ 
++    def test_create_route_rejects_spoofed_owner_before_enqueueing(self) -> None:
++        response = route(
++            "POST",
++            "/jobs",
++            self.pipeline_factory,
++            AUTH_HEADERS,
++            self.settings,
++            body=json.dumps(
++                create_payload(
++                    owner_id="other-owner",
++                    filename="spoofed-create.mp4",
++                    source_uri="local://uploads/other-owner/spoofed-create.mp4",
++                )
++            ),
++        )
++
++        self.assertEqual(response.status.value, 404)
++        self.assertEqual(json.loads(response.body), {"error": "not found"})
++        with self.assertRaises(KeyError):
++            self.pipeline.job_store.get(ClipJobId("job-other-owner-spoofed-create-mp4"))
++
++    def test_failed_terminal_job_state_surfaces_safe_failure_reason(self) -> None:
++        failed = self.pipeline.create(
++            build_local_create_request(
++                filename="failed-terminal.mp4",
++                source_uri="local://uploads/owner-browser/failed-terminal.mp4",
++            )
++        )
++        self.pipeline.job_store.save(failed.fail(UNSAFE_FAILURE_DETAIL))
++
++        response = route("GET", f"/jobs/{failed.job_id.value}", self.pipeline_factory, AUTH_HEADERS, self.settings)
++
++        self.assertEqual(response.status.value, 200)
++        payload = json.loads(response.body)
++        self.assertEqual(payload["state"], ClipJobState.FAILED.value)
++        self.assertEqual(payload["failure_reason"], SAFE_FAILURE_REASON)
++        body_text = response.body.decode()
++        self.assertNotIn("Traceback", body_text)
++        self.assertNotIn("owner-secret", body_text)
++        self.assertNotIn("X-Goog-Signature", body_text)
++        self.assertNotIn("gs://grand-wizard-uploads/owner-browser/private-source.mov", body_text)
++
+ 
+     def test_delivered_job_library_is_owner_scoped_delivered_only_and_newest_first(self) -> None:
+         older = route(
+@@ -138,21 +186,14 @@ class JobHttpApiTests(unittest.TestCase):
+         )
+         self.assertEqual(created.status.value, 201)
+ 
+-        rival = route(
+-            "POST",
+-            "/jobs",
+-            self.pipeline_factory,
+-            AUTH_HEADERS,
+-            self.settings,
+-            body=json.dumps(
+-                create_payload(
+-                    owner_id="other-owner",
+-                    filename="rival-delivered.mp4",
+-                    source_uri="local://uploads/other-owner/rival-delivered.mp4",
+-                )
+-            ),
++        rival = self.pipeline.create(
++            build_local_create_request(
++                owner_id="other-owner",
++                filename="rival-delivered.mp4",
++                source_uri="local://uploads/other-owner/rival-delivered.mp4",
++            )
+         )
+-        rival_job_id = json.loads(rival.body)["job_id"]
++        rival_job_id = rival.job_id.value
+         self.advance_persisted_job_to_delivered(rival_job_id)
+ 
+         newer = route(
+@@ -189,22 +230,14 @@ class JobHttpApiTests(unittest.TestCase):
+         self.assertEqual(json.loads(rival_result.body), {"error": "not found"})
+ 
+     def test_legacy_job_state_and_delivery_reads_are_bound_to_authenticated_owner(self) -> None:
+-        rival = route(
+-            "POST",
+-            "/jobs",
+-            self.pipeline_factory,
+-            AUTH_HEADERS,
+-            self.settings,
+-            body=json.dumps(
+-                create_payload(
+-                    owner_id="other-owner",
+-                    filename="rival-legacy-read.mp4",
+-                    source_uri="local://uploads/other-owner/rival-legacy-read.mp4",
+-                )
+-            ),
++        rival = self.pipeline.create(
++            build_local_create_request(
++                owner_id="other-owner",
++                filename="rival-legacy-read.mp4",
++                source_uri="local://uploads/other-owner/rival-legacy-read.mp4",
++            )
+         )
+-        self.assertEqual(rival.status.value, 201)
+-        rival_job_id = json.loads(rival.body)["job_id"]
++        rival_job_id = rival.job_id.value
+         self.advance_persisted_job_to_delivered(rival_job_id)
+ 
+         state_without_owner = route("GET", f"/jobs/{rival_job_id}", self.pipeline_factory, AUTH_HEADERS, self.settings)
+@@ -241,57 +274,37 @@ class JobHttpApiTests(unittest.TestCase):
+             self.assertNotIn("rival-legacy-read.mp4", response.body.decode())
+ 
+ 
+-    def test_advance_route_is_bound_to_authenticated_owner(self) -> None:
+-        rival = route(
+-            "POST",
+-            "/jobs",
+-            self.pipeline_factory,
+-            AUTH_HEADERS,
+-            self.settings,
+-            body=json.dumps(
+-                create_payload(
+-                    owner_id="other-owner",
+-                    filename="rival-advance-read.mp4",
+-                    source_uri="local://uploads/other-owner/rival-advance-read.mp4",
+-                )
+-            ),
++    def test_advance_route_is_not_owner_facing_and_never_executes_pipeline_advance(self) -> None:
++        created = self.pipeline.create(
++            build_local_create_request(
++                filename="advance-removed.mp4",
++                source_uri="local://uploads/owner-browser/advance-removed.mp4",
++            )
+         )
+-        self.assertEqual(rival.status.value, 201)
+-        rival_job_id = json.loads(rival.body)["job_id"]
+-        self.advance_persisted_job_to_delivered(rival_job_id)
++        calls = []
+ 
+-        without_owner = route(
+-            "POST",
+-            f"/jobs/{rival_job_id}/advance",
+-            self.pipeline_factory,
+-            AUTH_HEADERS,
+-            self.settings,
+-            body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}),
+-        )
+-        with_spoofed_query_owner = route(
++        def forbidden_advance(*_args, **_kwargs):  # type: ignore[no-untyped-def]
++            calls.append("advance")
++            raise AssertionError("public owner route must not advance jobs")
++
++        self.pipeline.advance = forbidden_advance  # type: ignore[method-assign]
++
++        response = route(
+             "POST",
+-            f"/jobs/{rival_job_id}/advance?owner_id=other-owner",
++            f"/jobs/{created.job_id.value}/advance",
+             self.pipeline_factory,
+             AUTH_HEADERS,
+             self.settings,
+             body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}),
+         )
+-        with_spoofed_body_owner = route(
+-            "POST",
+-            f"/jobs/{rival_job_id}/advance",
+-            self.pipeline_factory,
+-            AUTH_HEADERS,
+-            self.settings,
+-            body=json.dumps({"owner_id": "other-owner", "platform_ids": ["tiktok"], "platform_config_selection": "default"}),
+-        )
+ 
+-        for response in (without_owner, with_spoofed_query_owner, with_spoofed_body_owner):
+-            self.assertEqual(response.status.value, 404)
+-            self.assertEqual(json.loads(response.body), {"error": "not found"})
+-            body_text = response.body.decode()
+-            self.assertNotIn(rival_job_id, body_text)
+-            self.assertNotIn("other-owner", body_text)
+-            self.assertNotIn("rival-advance-read.mp4", body_text)
++        self.assertEqual(response.status.value, 404)
++        self.assertEqual(json.loads(response.body), {"error": "not found"})
++        self.assertEqual(calls, [])
++        self.assertEqual(self.pipeline.job_store.get(created.job_id).state, ClipJobState.CREATED)
++        body_text = response.body.decode()
++        self.assertNotIn(created.job_id.value, body_text)
++        self.assertNotIn("advance-removed.mp4", body_text)
+ 
+     def test_reopened_result_returns_delivery_detail_and_source_video_link_when_available(self) -> None:
+         create = route(
+@@ -527,7 +540,8 @@ class JobHttpApiTests(unittest.TestCase):
+         self.assertEqual(json.loads(state.body)["source"]["filename"], "firebase-path.mp4")
+ 
+     def test_local_http_server_keeps_job_store_across_create_get_delivery_requests(self) -> None:
+-        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(settings=self.settings))
++        server_pipeline = build_local_pipeline()
++        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(pipeline_factory=lambda: server_pipeline, settings=self.settings))
+         thread = Thread(target=server.serve_forever, daemon=True)
+         thread.start()
+         try:
+@@ -542,19 +556,15 @@ class JobHttpApiTests(unittest.TestCase):
+             created = json.loads(create_response.read())
+             create_connection.close()
+ 
+-            delivered = {"state": None}
+-            while delivered["state"] != ClipJobState.DELIVERED.value:
+-                advance_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+-                advance_connection.request(
+-                    "POST",
+-                    f"/jobs/{created['job_id']}/advance",
+-                    body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}),
+-                    headers={**AUTH_HEADERS, "Content-Type": "application/json"},
+-                )
+-                advance_response = advance_connection.getresponse()
+-                delivered = json.loads(advance_response.read())
+-                advance_connection.close()
+-                self.assertEqual(advance_response.status, 200)
++            delivered_job = ClipJobWorker(server_pipeline, clock_ms=lambda: 2_000).run_once(
++                "owner-browser",
++                worker_id="server-test-worker",
++            )
++            self.assertIsNotNone(delivered_job)
++            assert delivered_job is not None
++            delivered = json.loads(
++                route("GET", f"/jobs/{created['job_id']}", lambda: server_pipeline, AUTH_HEADERS, self.settings).body
++            )
+ 
+             state_connection = HTTPConnection("127.0.0.1", server.server_port, timeout=2)
+             state_connection.request("GET", f"/jobs/{created['job_id']}", headers=AUTH_HEADERS)
+@@ -935,12 +945,34 @@ def build_local_create_request(**overrides: object):
+ 
+ class RecordingFirestoreClient:
+     def __init__(self) -> None:
+-        self.documents: dict[str, dict] = {}
++        self.collections: dict[str, dict[str, dict]] = {"clip_jobs": {}, "clip_job_queue": {}}
++        self.documents = self.collections["clip_jobs"]
+ 
+     def collection(self, name: str):
+-        if name != "clip_jobs":
+-            raise AssertionError(name)
+-        return RecordingCollection(self.documents)
++        return RecordingCollection(self.collections.setdefault(name, {}))
++
++    def batch(self):
++        return RecordingBatch()
++
++    def transaction(self):
++        return RecordingTransaction()
++
++
++class RecordingBatch:
++    def __init__(self) -> None:
++        self._writes = []
++
++    def set(self, document_ref, payload: dict) -> None:
++        self._writes.append((document_ref, payload))
++
++    def commit(self) -> None:
++        for document_ref, payload in self._writes:
++            document_ref.set(payload)
++
++
++class RecordingTransaction(RecordingBatch):
++    def get(self, document_ref):
++        return document_ref.get(transaction=self)
+ 
+ 
+ class RecordingCollection:
+@@ -975,10 +1007,10 @@ class RecordingDocument:
+         self.documents = documents
+         self.document_id = document_id
+ 
+-    def set(self, payload: dict) -> None:
++    def set(self, payload: dict, transaction: object | None = None) -> None:
+         self.documents[self.document_id] = payload
+ 
+-    def get(self):
++    def get(self, transaction: object | None = None):
+         return RecordingSnapshot(self.documents.get(self.document_id))
+ 
+ 
+diff --git a/tests/test_job_worker.py b/tests/test_job_worker.py
+new file mode 100644
+index 0000000..d2a0359
+--- /dev/null
++++ b/tests/test_job_worker.py
+@@ -0,0 +1,412 @@
++from __future__ import annotations
++
++from copy import deepcopy
++from typing import Any, Mapping
++import unittest
++
++from grand_wizard_backend.adapters import (
++    DeterministicHighlightSelector,
++    DeterministicMediaProcessor,
++    DeterministicTextGenerationService,
++    DeterministicTranscriptionService,
++    FirebaseJobStateStore,
++    LocalAssetStore,
++    LocalDeliveryService,
++    LocalJobStateStore,
++)
++from grand_wizard_backend.domain import ClipJobId, ClipJobState, JobQueueState, PlatformId, WORKFLOW_STATES
++from grand_wizard_backend.pipeline import ClipJobWorker, ClipPipeline, PipelineComponents, build_pipeline
++from grand_wizard_backend.platforms import default_platform_registry
++from grand_wizard_backend.ports import ClipJobCreateRequest, TranscriptionRequest, TranscriptionResult
++from grand_wizard_backend.serialization import decode_clip_job
++
++SAFE_FAILURE_REASON = "Clip job failed during backend processing. Check worker logs and retry the upload if needed."
++UNSAFE_FAILURE_DETAIL = (
++    "Traceback (most recent call last): signed=https://storage.example/raw.mp4?X-Goog-Signature=abc "
++    "token=owner-secret gs://grand-wizard-uploads/owner-browser/private-source.mov"
++)
++
++
++def create_request(**overrides: object) -> ClipJobCreateRequest:
++    payload: dict[str, object] = {
++        "owner_id": "owner-browser",
++        "source_uri": "local://uploads/owner-browser/worker-source.mp4",
++        "filename": "worker-source.mp4",
++        "duration_ms": 900_000,
++        "content_type": "video/mp4",
++        "platform_ids": (PlatformId("tiktok"),),
++    }
++    payload.update(overrides)
++    return ClipJobCreateRequest(**payload)  # type: ignore[arg-type]
++
++
++class FlakyTranscriber:
++    def __init__(self, failures_before_success: int) -> None:
++        self._delegate = DeterministicTranscriptionService()
++        self._remaining_failures = failures_before_success
++        self.calls = 0
++
++    def transcribe(self, request: TranscriptionRequest) -> TranscriptionResult:
++        self.calls += 1
++        if self._remaining_failures > 0:
++            self._remaining_failures -= 1
++            raise RuntimeError(UNSAFE_FAILURE_DETAIL)
++        return self._delegate.transcribe(request)
++
++
++class AlwaysFailingTranscriber:
++    def __init__(self) -> None:
++        self.calls = 0
++
++    def transcribe(self, request: TranscriptionRequest) -> TranscriptionResult:
++        self.calls += 1
++        raise RuntimeError(UNSAFE_FAILURE_DETAIL)
++
++
++class FakeSnapshot:
++    def __init__(self, data: Mapping[str, Any] | None, *, document_id: str = "") -> None:
++        self._data = deepcopy(dict(data)) if data is not None else None
++        self.id = document_id
++        self.update_time = None
++        self.read_time = None
++
++    def to_dict(self) -> dict[str, Any] | None:
++        return deepcopy(self._data) if self._data is not None else None
++
++
++class FakeDocumentRef:
++    def __init__(self, client: "FakeFirestoreClient", collection_name: str, document_id: str) -> None:
++        self._client = client
++        self._collection_name = collection_name
++        self.id = document_id
++
++    def get(self, transaction: object | None = None) -> FakeSnapshot:
++        return FakeSnapshot(self._client._collections.get(self._collection_name, {}).get(self.id), document_id=self.id)
++
++    def set(self, data: Mapping[str, Any], transaction: object | None = None) -> None:
++        self._client._collections.setdefault(self._collection_name, {})[self.id] = deepcopy(dict(data))
++
++
++class FakeQuery:
++    def __init__(self, client: "FakeFirestoreClient", collection_name: str, filters: tuple[tuple[str, str, object], ...] = ()) -> None:
++        self._client = client
++        self._collection_name = collection_name
++        self._filters = filters
++
++    def where(self, field: str, operator: str, value: object) -> "FakeQuery":
++        if operator != "==":
++            raise ValueError("fake query only supports equality")
++        return FakeQuery(self._client, self._collection_name, (*self._filters, (field, operator, value)))
++
++    def stream(self) -> tuple[FakeSnapshot, ...]:
++        snapshots = []
++        for document_id, data in self._client._collections.get(self._collection_name, {}).items():
++            if all(data.get(field) == value for field, _operator, value in self._filters):
++                snapshots.append(FakeSnapshot(data, document_id=document_id))
++        return tuple(snapshots)
++
++
++class FakeCollectionRef(FakeQuery):
++    def document(self, document_id: str) -> FakeDocumentRef:
++        return FakeDocumentRef(self._client, self._collection_name, document_id)
++
++
++class FakeBatch:
++    def __init__(self, client: "FakeFirestoreClient") -> None:
++        self._client = client
++        self._writes: list[tuple[FakeDocumentRef, dict[str, Any]]] = []
++
++    def set(self, document_ref: FakeDocumentRef, data: Mapping[str, Any]) -> None:
++        self._writes.append((document_ref, deepcopy(dict(data))))
++
++    def commit(self) -> None:
++        for document_ref, data in self._writes:
++            document_ref.set(data)
++        self._client.batch_commits += 1
++
++
++class FakeTransaction:
++    def __init__(self, client: "FakeFirestoreClient") -> None:
++        self._client = client
++        self.read_paths: list[tuple[str, str]] = []
++        self.write_paths: list[tuple[str, str]] = []
++        self._writes: list[tuple[FakeDocumentRef, dict[str, Any]]] = []
++
++    def get(self, document_ref: FakeDocumentRef) -> FakeSnapshot:
++        self.read_paths.append((document_ref._collection_name, document_ref.id))
++        return document_ref.get(transaction=self)
++
++    def set(self, document_ref: FakeDocumentRef, data: Mapping[str, Any]) -> None:
++        self.write_paths.append((document_ref._collection_name, document_ref.id))
++        self._writes.append((document_ref, deepcopy(dict(data))))
++
++    def commit(self) -> None:
++        for document_ref, data in self._writes:
++            document_ref.set(data, transaction=self)
++        self._client.transactions.append(self)
++
++
++class FakeFirestoreClient:
++    def __init__(self) -> None:
++        self._collections: dict[str, dict[str, dict[str, Any]]] = {}
++        self.transactions: list[FakeTransaction] = []
++        self.batch_commits = 0
++
++    def collection(self, name: str) -> FakeCollectionRef:
++        self._collections.setdefault(name, {})
++        return FakeCollectionRef(self, name)
++
++    def batch(self) -> FakeBatch:
++        return FakeBatch(self)
++
++    def transaction(self) -> FakeTransaction:
++        return FakeTransaction(self)
++
++
++JobStoreForTests = LocalJobStateStore | FirebaseJobStateStore
++
++
++def pipeline_with_store(
++    store: JobStoreForTests | None = None,
++    transcriber: object | None = None,
++) -> tuple[ClipPipeline, JobStoreForTests]:
++    actual_store: JobStoreForTests = store or LocalJobStateStore()
++    asset_store = LocalAssetStore()
++    pipeline = build_pipeline(
++        PipelineComponents(
++            job_store=actual_store,
++            asset_store=asset_store,
++            media_processor=DeterministicMediaProcessor(asset_store),
++            transcriber=transcriber or DeterministicTranscriptionService(),
++            highlight_selector=DeterministicHighlightSelector(),
++            text_generator=DeterministicTextGenerationService(),
++            delivery=LocalDeliveryService(),
++            platform_registry=default_platform_registry(),
++        )
++    )
++    return pipeline, actual_store
++
++
++class JobWorkerTests(unittest.TestCase):
++    def test_create_persists_job_and_queue_intent_atomically(self) -> None:
++        pipeline, store = pipeline_with_store()
++        assert isinstance(store, LocalJobStateStore)
++        request = create_request(filename="queued-order.mp4")
++
++        job = pipeline.create(request)
++        intent = store.queue_intent(job.job_id)
++
++        self.assertEqual(store.get(job.job_id), job)
++        self.assertEqual(job.state, ClipJobState.CREATED)
++        self.assertEqual(job.version, 0)
++        self.assertEqual(intent.job_id, job.job_id)
++        self.assertEqual(intent.owner_id, "owner-browser")
++        self.assertEqual(intent.platform_ids, (PlatformId("tiktok"),))
++        self.assertEqual(intent.queue_state, JobQueueState.QUEUED)
++        self.assertEqual(intent.job_version, 0)
++
++    def test_create_does_not_leave_partial_job_when_enqueue_fails(self) -> None:
++        class FailingCreateStore(LocalJobStateStore):
++            def save_and_enqueue(self, job, platform_ids):  # type: ignore[no-untyped-def]
++                raise RuntimeError("durable queue write failed")
++
++        store = FailingCreateStore()
++        pipeline, _ = pipeline_with_store(store=store)
++        request = create_request(filename="queue-fail.mp4")
++        expected_job = pipeline._new_job(request)
++
++        with self.assertRaisesRegex(RuntimeError, "queue write failed"):
++            pipeline.create(request)
++
++        with self.assertRaises(KeyError):
++            store.get(expected_job.job_id)
++        with self.assertRaises(KeyError):
++            store.queue_intent(expected_job.job_id)
++
++    def test_worker_leases_and_progresses_job_to_persisted_delivery(self) -> None:
++        pipeline, store = pipeline_with_store()
++        assert isinstance(store, LocalJobStateStore)
++        job = pipeline.create(create_request())
++
++        delivered = ClipJobWorker(pipeline, clock_ms=lambda: 1_000).run_once("owner-browser", worker_id="worker-a")
++
++        self.assertIsNotNone(delivered)
++        assert delivered is not None
++        persisted = store.get(job.job_id)
++        intent = store.queue_intent(job.job_id)
++        self.assertEqual(delivered, persisted)
++        self.assertEqual(persisted.state, ClipJobState.DELIVERED)
++        self.assertEqual([event.state for event in persisted.state_history], list(WORKFLOW_STATES))
++        self.assertEqual(intent.queue_state, JobQueueState.COMPLETED)
++        self.assertEqual(intent.lease_id, None)
++        self.assertGreater(persisted.version, 0)
++        self.assertEqual(tuple(persisted.highlight_text_outputs[0].by_platform.keys()), (PlatformId("tiktok"),))
++
++    def test_lease_version_cas_rejects_duplicate_stale_delivery_progress(self) -> None:
++        transcriber = FlakyTranscriber(failures_before_success=0)
++        pipeline, store = pipeline_with_store(transcriber=transcriber)
++        assert isinstance(store, LocalJobStateStore)
++        job = pipeline.create(create_request(filename="duplicate-delivery.mp4"))
++        first_lease = store.lease_next_job("owner-browser", worker_id="worker-a", now_ms=0, lease_ms=1)
++        second_lease = store.lease_next_job("owner-browser", worker_id="worker-b", now_ms=2, lease_ms=1_000)
++        self.assertIsNotNone(first_lease)
++        self.assertIsNotNone(second_lease)
++        assert first_lease is not None and second_lease is not None
++
++        starting_job = store.get(job.job_id)
++        first_progress = pipeline.advance_loaded(starting_job, platform_ids=first_lease.platform_ids)
++        second_progress = pipeline.advance_loaded(starting_job, platform_ids=second_lease.platform_ids)
++        fresh_lease = store.save_leased_job(second_lease, second_progress)
++        stale_lease = store.save_leased_job(first_lease, first_progress)
++        stale_run = ClipJobWorker(pipeline).run_lease(first_lease)
++
++        self.assertIsNotNone(fresh_lease)
++        self.assertIsNone(stale_lease)
++        self.assertIsNotNone(stale_run)
++        assert fresh_lease is not None and stale_run is not None
++        self.assertEqual(stale_run.state, ClipJobState.VIDEO_INGESTED)
++        self.assertEqual(transcriber.calls, 0)
++        delivered = ClipJobWorker(pipeline).run_lease(fresh_lease)
++        self.assertIsNotNone(delivered)
++        assert delivered is not None
++        self.assertEqual(delivered.state, ClipJobState.DELIVERED)
++        self.assertEqual(store.complete_leased_job(first_lease), False)
++        self.assertEqual([event.state for event in delivered.state_history].count(ClipJobState.VIDEO_INGESTED), 1)
++
++    def test_retry_restarts_from_persisted_state_without_terminal_failure(self) -> None:
++        transcriber = FlakyTranscriber(failures_before_success=1)
++        pipeline, store = pipeline_with_store(transcriber=transcriber)
++        assert isinstance(store, LocalJobStateStore)
++        job = pipeline.create(create_request(filename="retry.mp4"))
++        worker = ClipJobWorker(pipeline, clock_ms=lambda: 10_000)
++
++        retryable = worker.run_once("owner-browser", worker_id="worker-a")
++
++        self.assertIsNotNone(retryable)
++        assert retryable is not None
++        self.assertEqual(retryable.state, ClipJobState.VIDEO_INGESTED)
++        retry_intent = store.queue_intent(job.job_id)
++        self.assertEqual(retry_intent.queue_state, JobQueueState.QUEUED)
++        self.assertEqual(retry_intent.attempts, 1)
++        self.assertEqual(retry_intent.last_error, SAFE_FAILURE_REASON)
++        self.assertIsNone(retryable.failure_reason)
++
++        delivered = worker.run_once("owner-browser", worker_id="worker-a")
++
++        self.assertIsNotNone(delivered)
++        assert delivered is not None
++        self.assertEqual(delivered.state, ClipJobState.DELIVERED)
++        self.assertEqual(store.queue_intent(job.job_id).queue_state, JobQueueState.COMPLETED)
++        self.assertEqual(store.queue_intent(job.job_id).attempts, 2)
++        self.assertEqual([event.state for event in delivered.state_history].count(ClipJobState.VIDEO_INGESTED), 1)
++        self.assertEqual(transcriber.calls, 2)
++
++    def test_terminal_failure_persists_safe_reason_after_retry_budget_is_exhausted(self) -> None:
++        store = LocalJobStateStore(default_max_attempts=2)
++        transcriber = AlwaysFailingTranscriber()
++        pipeline, store = pipeline_with_store(store=store, transcriber=transcriber)
++        assert isinstance(store, LocalJobStateStore)
++        job = pipeline.create(create_request(filename="terminal-failure.mp4"))
++        worker = ClipJobWorker(pipeline, clock_ms=lambda: 20_000)
++
++        first = worker.run_once("owner-browser", worker_id="worker-a")
++        terminal = worker.run_once("owner-browser", worker_id="worker-a")
++
++        self.assertIsNotNone(first)
++        self.assertIsNotNone(terminal)
++        assert terminal is not None
++        persisted = store.get(job.job_id)
++        intent = store.queue_intent(job.job_id)
++        self.assertEqual(persisted.state, ClipJobState.FAILED)
++        self.assertEqual(terminal.state, ClipJobState.FAILED)
++        self.assertEqual(persisted.failure_reason, SAFE_FAILURE_REASON)
++        self.assertEqual(intent.queue_state, JobQueueState.FAILED)
++        self.assertEqual(intent.attempts, 2)
++        self.assertEqual(intent.last_error, SAFE_FAILURE_REASON)
++        self.assertEqual(transcriber.calls, 2)
++        serialized = repr(persisted)
++        self.assertNotIn("Traceback", serialized)
++        self.assertNotIn("owner-secret", serialized)
++        self.assertNotIn("X-Goog-Signature", serialized)
++        self.assertNotIn("gs://grand-wizard-uploads/owner-browser/private-source.mov", serialized)
++
++    def test_worker_only_leases_jobs_for_the_requested_owner(self) -> None:
++        pipeline, store = pipeline_with_store()
++        assert isinstance(store, LocalJobStateStore)
++        own = pipeline.create(create_request(filename="own.mp4"))
++        rival = pipeline.create(
++            create_request(
++                owner_id="other-owner",
++                filename="rival.mp4",
++                source_uri="local://uploads/other-owner/rival.mp4",
++            )
++        )
++
++        delivered = ClipJobWorker(pipeline, clock_ms=lambda: 30_000).run_once("owner-browser", worker_id="worker-a")
++
++        self.assertIsNotNone(delivered)
++        assert delivered is not None
++        self.assertEqual(delivered.job_id, own.job_id)
++        self.assertEqual(store.get(own.job_id).state, ClipJobState.DELIVERED)
++        self.assertEqual(store.get(rival.job_id).state, ClipJobState.CREATED)
++        self.assertEqual(store.queue_intent(rival.job_id).queue_state, JobQueueState.QUEUED)
++
++    def test_firebase_store_transactions_enforce_lease_save_retry_fail_and_complete_cas(self) -> None:
++        firestore = FakeFirestoreClient()
++        store = FirebaseJobStateStore(firestore, decode_clip_job)
++        pipeline, _ = pipeline_with_store(store=store)
++        job = pipeline.create(create_request(filename="firebase-cas.mp4"))
++
++        first_lease = store.lease_next_job("owner-browser", worker_id="worker-a", now_ms=0, lease_ms=1)
++        active_duplicate = store.lease_next_job("owner-browser", worker_id="worker-b", now_ms=0, lease_ms=1_000)
++        second_lease = store.lease_next_job("owner-browser", worker_id="worker-b", now_ms=2, lease_ms=1_000)
++        self.assertIsNotNone(first_lease)
++        self.assertIsNone(active_duplicate)
++        self.assertIsNotNone(second_lease)
++        assert first_lease is not None and second_lease is not None
++
++        starting_job = store.get(job.job_id)
++        first_progress = pipeline.advance_loaded(starting_job, platform_ids=first_lease.platform_ids)
++        second_progress = pipeline.advance_loaded(starting_job, platform_ids=second_lease.platform_ids)
++        fresh_lease = store.save_leased_job(second_lease, second_progress)
++
++        self.assertIsNotNone(fresh_lease)
++        assert fresh_lease is not None
++        self.assertIsNone(store.save_leased_job(first_lease, first_progress))
++        self.assertFalse(store.release_leased_job_for_retry(first_lease, SAFE_FAILURE_REASON))
++        self.assertFalse(store.fail_leased_job(first_lease, store.get(job.job_id).fail(SAFE_FAILURE_REASON), SAFE_FAILURE_REASON))
++        self.assertTrue(store.release_leased_job_for_retry(fresh_lease, SAFE_FAILURE_REASON))
++
++        retry_lease = store.lease_next_job("owner-browser", worker_id="worker-c", now_ms=3, lease_ms=1_000)
++        self.assertIsNotNone(retry_lease)
++        assert retry_lease is not None
++        failed_job = store.get(job.job_id).fail(SAFE_FAILURE_REASON)
++        self.assertTrue(store.fail_leased_job(retry_lease, failed_job, SAFE_FAILURE_REASON))
++        self.assertFalse(store.complete_leased_job(retry_lease))
++        queue_doc = firestore._collections["clip_job_queue"][job.job_id.value]
++        persisted_job = store.get(job.job_id)
++        self.assertEqual(persisted_job.state, ClipJobState.FAILED)
++        self.assertEqual(persisted_job.failure_reason, SAFE_FAILURE_REASON)
++        self.assertEqual(queue_doc["queue_state"], JobQueueState.FAILED.value)
++        self.assertEqual(queue_doc["job_version"], persisted_job.version)
++        self.assertGreaterEqual(len(firestore.transactions), 8)
++        self.assertTrue(any(("clip_job_queue", job.job_id.value) in tx.read_paths for tx in firestore.transactions))
++        self.assertTrue(any(("clip_jobs", job.job_id.value) in tx.read_paths for tx in firestore.transactions))
++
++        complete_firestore = FakeFirestoreClient()
++        complete_store = FirebaseJobStateStore(complete_firestore, decode_clip_job)
++        complete_pipeline, _ = pipeline_with_store(store=complete_store)
++        complete_job = complete_pipeline.create(create_request(filename="firebase-complete.mp4"))
++        delivered = ClipJobWorker(complete_pipeline, clock_ms=lambda: 5_000).run_once("owner-browser", worker_id="worker-complete")
++
++        self.assertIsNotNone(delivered)
++        assert delivered is not None
++        self.assertEqual(delivered.state, ClipJobState.DELIVERED)
++        self.assertEqual(
++            complete_firestore._collections["clip_job_queue"][complete_job.job_id.value]["queue_state"],
++            JobQueueState.COMPLETED.value,
++        )
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/web/app.js b/web/app.js
+index dca81f0..f05d070 100644
+--- a/web/app.js
++++ b/web/app.js
+@@ -120,6 +120,10 @@
+     return normalizeBackendUrl(backendUrl) + "/jobs/" + encodeURIComponent(sanitizeText(jobId)) + "/result?owner_id=" + encodeURIComponent(sanitizeText(ownerId));
+   }
+ 
++  function jobStateUrl(backendUrl, jobId, ownerId) {
++    return normalizeBackendUrl(backendUrl) + "/jobs/" + encodeURIComponent(sanitizeText(jobId)) + "?owner_id=" + encodeURIComponent(sanitizeText(ownerId));
++  }
++
+ 
+   function stageFromStatus(stage, status) {
+     if (status === 401 || status === 403) {
+@@ -193,19 +197,35 @@
+     });
+   }
+ 
+-  function advanceJobUntilDelivered(fetchImpl, backendUrl, headers, job, advancePayload, progress) {
+-    function advance(currentJob) {
++  function pollJobUntilTerminal(fetchImpl, backendUrl, headers, job, ownerId, progress, waitImpl, pollDelayMs) {
++    var delay = typeof pollDelayMs === "number" && pollDelayMs > 0 ? pollDelayMs : 0;
++    function waitBeforeNextPoll() {
++      if (delay <= 0) {
++        return Promise.resolve();
++      }
++      return waitImpl(delay);
++    }
++    function poll(currentJob, shouldWait) {
+       if (currentJob && currentJob.state === "delivered") {
+         return currentJob;
+       }
++      if (currentJob && currentJob.state === "failed") {
++        throw new ConsoleError("job-process", "Clip job failed: " + sanitizeText(currentJob.failure_reason || "The worker recorded a terminal failure."), 0);
++      }
++      if (!currentJob || !sanitizeText(currentJob.job_id)) {
++        throw new ConsoleError("job-process", "Clip job response did not include a job id to poll.", 0);
++      }
+       progress("job-process", "active");
+-      return callJson(fetchImpl, backendUrl + "/jobs/" + encodeURIComponent(currentJob.job_id) + "/advance", {
+-        method: "POST",
+-        headers: headers,
+-        body: JSON.stringify(advancePayload)
+-      }, "job-process").then(advance);
++      return (shouldWait ? waitBeforeNextPoll() : Promise.resolve()).then(function () {
++        return callJson(fetchImpl, jobStateUrl(backendUrl, currentJob.job_id, ownerId), {
++          method: "GET",
++          headers: headers
++        }, "job-process");
++      }).then(function (nextJob) {
++        return poll(nextJob, true);
++      });
+     }
+-    return advance(job);
++    return poll(job, false);
+   }
+ 
+   function runWorkflow(options) {
+@@ -253,10 +273,16 @@
+       .then(function (payload) {
+         job = payload;
+         progress("job-create", "done");
+-        return advanceJobUntilDelivered(fetchImpl, backendUrl, headers, job, {
+-          platform_ids: options.platformIds,
+-          platform_config_selection: "default"
+-        }, progress);
++        return pollJobUntilTerminal(
++          fetchImpl,
++          backendUrl,
++          headers,
++          job,
++          options.ownerId,
++          progress,
++          options.waitImpl || function (ms) { return new Promise(function (resolve) { root.setTimeout(resolve, ms); }); },
++          options.pollDelayMs == null ? 2000 : Number(options.pollDelayMs)
++        );
+       })
+       .then(function (payload) {
+         job = payload;
+@@ -696,6 +722,7 @@
+     fetchLibrary: fetchLibrary,
+     formatMs: formatMs,
+     jobResultUrl: jobResultUrl,
++    jobStateUrl: jobStateUrl,
+     libraryUrl: libraryUrl,
+     loadSettings: loadSettings,
+     normalizeBackendUrl: normalizeBackendUrl,
+@@ -705,6 +732,7 @@
+     safeApiMessage: safeApiMessage,
+     saveSettings: saveSettings,
+     selectedPlatformIds: selectedPlatformIds,
++    pollJobUntilTerminal: pollJobUntilTerminal,
+     uploadBytesDirectly: uploadBytesDirectly
+   };
+ 
+diff --git a/web/app.test.js b/web/app.test.js
+index ee3be45..0d495ed 100644
+--- a/web/app.test.js
++++ b/web/app.test.js
+@@ -56,7 +56,7 @@ async function testPayloadBuilders() {
+ async function testWorkflowContract() {
+   const calls = [];
+   const file = makeFile();
+-  let advanceCalls = 0;
++  let pollCalls = 0;
+   const fetchImpl = async (url, options) => {
+     calls.push({ url, options });
+     if (url.endsWith("/uploads")) {
+@@ -88,12 +88,12 @@ async function testWorkflowContract() {
+         highlights: [{ highlight_id: "highlight-1", title: "Opening hook", reason: "Strong first beat", source_range: { start_ms: 1000, end_ms: 9000 } }]
+       });
+     }
+-    if (url.endsWith("/jobs/job-123/advance")) {
+-      advanceCalls += 1;
++    if (url.endsWith("/jobs/job-123?owner_id=owner-browser")) {
++      pollCalls += 1;
+       return response(200, {
+         job_id: "job-123",
+         owner_id: "owner-browser",
+-        state: advanceCalls === 1 ? "transcribed" : "delivered",
++        state: pollCalls === 1 ? "transcribed" : "delivered",
+         source: { filename: "match-film.mov", duration_ms: 61000, content_type: "video/quicktime" },
+         highlights: [{ highlight_id: "highlight-1", title: "Opening hook", reason: "Strong first beat", source_range: { start_ms: 1000, end_ms: 9000 } }]
+       });
+@@ -126,7 +126,8 @@ async function testWorkflowContract() {
+     contentType: "video/quicktime",
+     durationMs: 61000,
+     platformIds: ["tiktok", "youtube_shorts"],
+-    fetchImpl
++    fetchImpl,
++    pollDelayMs: 0
+   });
+ 
+   assert.equal(result.job.job_id, "job-123");
+@@ -160,13 +161,71 @@ async function testWorkflowContract() {
+   assert.equal(jobBody.source_uri, "gs://grand-wizard-uploads/owner-browser/match-film.mov");
+   assert.deepEqual(jobBody.platform_ids, ["tiktok", "youtube_shorts"]);
+ 
+-  const firstAdvance = calls[3];
+-  assert.equal(firstAdvance.url, "https://backend.example/jobs/job-123/advance");
+-  assert.equal(firstAdvance.options.method, "POST");
+-  assert.deepEqual(JSON.parse(firstAdvance.options.body).platform_ids, ["tiktok", "youtube_shorts"]);
+-  assert.equal(calls[4].url, "https://backend.example/jobs/job-123/advance");
++  const firstPoll = calls[3];
++  assert.equal(firstPoll.url, "https://backend.example/jobs/job-123?owner_id=owner-browser");
++  assert.equal(firstPoll.options.method, "GET");
++  assert.equal(calls[4].url, "https://backend.example/jobs/job-123?owner_id=owner-browser");
+   assert.equal(calls[5].url, "https://backend.example/jobs/job-123/result?owner_id=owner-browser");
+   assert.equal(calls[5].options.method, "GET");
++  assert.equal(calls.some((call) => call.url.indexOf("/advance") !== -1), false);
++}
++
++async function testWorkflowPollsFailedTerminalJobWithoutAdvance() {
++  const calls = [];
++  const file = makeFile({ name: "failure.mov" });
++  const fetchImpl = async (url, options) => {
++    calls.push({ url, options });
++    if (url.endsWith("/uploads")) {
++      return response(201, {
++        source_uri: "gs://grand-wizard-uploads/owner-browser/failure.mov",
++        filename: "failure.mov",
++        content_type: "video/quicktime",
++        upload: { method: "PUT", url: "https://storage-upload.example/failure", headers: { "Content-Type": "video/quicktime" } }
++      });
++    }
++    if (url === "https://storage-upload.example/failure") {
++      return response(200);
++    }
++    if (url.endsWith("/jobs")) {
++      return response(201, {
++        job_id: "job-failed",
++        owner_id: "owner-browser",
++        state: "created",
++        source: { filename: "failure.mov", duration_ms: 61000, content_type: "video/quicktime" }
++      });
++    }
++    if (url.endsWith("/jobs/job-failed?owner_id=owner-browser")) {
++      return response(200, {
++        job_id: "job-failed",
++        owner_id: "owner-browser",
++        state: "failed",
++        failure_reason: "Clip job failed during backend processing. Check worker logs and retry the upload if needed.",
++        source: { filename: "failure.mov", original_uri: "gs://grand-wizard-uploads/owner-browser/private-source.mov?X-Goog-Signature=abc&token=owner-secret", duration_ms: 61000, content_type: "video/quicktime" }
++      });
++    }
++    return response(404, { error: "not found" });
++  };
++
++  await assert.rejects(() => app.runWorkflow({
++    backendUrl: "https://backend.example/",
++    ownerToken: "fixture-owner-token",
++    ownerId: "owner-browser",
++    file,
++    contentType: "video/quicktime",
++    durationMs: 61000,
++    platformIds: ["tiktok"],
++    fetchImpl,
++    pollDelayMs: 0
++  }), (err) => {
++    assert.equal(err.stage, "job-process");
++    assert.match(err.message, /Clip job failed during backend processing/);
++    assert.equal(err.message.includes("Traceback"), false);
++    assert.equal(err.message.includes("owner-secret"), false);
++    assert.equal(err.message.includes("X-Goog-Signature"), false);
++    assert.equal(err.message.includes("gs://grand-wizard-uploads/owner-browser/private-source.mov"), false);
++    return true;
++  });
++  assert.equal(calls.some((call) => call.url.indexOf("/advance") !== -1), false);
+ }
+ 
+ async function testRenderDownloadLinks() {
+@@ -280,7 +339,8 @@ async function testSafeErrorStages() {
+     file,
+     contentType: "video/quicktime",
+     durationMs: 61000,
+-    platformIds: ["tiktok"]
++    platformIds: ["tiktok"],
++    pollDelayMs: 0
+   };
+ 
+   await rejectsStage("auth", () => app.runWorkflow(Object.assign({}, base, {
+@@ -343,6 +403,7 @@ async function testSafeErrorStages() {
+ async function main() {
+   await testPayloadBuilders();
+   await testWorkflowContract();
++  await testWorkflowPollsFailedTerminalJobWithoutAdvance();
+   await testRenderDownloadLinks();
+   await testLibraryFetchRenderAndUnavailableSource();
+   await testSafeErrorStages();

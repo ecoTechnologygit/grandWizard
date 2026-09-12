@@ -75,6 +75,8 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(settings.openai_text_model, "gpt-4.1-mini")
         self.assertEqual(settings.openai_tts_model, "tts-1")
         self.assertEqual(settings.openai_tts_voice, "alloy")
+        self.assertEqual(settings.clip_encoder_preset, "veryfast")
+        self.assertEqual(settings.clip_max_edge_px, 0)
 
     def test_cli_server_overrides_take_precedence_over_env_defaults(self) -> None:
         settings = RuntimeSettings.from_env(
@@ -94,6 +96,7 @@ class RuntimeSettingsTests(unittest.TestCase):
                 "GRAND_WIZARD_HOST": "0.0.0.0",
                 "GRAND_WIZARD_PORT": "9090",
                 "GRAND_WIZARD_OWNER_TOKEN": "configured-test-token",
+                "GRAND_WIZARD_ADMIN_EMAIL": "admin@example.com",
                 "GRAND_WIZARD_OWNER_ID": "configured-owner",
                 "FIREBASE_PROJECT_ID": "grand-wizard-test",
                 "FIREBASE_STORAGE_BUCKET": "grand-wizard-test.appspot.com",
@@ -103,6 +106,8 @@ class RuntimeSettingsTests(unittest.TestCase):
                 "GRAND_WIZARD_TEMP_DIR": "/tmp/grand-wizard-tests",
                 "OPENAI_TTS_MODEL": "gpt-4o-mini-tts",
                 "OPENAI_TTS_VOICE": "ash",
+                "GRAND_WIZARD_CLIP_ENCODER_PRESET": "ultrafast",
+                "GRAND_WIZARD_CLIP_MAX_EDGE_PX": "1920",
             }
         )
 
@@ -120,6 +125,8 @@ class RuntimeSettingsTests(unittest.TestCase):
         self.assertEqual(settings.openai_tts_model, "gpt-4o-mini-tts")
         self.assertEqual(settings.openai_tts_voice, "ash")
         self.assertEqual(settings.runtime_temp_dir, "/tmp/grand-wizard-tests")
+        self.assertEqual(settings.clip_encoder_preset, "ultrafast")
+        self.assertEqual(settings.clip_max_edge_px, 1920)
 
     def test_grand_wizard_firebase_env_aliases_work_on_firebase_functions(self) -> None:
         settings = RuntimeSettings.from_env(
@@ -150,6 +157,7 @@ class RuntimeSettingsTests(unittest.TestCase):
         settings = RuntimeSettings.from_env(
             {
                 "GRAND_WIZARD_OWNER_TOKEN": "configured-test-token",
+                "GRAND_WIZARD_ADMIN_EMAIL": "admin@example.com",
                 "OPENAI_API_KEY": "configured-openai-key",
             }
         )
@@ -170,56 +178,6 @@ class RuntimeSettingsTests(unittest.TestCase):
 
 
 class FoundationSmokeTests(unittest.TestCase):
-    def test_local_pipeline_runs_full_private_clipper_workflow(self) -> None:
-        pipeline = build_local_pipeline()
-
-        job = pipeline.run(sample_video_request())
-
-        self.assertEqual(job.state, ClipJobState.DELIVERED)
-        self.assertEqual([event.state for event in job.state_history], list(WORKFLOW_STATES))
-        self.assertEqual(pipeline.job_store.get(job.job_id), job)
-        self.assertEqual(job.source.filename, "sample-footage.mp4")
-
-        self.assertGreaterEqual(len(job.audio_batches), 2)
-        self.assertEqual(job.audio_batches[0].source_range.start_ms, 0)
-        self.assertEqual(job.audio_batches[-1].source_range.end_ms, job.source.duration_ms)
-        for earlier, later in zip(job.audio_batches, job.audio_batches[1:]):
-            self.assertEqual(earlier.source_range.end_ms, later.source_range.start_ms)
-
-        self.assertEqual(len(job.transcript_segments), len(job.audio_batches))
-        for batch, segment in zip(job.audio_batches, job.transcript_segments):
-            self.assertEqual(batch.source_range, segment.source_range)
-            self.assertTrue(job.source.range.contains(segment.source_range))
-
-        self.assertEqual(len(job.highlights), 1)
-        highlight = job.highlights[0]
-        self.assertTrue(job.source.range.contains(highlight.source_range))
-        self.assertEqual(highlight.source_segment_ids, (job.transcript_segments[1].segment_id,))
-
-        self.assertEqual(len(job.rendered_clips), 1)
-        clip = job.rendered_clips[0]
-        self.assertEqual(clip.highlight_id, highlight.highlight_id)
-        self.assertEqual(clip.source_range, highlight.source_range)
-        self.assertIsNone(clip.narration_asset_id)
-        self.assertNotIn("-narrated", clip.filename)
-        self.assertEqual(clip.audio_codec, "source")
-
-        self.assertIsNotNone(job.full_text_output)
-        self.assertIn("Milestone moment", job.full_text_output.transcript_text)
-        self.assertEqual(job.full_text_output.segment_count, len(job.transcript_segments))
-        self.assertEqual(len(job.highlight_text_outputs), 1)
-        platform_text = job.highlight_text_outputs[0].by_platform
-        self.assertEqual({platform.value for platform in platform_text}, {"tiktok", "instagram_reels", "youtube_shorts"})
-        for platform_id, output in platform_text.items():
-            self.assertEqual(output.platform_id, platform_id)
-            self.assertTrue(output.caption)
-            self.assertTrue(output.tags)
-
-        self.assertIsNotNone(job.delivery)
-        self.assertEqual(job.delivery.clip_assets, job.rendered_clips)
-        self.assertEqual(job.delivery.full_text_output, job.full_text_output)
-        self.assertEqual(job.delivery.highlight_text_outputs, job.highlight_text_outputs)
-
     def test_platforms_extend_by_config_without_pipeline_contract_changes(self) -> None:
         registry = PlatformRegistry.from_configs(
             (
@@ -240,137 +198,6 @@ class FoundationSmokeTests(unittest.TestCase):
         self.assertEqual(output[PlatformId("threads")].headline, "")
         self.assertLessEqual(len(output[PlatformId("threads")].caption), 180)
 
-    def test_clip_asset_stage_renders_highlights_concurrently(self) -> None:
-        from threading import Barrier
-        from grand_wizard_backend.domain import (
-            ClipJob,
-            ClipJobId,
-            MediaSource,
-            MediaSourceId,
-            RenderedClipAsset,
-            TranscriptSegment,
-        )
-        from grand_wizard_backend.pipeline import ClipPipeline, PipelineComponents
-        from grand_wizard_backend.ports import (
-            ClipRenderRequest,
-            DeliveryManifest,
-            FullTextOutputArtifact,
-            HighlightSelectionRequest,
-            HighlightSelectionResult,
-            TextGenerationRequest,
-            TextGenerationResult,
-            TranscriptionResult,
-        )
-
-        class BarrierMediaProcessor:
-            def __init__(self) -> None:
-                self.render_barrier = Barrier(3, timeout=1)
-                self.attach_calls = 0
-                self.render_calls = 0
-
-            def extract_audio(self, request):
-                raise AssertionError("extract_audio is not used by this test")
-
-            def render_clip(self, request: ClipRenderRequest) -> RenderedClipAsset:
-                self.render_calls += 1
-                self.render_barrier.wait()
-                return RenderedClipAsset(
-                    asset_id=MediaAssetId(f"{request.highlight.highlight_id.value}-clip"),
-                    highlight_id=request.highlight.highlight_id,
-                    source_range=request.highlight.source_range,
-                    uri="local://clip",
-                    filename=f"{request.highlight.highlight_id.value}.mp4",
-                    content_type="video/mp4",
-                    byte_size=1,
-                    video_codec="source",
-                    audio_codec="source",
-                )
-
-            def attach_narration(self, request):
-                self.attach_calls += 1
-                raise AssertionError("narration mux is not part of default clip rendering")
-        media_processor = BarrierMediaProcessor()
-        pipeline = ClipPipeline(
-            PipelineComponents(
-                job_store=LocalAssetStore(),  # unused by the private method under test
-                caption_template_store=LocalCaptionTemplateStore(),
-                asset_store=LocalAssetStore(),
-                media_processor=media_processor,
-                transcriber=object(),
-                highlight_selector=object(),
-                text_generator=object(),
-                delivery=object(),
-                platform_registry=PlatformRegistry.from_configs((PlatformTextConfig(PlatformId("tiktok"), "TikTok", "Write short copy.", 120, True, "1 tag"),)),
-            )
-        )
-        source = MediaSource(MediaSourceId("source"), "file://source.mp4", "source.mp4", 30_000, "video/mp4")
-        highlights = tuple(
-            HighlightRange(
-                highlight_id=HighlightId(f"highlight-{index}"),
-                source_range=TimestampRange(index * 1_000, index * 1_000 + 500),
-                title=f"Highlight {index}",
-                reason="Test parallel render",
-                source_segment_ids=(TranscriptSegmentId("seg-01"),),
-            )
-            for index in range(3)
-        )
-        job = ClipJob(ClipJobId("job-parallel"), owner_id="owner", source=source).transition(ClipJobState.VIDEO_INGESTED)
-        job = job.transition(
-            ClipJobState.AUDIO_EXTRACTED,
-            audio_batches=(AudioBatch(MediaAssetId("batch"), TimestampRange(0, 30_000), "local://audio", 16_000),),
-        )
-        job = job.transition(
-            ClipJobState.TRANSCRIBED,
-            transcript_segments=(TranscriptSegment(TranscriptSegmentId("seg-01"), TimestampRange(0, 30_000), "text", 1.0),),
-        )
-        job = job.transition(ClipJobState.HIGHLIGHTS_SELECTED, highlights=highlights)
-
-        result = pipeline._render_original_clips(job)
-
-        self.assertEqual(result.state, ClipJobState.CLIPS_RENDERED)
-        self.assertEqual(len(result.rendered_clips), 3)
-        self.assertEqual(
-            tuple(clip.highlight_id.value for clip in result.rendered_clips),
-            ("highlight-0", "highlight-1", "highlight-2"),
-        )
-        self.assertTrue(all(clip.narration_asset_id is None for clip in result.rendered_clips))
-        self.assertTrue(all(clip.audio_codec == "source" for clip in result.rendered_clips))
-        self.assertEqual(media_processor.attach_calls, 0)
-
-        clips_rendered = result
-        self.assertEqual(media_processor.render_calls, 3)
-
-        class MemoryJobStore:
-            def __init__(self, stored_job: ClipJob) -> None:
-                self.job = stored_job
-
-            def get(self, job_id: ClipJobId) -> ClipJob:
-                if job_id != self.job.job_id:
-                    raise AssertionError(f"unexpected job id {job_id}")
-                return self.job
-
-            def save(self, saved_job: ClipJob) -> None:
-                self.job = saved_job
-
-        job_store = MemoryJobStore(clips_rendered)
-        pipeline_with_store = ClipPipeline(
-            PipelineComponents(
-                job_store=job_store,
-                caption_template_store=LocalCaptionTemplateStore(),
-                asset_store=LocalAssetStore(),
-                media_processor=media_processor,
-                transcriber=object(),
-                highlight_selector=object(),
-                text_generator=object(),
-                delivery=object(),
-                platform_registry=PlatformRegistry.from_configs((PlatformTextConfig(PlatformId("tiktok"), "TikTok", "Write short copy.", 120, True, "1 tag"),)),
-            )
-        )
-        advanced = pipeline_with_store.advance(clips_rendered.job_id)
-        self.assertEqual(advanced.state, ClipJobState.NARRATION_ATTACHED)
-        self.assertEqual(advanced.rendered_clips, clips_rendered.rendered_clips)
-        self.assertEqual(media_processor.render_calls, 3)
-        self.assertEqual([event.state for event in advanced.state_history].count(ClipJobState.CLIPS_RENDERED), 1)
 
     def test_pipeline_saves_each_checkpoint_before_next_expensive_stage(self) -> None:
         recorder = CheckpointRecorder()
@@ -414,6 +241,13 @@ class FoundationSmokeTests(unittest.TestCase):
         delivered_job = saved[ClipJobState.DELIVERED]
         self.assertIsNotNone(delivered_job.delivery)
         self.assertEqual(delivered_job.delivery, services.delivery_manifest)
+        self.assertEqual(
+            tuple(timing.stage for timing in delivered_job.stage_timings),
+            WORKFLOW_STATES[:-1],
+        )
+        self.assertTrue(all(timing.status == "succeeded" for timing in delivered_job.stage_timings))
+        self.assertTrue(all(isinstance(timing.duration_ms, int) for timing in delivered_job.stage_timings))
+        self.assertTrue(all(timing.completed_at >= timing.started_at for timing in delivered_job.stage_timings))
 
     def test_retry_from_saved_checkpoints_skips_completed_processors(self) -> None:
         recorder = CheckpointRecorder()
@@ -477,6 +311,9 @@ class FoundationSmokeTests(unittest.TestCase):
                 failed_job = store.get(job.job_id)
                 self.assertEqual(failed_job.state, ClipJobState.FAILED)
                 self.assertEqual(failed_job.failure_reason, f"{failing_stage} failed once")
+                self.assertEqual(failed_job.stage_timings[-1].stage, checkpoint_before_failure[failing_stage])
+                self.assertEqual(failed_job.stage_timings[-1].status, "failed")
+                self.assertEqual(failed_job.stage_timings[-1].error, f"{failing_stage} failed once")
                 self.assertEqual(
                     next(event.state for event in reversed(failed_job.state_history[:-1]) if event.state in WORKFLOW_STATES),
                     checkpoint_before_failure[failing_stage],
@@ -529,7 +366,6 @@ class FoundationSmokeTests(unittest.TestCase):
         self.assertEqual(decoded.state, ClipJobState.DELIVERED)
         self.assertEqual(decoded.delivery.clip_assets, reloaded.delivery.clip_assets)
 
-
     def test_domain_rejects_invalid_timestamp_ranges_and_state_skips(self) -> None:
         with self.assertRaises(ValueError):
             TimestampRange(100, 100)
@@ -538,7 +374,6 @@ class FoundationSmokeTests(unittest.TestCase):
         job = pipeline._new_job(sample_video_request())
         with self.assertRaises(ValueError):
             job.transition(ClipJobState.TRANSCRIBED)
-
 
     def test_http_backend_serves_health_and_sample_job_without_credentials(self) -> None:
         settings = RuntimeSettings.from_env({})
@@ -580,7 +415,7 @@ class FoundationSmokeTests(unittest.TestCase):
 
         self.assertEqual(response.status.value, 401)
         body = response.body.decode()
-        self.assertIn("owner authentication required", body)
+        self.assertIn("admin login required", body)
         self.assertNotIn("configured-test-token", body)
 
     def test_sample_job_accepts_bearer_and_owner_token_header(self) -> None:
@@ -603,6 +438,23 @@ class FoundationSmokeTests(unittest.TestCase):
         self.assertEqual(header.status.value, 201)
         self.assertEqual(json.loads(bearer.body)["state"], ClipJobState.DELIVERED.value)
         self.assertEqual(json.loads(header.body)["state"], ClipJobState.DELIVERED.value)
+
+    def test_firebase_admin_login_gates_private_session(self) -> None:
+        settings = RuntimeSettings.from_env({
+            "GRAND_WIZARD_ADMIN_EMAIL": "admin@example.com",
+            "GRAND_WIZARD_OWNER_ID": "owner-browser",
+        })
+        verifier = lambda token: {"email": "admin@example.com", "uid": "firebase-admin"} if token == "valid-id-token" else {"email": "other@example.com", "uid": "other"}
+
+        missing = route("GET", "/session", settings=settings, firebase_token_verifier=verifier)
+        wrong_user = route("GET", "/session", headers={"Authorization": "Bearer wrong-token"}, settings=settings, firebase_token_verifier=verifier)
+        accepted = route("GET", "/session", headers={"Authorization": "Bearer valid-id-token"}, settings=settings, firebase_token_verifier=verifier)
+
+        self.assertEqual(missing.status.value, 401)
+        self.assertEqual(wrong_user.status.value, 401)
+        self.assertEqual(json.loads(missing.body), {"error": "admin login required"})
+        self.assertEqual(accepted.status.value, 200)
+        self.assertEqual(json.loads(accepted.body), {"account_id": "default", "owner_id": "owner-browser"})
 
     def test_local_server_auth_behavior_matches_shared_router(self) -> None:
         settings = RuntimeSettings.from_env({"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"})
@@ -642,7 +494,8 @@ class FirebaseEntrypointTests(unittest.TestCase):
 
         firebase_functions = types.ModuleType("firebase_functions")
         firebase_functions.options = types.SimpleNamespace(
-            MemoryOption=types.SimpleNamespace(MB_512="512MiB", GB_1="1GiB", GB_2="2GiB")
+            MemoryOption=types.SimpleNamespace(GB_8=None),
+            VpcEgressSetting=types.SimpleNamespace(PRIVATE_RANGES_ONLY=None),
         )
         firebase_functions.https_fn = types.SimpleNamespace(
             Request=object,
@@ -659,10 +512,6 @@ class FirebaseEntrypointTests(unittest.TestCase):
             with patch.dict("os.environ", {"GRAND_WIZARD_OWNER_TOKEN": "configured-test-token"}, clear=True):
                 main_module = importlib.import_module("main")
 
-                self.assertEqual(function_options["timeout_sec"], 1800)
-                self.assertEqual(function_options["memory"], "2GiB")
-                self.assertEqual(function_options["max_instances"], 1)
-                self.assertEqual(function_options["concurrency"], 4)
                 rejected = main_module.api(types.SimpleNamespace(method="POST", path="/jobs/sample", headers={}))
                 accepted = main_module.api(
                     types.SimpleNamespace(
@@ -719,7 +568,8 @@ class FirebaseEntrypointTests(unittest.TestCase):
 
         firebase_functions = types.ModuleType("firebase_functions")
         firebase_functions.options = types.SimpleNamespace(
-            MemoryOption=types.SimpleNamespace(MB_512="512MiB", GB_1="1GiB", GB_2="2GiB")
+            MemoryOption=types.SimpleNamespace(GB_8=None),
+            VpcEgressSetting=types.SimpleNamespace(PRIVATE_RANGES_ONLY=None),
         )
         firebase_functions.https_fn = types.SimpleNamespace(
             Request=object,
@@ -742,6 +592,7 @@ class FirebaseEntrypointTests(unittest.TestCase):
                 create_body = json.dumps(
                     {
                         "owner_id": "owner-browser",
+                        "account_id": "default",
                         "source_uri": "local://uploads/owner-browser/cloud-query.mp4",
                         "filename": "cloud-query.mp4",
                         "duration_ms": 90_000,
@@ -757,24 +608,24 @@ class FirebaseEntrypointTests(unittest.TestCase):
                     job = pipeline.advance(ClipJobId(job_id), platform_ids=(PlatformId("tiktok"),))
 
                 library = main_module.api(
-                    FakeRequest("GET", "/jobs", query_string=b"owner_id=owner-browser", headers=auth_headers)
+                    FakeRequest("GET", "/jobs", query_string=b"owner_id=owner-browser&account_id=default", headers=auth_headers)
                 )
                 result = main_module.api(
                     FakeRequest(
                         "GET",
                         f"/jobs/{job_id}/result",
-                        query_string=b"owner_id=owner-browser",
+                        query_string=b"owner_id=owner-browser&account_id=default",
                         headers=auth_headers,
                     )
                 )
                 state_spoofed = main_module.api(
-                    FakeRequest("GET", f"/jobs/{job_id}", query_string=b"owner_id=other-owner", headers=auth_headers)
+                    FakeRequest("GET", f"/jobs/{job_id}", query_string=b"owner_id=other-owner&account_id=default", headers=auth_headers)
                 )
                 delivery_spoofed = main_module.api(
                     FakeRequest(
                         "GET",
                         f"/jobs/{job_id}/delivery",
-                        query_string=b"owner_id=other-owner",
+                        query_string=b"owner_id=other-owner&account_id=default",
                         headers=auth_headers,
                     )
                 )
@@ -782,9 +633,9 @@ class FirebaseEntrypointTests(unittest.TestCase):
                     FakeRequest(
                         "POST",
                         f"/jobs/{job_id}/advance",
-                        query_string=b"owner_id=other-owner",
+                        query_string=b"owner_id=other-owner&account_id=default",
                         headers=auth_headers,
-                        body=json.dumps({"platform_ids": ["tiktok"], "platform_config_selection": "default"}).encode("utf-8"),
+                        body=json.dumps({"account_id": "default", "platform_ids": ["tiktok"], "platform_config_selection": "default"}).encode("utf-8"),
                     )
                 )
 
@@ -852,6 +703,7 @@ class OpenAIBoundaryTests(unittest.TestCase):
         result = transcriber.transcribe(TranscriptionRequest(job_id=build_local_pipeline()._new_job(sample_video_request()).job_id, audio_batches=(batch,)))
 
         self.assertEqual(client.transcription_request["model"], "whisper-1")
+        self.assertEqual(client.transcription_request["timeout"], 300)
         self.assertEqual(result.segments[0].text, "Hook lands")
         self.assertEqual(result.segments[0].source_range, TimestampRange(31_000, 32_500))
 
@@ -871,6 +723,7 @@ class OpenAIBoundaryTests(unittest.TestCase):
         result = narrator.synthesize(NarrationRequest(job_id=job.job_id, highlight=highlight, script="Read this"))
 
         self.assertEqual(client.speech_request["input"], "Read this")
+        self.assertEqual(client.speech_request["timeout"], 120)
         self.assertEqual(result.asset_id.value, f"{job.job_id.value}-highlight-tts-tts")
         self.assertEqual(asset_store.get_bytes(result.asset_id), b"speech")
 

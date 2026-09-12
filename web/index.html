@@ -6,102 +6,174 @@
     <title>Grand Wizard Operator Workspace</title>
     <meta
       name="description"
-      content="Private AI Clipper operator workspace for current jobs, owner-scoped previous clips, and local access setup."
+      content="Private AI Clipper workspace for account-scoped clips, captions, templates, and local access setup."
     >
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700;800&family=Playfair+Display:wght@700;800&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="./styles.css">
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="./styles.css?v=publishing-presets">
   </head>
   <body>
     <a class="skip-link" href="#workspace">Skip to workspace</a>
-    <div class="console-shell">
-      <header class="hero" aria-labelledby="page-title">
-        <div class="hero__copy">
-          <p class="eyebrow">Guided clipping cockpit</p>
-          <h1 id="page-title">Grand Wizard</h1>
-          <p>
-            Start with a video, choose outputs, watch progress, then collect the finished clips and captions from one calm workspace.
-          </p>
+    <section class="auth-screen" id="auth-screen" aria-label="Admin sign in">
+      <div class="auth-card auth-card--bare">
+        <form class="login-form" id="login-form" aria-label="Admin sign in">
+          <input id="login-email" type="email" autocomplete="email" placeholder="Email" aria-label="Email" required>
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="Password" aria-label="Password" required>
+          <button class="submit-button" type="submit">Sign in</button>
+        </form>
+        <div class="error-card" id="login-error" role="alert" hidden></div>
+      </div>
+    </section>
+    <div class="app-shell" id="app-shell" hidden>
+      <aside class="shell-sidebar" aria-label="Application navigation">
+        <div class="brand-lockup">
+          <span class="brand-mark" aria-hidden="true">GW</span>
+          <div>
+            <p class="section-kicker">Grand Wizard</p>
+            <strong>Clip workspace</strong>
+          </div>
         </div>
-        <div class="hero__status" aria-label="Operator status">
-          <span class="status-dot"></span>
-          <span>Ready when settings are saved</span>
-        </div>
-      </header>
+        <a class="back-to-accounts" href="#accounts">← Account folders</a>
 
-      <nav class="view-nav" aria-label="Workspace views">
-        <a class="view-nav__link" id="nav-current-job" href="#current-job" data-view-link="current-job" aria-current="page">
-          <span>01</span>
-          <strong>Run job</strong>
-        </a>
-        <a class="view-nav__link" id="nav-previous-clips" href="#previous-clips" data-view-link="previous-clips">
-          <span>02</span>
-          <strong>Results library</strong>
-        </a>
-        <a class="view-nav__link" id="nav-settings" href="#settings" data-view-link="settings">
-          <span>03</span>
-          <strong>Settings</strong>
-        </a>
-      </nav>
+        <input id="account-id" type="hidden" value="default">
 
-      <main class="workspace" id="workspace">
-        <section class="workspace-view is-active" id="view-current-job" data-view-panel="current-job" aria-labelledby="current-title" tabindex="-1">
-          <div class="view-heading">
+        <a class="primary-create" href="#accounts">
+          <span>Open an account folder</span>
+          <small>Pick a niche first, then create clips or browse past work inside it</small>
+        </a>
+
+        <nav class="view-nav" aria-label="Workspace views">
+          <a class="view-nav__link" id="nav-accounts" href="#accounts" data-view-link="accounts" aria-current="page">
+            <span>Home</span>
+            <strong>Account folders</strong>
+          </a>
+          <a class="view-nav__link" id="nav-current-job" href="#current-job" data-view-link="current-job">
+            <span>Create</span>
+            <strong>New clip package</strong>
+          </a>
+          <a class="view-nav__link" id="nav-previous-clips" href="#previous-clips" data-view-link="previous-clips">
+            <span>Library</span>
+            <strong>Finished work</strong>
+          </a>
+          <a class="view-nav__link" id="nav-settings" href="#settings" data-view-link="settings">
+            <span>Setup</span>
+            <strong>Session & styles</strong>
+          </a>
+        </nav>
+
+        <section class="sidebar-panel" aria-labelledby="recent-work-title">
+          <div class="sidebar-panel__head">
+            <p class="section-kicker">Recent work</p>
+            <a href="#previous-clips">Open library</a>
+          </div>
+          <div class="global-search">
+            <label for="global-search">Search finished clips</label>
+            <input id="global-search" type="search" placeholder="Search by filename or job id">
+          </div>
+          <div class="recent-work" id="recent-work-list">
+            <p id="recent-work-title">Load the library to see recent clip packages here.</p>
+          </div>
+        </section>
+      </aside>
+
+      <main class="workspace" id="workspace" tabindex="-1">
+        <section class="workspace-view is-active" id="view-accounts" data-view-panel="accounts" aria-labelledby="accounts-title" tabindex="-1">
+          <div class="view-heading view-heading--accounts">
             <div>
-              <p class="section-kicker">Step 1</p>
-              <h2 id="current-title">Create a clip package</h2>
+              <p class="section-kicker">Home</p>
+              <h1 id="accounts-title">Pick the account folder first.</h1>
+              <p class="view-subtitle">Each folder keeps its own uploads, finished clips, captions, and recent work separated from the others.</p>
+            </div>
+            <span class="metadata-pill" id="account-folder-count" aria-live="polite">Loading accounts</span>
+          </div>
+
+          <section class="account-home" aria-label="Account folders">
+            <div id="account-folder-list" class="account-folder-grid">
+              <p class="library-empty">Accounts load automatically after sign-in.</p>
+            </div>
+            <details class="account-folder-new">
+              <summary><span aria-hidden="true">+</span> New account folder</summary>
+              <div class="account-folder-new__form">
+                <label>
+                  <span>Folder name</span>
+                  <input id="home-account-name" type="text" maxlength="80" placeholder="Streetwear shorts">
+                </label>
+                <label>
+                  <span>Niche note</span>
+                  <input id="home-account-niche" type="text" maxlength="160" placeholder="Audience, topic, or posting lane">
+                </label>
+                <button class="submit-button" type="button" id="home-create-account">Create folder and enter</button>
+              </div>
+            </details>
+            <div id="home-account-error" class="error-card" role="alert" hidden></div>
+          </section>
+        </section>
+
+        <section class="workspace-view" id="view-current-job" data-view-panel="current-job" aria-labelledby="current-title" tabindex="-1" hidden>
+          <div class="view-heading view-heading--create">
+            <div>
+              <p class="section-kicker">Create</p>
+              <h1 id="current-title">Turn one video into a finished clip package.</h1>
+              <p class="view-subtitle">Pick the source video, confirm the outputs, start clipping, then collect clips, transcript metadata, and captions in one place.</p>
             </div>
             <div class="job-id-card" aria-live="polite">
-              <span>Active job id</span>
+              <span>Current job</span>
               <strong id="active-job-id">Not started</strong>
             </div>
           </div>
 
           <div class="setup-prompt" id="current-setup-prompt" hidden>
-            <strong>Connect your backend first.</strong>
-            <span>Save the backend URL, owner token, and owner id once. Then return here and run the job.</span>
-            <a href="#settings">Go to Settings</a>
+            <strong>Choose an account first.</strong>
+            <span>Go back to Account folders, then open the folder you want to work in.</span>
           </div>
 
           <div class="current-layout">
             <section class="panel panel--source" aria-labelledby="source-title">
               <div class="panel__header">
                 <div>
-                  <p class="section-kicker">Source and outputs</p>
-                  <h3 id="source-title">Choose the video</h3>
+                  <p class="section-kicker">Source</p>
+                  <h2 id="source-title">Choose the video</h2>
                 </div>
-                <span class="metadata-pill" id="metadata-state">Waiting for file</span>
+                <span class="metadata-pill" id="metadata-state">Waiting for source</span>
               </div>
               <form id="clip-form" class="clip-form">
                 <label class="drop-zone" for="video-file">
                   <input id="video-file" type="file" accept="video/*">
-                  <span class="drop-zone__mark">⌁</span>
-                  <span class="drop-zone__title">Drop or select a video</span>
-                  <span class="drop-zone__meta" id="file-summary">Browser-readable MP4, MOV, or similar source file</span>
+                  <span class="drop-zone__mark" aria-hidden="true">+</span>
+                  <span class="drop-zone__title">Select a video</span>
+                  <span class="drop-zone__meta" id="file-summary">MP4, MOV, or another browser-readable video file</span>
+                </label>
+                <label for="source-url">
+                  <span>Or paste a YouTube or direct video link</span>
+                  <input id="source-url" type="url" inputmode="url" placeholder="https://www.youtube.com/watch?v=…" aria-describedby="source-url-help">
+                  <small id="source-url-help">Paste a link instead of uploading. YouTube duration is detected automatically; direct video links must allow browser downloads. Choosing a file clears the link.</small>
                 </label>
 
-                <div class="field-grid">
-                  <label>
-                    <span>Duration seconds</span>
-                    <input id="duration-seconds" type="number" min="0.001" step="0.001" placeholder="Autofilled when metadata loads">
-                  </label>
-                  <label>
-                    <span>Content type</span>
-                    <input id="content-type" type="text" placeholder="video/mp4">
-                  </label>
-                </div>
+                <details class="advanced-fields">
+                  <summary>Video details</summary>
+                  <div class="field-grid">
+                    <label>
+                      <span>Duration seconds</span>
+                      <input id="duration-seconds" type="number" min="0.001" step="0.001" placeholder="Autofilled when possible">
+                    </label>
+                    <label>
+                      <span>Content type</span>
+                      <input id="content-type" type="text" placeholder="video/mp4">
+                    </label>
+                  </div>
+                </details>
 
-                <fieldset class="platform-fieldset">
-                  <legend>Caption platforms</legend>
-                  <label><input type="checkbox" name="platform" value="tiktok" checked> TikTok</label>
-                  <label><input type="checkbox" name="platform" value="instagram_reels" checked> Instagram Reels</label>
-                  <label><input type="checkbox" name="platform" value="youtube_shorts" checked> YouTube Shorts</label>
-                </fieldset>
 
-                <fieldset class="template-fieldset" id="caption-template-selection">
-                  <legend>Saved caption styles</legend>
-                  <div id="job-template-list" class="template-selection-empty">Optional. Save access settings, then load templates from Settings.</div>
+                <fieldset class="template-fieldset" id="publishing-preset-selection">
+                  <legend>Publishing presets</legend>
+                  <p class="card-note">Choose at least one pairing. Each preset finds the main point first, keeps its explanation or outcome, and adds only the setup it needs. Final review rejects background-only clips, unexplained claims, and unfinished steps or stories. Expect fewer, stronger clips. Lengths are editorial targets, and choices are fixed when the job starts.</p>
+                  <div id="job-preset-list" class="template-selection-empty">Sign in to load publishing presets.</div>
+                  <div id="job-preset-error" class="error-card" role="alert" hidden></div>
+                  <div class="settings-actions">
+                    <button class="ghost-button" type="button" id="reload-job-presets">Reload presets</button>
+                    <a class="ghost-button" href="#settings">Manage saved pairings</a>
+                  </div>
                 </fieldset>
 
                 <button class="submit-button" type="submit">
@@ -114,16 +186,16 @@
             <section class="panel panel--timeline" aria-labelledby="timeline-title">
               <div class="panel__header">
                 <div>
-                  <p class="section-kicker">Step 2</p>
-                  <h3 id="timeline-title">Track progress</h3>
+                  <p class="section-kicker">Progress</p>
+                  <h2 id="timeline-title">What happens next</h2>
                 </div>
               </div>
               <ol class="run-steps" id="run-steps" aria-live="polite">
-                <li data-step="upload-session"><span></span>Create upload session</li>
-                <li data-step="direct-upload"><span></span>Direct Storage upload</li>
-                <li data-step="job-create"><span></span>Create clip job</li>
-                <li data-step="job-process"><span></span>Process clip job</li>
-                <li data-step="delivery-fetch"><span></span>Fetch delivery manifest</li>
+                <li data-step="upload-session"><span class="run-step__badge"></span><span class="run-step__label">Prepare source video</span><span class="run-step__meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></span></li>
+                <li data-step="direct-upload"><span class="run-step__badge"></span><span class="run-step__label">Save source video</span><span class="run-step__meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></span></li>
+                <li data-step="job-create"><span class="run-step__badge"></span><span class="run-step__label">Create clip job</span><span class="run-step__meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></span></li>
+                <li data-step="job-process"><span class="run-step__badge"></span><span class="run-step__label">Generate clips and captions</span><span class="run-step__meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></span></li>
+                <li data-step="delivery-fetch"><span class="run-step__badge"></span><span class="run-step__label">Prepare downloads</span><span class="run-step__meter" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span></span></span></li>
               </ol>
               <div class="error-card" id="error-card" role="alert" hidden></div>
             </section>
@@ -132,13 +204,13 @@
           <section class="panel panel--results" aria-labelledby="results-title">
             <div class="panel__header">
               <div>
-                <p class="section-kicker">Step 3</p>
-                <h3 id="results-title">Collect output</h3>
+                <p class="section-kicker">Results</p>
+                <h2 id="results-title">Finished package</h2>
               </div>
             </div>
             <div id="results" class="empty-results">
-              <p>No job has run yet.</p>
-              <p>Finished clips, transcript metadata, and captions will appear here together.</p>
+              <p>Your finished clips will appear here.</p>
+              <p>After the job finishes, you can download each clip, open the source video, copy captions, and save the transcript metadata.</p>
             </div>
           </section>
         </section>
@@ -146,41 +218,75 @@
         <section class="workspace-view" id="view-previous-clips" data-view-panel="previous-clips" aria-labelledby="previous-title" tabindex="-1" hidden>
           <div class="view-heading">
             <div>
-              <p class="section-kicker">Past work</p>
-              <h2 id="previous-title">Finished clip packages</h2>
+              <p class="section-kicker">Library</p>
+              <h1 id="previous-title">Find and reopen finished clip packages.</h1>
+              <p class="view-subtitle">Load the selected account’s delivered jobs, search them, and inspect results without losing the list.</p>
             </div>
-            <button class="ghost-button" type="button" id="load-library">Load delivered jobs</button>
+            <div class="view-actions">
+              <span class="metadata-pill" id="library-count">No library loaded</span>
+              <button class="ghost-button ghost-button--strong" type="button" id="load-library">Load library</button>
+            </div>
           </div>
 
           <div class="setup-prompt" id="library-setup-prompt" hidden>
-            <strong>Library needs access settings.</strong>
-            <span>Save access details in Settings before loading delivered jobs for this owner id.</span>
-            <a href="#settings">Go to Settings</a>
+            <strong>Choose an account first.</strong>
+            <span>Go back to Account folders. Finished clips preload after you open a folder.</span>
           </div>
+
+          <section class="panel calendar-panel" aria-labelledby="calendar-title">
+            <div class="panel__header">
+              <div>
+                <p class="section-kicker">Upload schedule</p>
+                <h2 id="calendar-title">Drag clips onto the hourly rail</h2>
+                <p class="card-note" id="calendar-account-label">Side-scroll past and upcoming slots, then drop finished clips or assign them inside each hour.</p>
+              </div>
+              <div class="calendar-controls" aria-label="Calendar navigation">
+                <button class="ghost-button" type="button" id="calendar-prev">← Earlier</button>
+                <button class="ghost-button" type="button" id="calendar-today">Now</button>
+                <button class="ghost-button ghost-button--strong" type="button" id="calendar-next">Later →</button>
+              </div>
+            </div>
+            <div class="calendar-board">
+              <aside class="calendar-tray" aria-labelledby="calendar-tray-title">
+                <div class="calendar-tray__head">
+                  <p class="section-kicker" id="calendar-tray-title">Clip tray</p>
+                  <span>Drag onto an hour</span>
+                </div>
+                <div id="calendar-clip-tray" class="calendar-clip-tray">
+                  <p class="library-empty">Load finished work to drag clips into the schedule.</p>
+                </div>
+              </aside>
+              <div class="calendar-rail-shell">
+                <div id="calendar-hours" class="calendar-hours" aria-live="polite">
+                  <p class="library-empty">Load finished work and caption styles to attach clips to past or upcoming hourly slots.</p>
+                </div>
+              </div>
+            </div>
+          </section>
 
           <div class="library-layout">
             <section class="panel panel--library" aria-labelledby="library-title">
               <div class="panel__header">
                 <div>
-                  <p class="section-kicker">Library</p>
-                  <h3 id="library-title">Delivered jobs</h3>
+                  <p class="section-kicker">Delivered jobs</p>
+                  <h2 id="library-title">Account work</h2>
                 </div>
               </div>
               <div id="library" class="library-empty">
-                <p>Delivered jobs from this owner id will appear here, newest first.</p>
+                <p>Load the library to see finished clip packages for the selected account.</p>
               </div>
               <div class="error-card" id="library-error-card" role="alert" hidden></div>
             </section>
 
-            <section class="panel panel--results" aria-labelledby="previous-results-title">
+            <section class="panel panel--results panel--detail" aria-labelledby="previous-results-title">
               <div class="panel__header">
                 <div>
-                  <p class="section-kicker">Review</p>
-                  <h3 id="previous-results-title">Previous result detail</h3>
+                  <p class="section-kicker">Preview</p>
+                  <h2 id="previous-results-title">Result detail</h2>
                 </div>
               </div>
               <div id="previous-results" class="empty-results">
-                <p>Select a delivered job to review its clips, source link, transcript metadata, and platform captions.</p>
+                <p>Select a finished job to review downloads, source file metadata, transcript metadata, and platform captions.</p>
               </div>
             </section>
           </div>
@@ -189,78 +295,104 @@
         <section class="workspace-view" id="view-settings" data-view-panel="settings" aria-labelledby="settings-title" tabindex="-1" hidden>
           <div class="view-heading">
             <div>
-              <p class="section-kicker">Connection</p>
-              <h2 id="settings-title">Backend and templates</h2>
+              <p class="section-kicker">Setup</p>
+              <h1 id="settings-title">Publishing presets and caption styles.</h1>
+              <p class="view-subtitle">Save video, subtitle, and post-caption pairings. Reuse caption prompts across presets without selecting extra captions for a job.</p>
             </div>
-            <span class="metadata-pill" id="settings-state" aria-live="polite">Stored locally</span>
+            <span class="metadata-pill" id="settings-state" aria-live="polite">Signed in</span>
           </div>
 
-          <section class="panel panel--settings" aria-labelledby="access-title">
-            <div class="panel__header">
-              <div>
-                <p class="section-kicker">Required once</p>
-                <h3 id="access-title">Backend access</h3>
+          <section class="settings-stack" aria-label="Settings sections">
+            <section class="panel panel--settings" aria-labelledby="access-title">
+              <div class="panel__header">
+                <div>
+                  <p class="section-kicker">Signed in</p>
+                  <h2 id="access-title">Admin session</h2>
+                </div>
+                <div class="settings-actions">
+                  <button class="ghost-button" type="button" id="clear-settings">Reset account choice</button>
+                  <button class="ghost-button ghost-button--strong" type="button" id="sign-out">Sign out</button>
+                </div>
               </div>
-              <div class="settings-actions">
-                <button class="ghost-button" type="button" id="clear-settings">Clear local settings</button>
-                <button class="ghost-button ghost-button--strong" type="button" id="save-settings">Save locally</button>
-              </div>
-            </div>
-            <div class="field-stack">
-              <label>
-                <span>Backend URL</span>
-                <input id="backend-url" type="url" inputmode="url" placeholder="https://api-abc123-uc.a.run.app" autocomplete="url">
-              </label>
-              <label>
-                <span>Owner token / access pass</span>
-                <input id="owner-token" type="password" placeholder="Stored only in this browser" autocomplete="current-password">
-              </label>
-              <label>
-                <span>Owner id</span>
-                <input id="owner-id" type="text" value="owner-browser" autocomplete="username">
-              </label>
-            </div>
-            <p class="fine-print">Access settings are stored in localStorage on this device. Caption style prompts live in the owner-authenticated backend so website, iPhone, and future home-network clients share the same templates.</p>
-          </section>
+              <p class="session-note">Access is controlled by Firebase Authentication. New users cannot sign up here; only the admin account created in Firebase can sign in.</p>
+              <p class="fine-print">Signed in as <strong id="signed-in-email">admin</strong>. The backend accepts only this Firebase account.</p>
+              <input id="backend-url" type="hidden" value="https://us-central1-grand-wizard-ai-clipper.cloudfunctions.net/api">
+              <input id="owner-token" type="hidden">
+              <input id="owner-id" type="hidden" value="owner-browser">
+              <button class="ghost-button" type="button" id="save-settings" hidden>Save settings</button>
+            </section>
 
-          <section class="panel panel--settings panel--templates" aria-labelledby="caption-templates-title">
-            <div class="panel__header">
-              <div>
-                <p class="section-kicker">Reusable captions</p>
-                <h3 id="caption-templates-title">Saved caption styles</h3>
+
+            <section class="panel panel--settings" aria-labelledby="publishing-presets-title">
+              <div class="panel__header">
+                <div>
+                  <p class="section-kicker">Publishing presets</p>
+                  <h2 id="publishing-presets-title">Saved video and caption pairings</h2>
+                </div>
+                <button class="ghost-button" type="button" id="load-publishing-presets">Reload presets</button>
               </div>
-              <div class="settings-actions">
-                <button class="ghost-button" type="button" id="load-caption-templates">Load templates</button>
-                <button class="ghost-button ghost-button--strong" type="button" id="save-caption-template">Create template</button>
+              <p class="card-note">Built-in presets are read-only. Use one as a basis for your own pairing, then select your saved preset when creating a job.</p>
+              <form id="publishing-preset-form" class="template-form">
+                <input id="publishing-preset-id" type="hidden">
+                <div class="field-grid">
+                  <label><span>Preset name</span><input id="publishing-preset-name" type="text" maxlength="80" required placeholder="My interview highlights"></label>
+                  <label><span>Publishing platform</span><select id="publishing-preset-platform" required><option value="instagram_reels">Instagram Reels</option><option value="tiktok">TikTok</option><option value="x">X / Twitter</option></select></label>
+                  <label><span>Video style</span><select id="publishing-preset-video-style" required></select></label>
+                  <label><span>Subtitle style</span><select id="publishing-preset-subtitle-style" required></select></label>
+                </div>
+                <p id="publishing-preset-style-description" class="card-note"></p>
+                <label><span>Post-caption prompt source</span><select id="publishing-preset-template"><option value="">Write a prompt for this preset</option></select><small>Link a reusable caption style from the section below, or write a prompt here. A link supplies this preset's one post caption, not an extra output. Its prompt is captured when a job starts.</small></label>
+                <label><span>Post-caption prompt</span><textarea id="publishing-preset-prompt" maxlength="2000" rows="4" required placeholder="Write a clear hook, supporting context, and one relevant call to action."></textarea></label>
+                <label><span>Maximum post-caption characters</span><input id="publishing-preset-max-chars" type="number" min="1" max="2200" step="1" value="400" required></label>
+                <div id="publishing-preset-error" class="error-card" role="alert" hidden></div>
+                <div class="settings-actions">
+                  <button class="submit-button" type="submit" id="save-publishing-preset">Create preset</button>
+                  <button class="ghost-button" type="button" id="cancel-publishing-preset-edit" hidden>Cancel edit</button>
+                </div>
+              </form>
+              <div id="publishing-preset-list" class="template-list template-list--empty">Sign in to load publishing presets.</div>
+            </section>
+
+            <section class="panel panel--settings panel--templates" aria-labelledby="caption-templates-title">
+              <div class="panel__header">
+                <div>
+                  <p class="section-kicker">Caption styles</p>
+                  <h2 id="caption-templates-title">Reusable prompts</h2>
+                </div>
+                <div class="settings-actions">
+                  <button class="ghost-button" type="button" id="load-caption-templates">Load styles</button>
+                  <button class="ghost-button ghost-button--strong" type="button" id="save-caption-template">Create style</button>
+                </div>
               </div>
-            </div>
-            <form id="caption-template-form" class="template-form">
-              <input id="caption-template-id" type="hidden">
-              <div class="field-grid">
+              <p class="card-note">Reusable post-caption prompts. Link one from a publishing preset above; these styles are not independently selected for new jobs. Calendar attachments remain available.</p>
+              <form id="caption-template-form" class="template-form">
+                <input id="caption-template-id" type="hidden">
+                <div class="field-grid">
+                  <label>
+                    <span>Display name</span>
+                    <input id="caption-template-name" type="text" maxlength="80" placeholder="High-energy hook">
+                  </label>
+                  <label>
+                    <span>Platform or use case</span>
+                    <input id="caption-template-platform" type="text" maxlength="64" placeholder="Use case">
+                  </label>
+                </div>
                 <label>
-                  <span>Display name</span>
-                  <input id="caption-template-name" type="text" maxlength="80" placeholder="High-energy hook">
+                  <span>Safe output label</span>
+                  <input id="caption-template-display-label" type="text" maxlength="64" placeholder="Hook caption">
                 </label>
                 <label>
-                  <span>Platform/use-case label</span>
-                  <input id="caption-template-platform" type="text" maxlength="64" placeholder="TikTok opener">
+                  <span>Caption style prompt</span>
+                  <textarea id="caption-template-prompt" maxlength="2000" rows="5" placeholder="Write one caption in this style."></textarea>
                 </label>
+                <button class="ghost-button" type="button" id="cancel-caption-template-edit" hidden>Cancel edit</button>
+              </form>
+              <div id="caption-template-error" class="error-card" role="alert" hidden></div>
+              <div id="caption-template-list" class="template-list template-list--empty">
+                <p>No caption styles loaded yet.</p>
               </div>
-              <label>
-                <span>Safe output label</span>
-                <input id="caption-template-display-label" type="text" maxlength="64" placeholder="Hook caption">
-              </label>
-              <label>
-                <span>Caption style prompt</span>
-                <textarea id="caption-template-prompt" maxlength="2000" rows="5" placeholder="Write one caption in this style."></textarea>
-              </label>
-              <button class="ghost-button" type="button" id="cancel-caption-template-edit" hidden>Cancel edit</button>
-            </form>
-            <div id="caption-template-error" class="error-card" role="alert" hidden></div>
-            <div id="caption-template-list" class="template-list template-list--empty">
-              <p>No backend templates loaded yet.</p>
-            </div>
-            <p class="fine-print">Jobs send selected template IDs only. Prompt bodies are resolved by the backend under owner auth before caption generation.</p>
+              <p class="fine-print">Create reusable copy styles here, then link them to a publishing preset. Choose the complete preset when starting a clipping job.</p>
+            </section>
           </section>
         </section>
       </main>
@@ -270,6 +402,9 @@
       <button class="copy-button" type="button">Copy</button>
     </template>
 
-    <script src="./app.js" defer></script>
+ <script src="https://www.gstatic.com/firebasejs/10.12.4/firebase-app-compat.js"></script>
+ <script src="https://www.gstatic.com/firebasejs/10.12.4/firebase-auth-compat.js"></script>
+    <script src="/__/firebase/init.js"></script>
+    <script src="./app.js?v=publishing-presets" defer></script>
   </body>
 </html>

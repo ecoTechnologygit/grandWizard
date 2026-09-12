@@ -40,10 +40,15 @@ public struct GrandWizardWorkflow: Sendable {
     public func run(
         video: LocalVideo,
         configuration: OwnerConfiguration,
+        accountID: String = "default",
+        publishingPresetIDs: [String] = ["instagram-clean-insight", "tiktok-fast-insight"],
         onEvent: @Sendable (WorkflowEvent) -> Void = { _ in }
     ) async throws -> WorkflowResult {
         guard configuration.isReadyForUpload else {
             throw ClientError(stage: .auth, message: "Import the owner access pass before submitting.")
+        }
+        guard !publishingPresetIDs.isEmpty else {
+            throw ClientError(stage: .jobCreate, message: "Select at least one publishing preset before submitting.")
         }
         let backendURL = try normalizedBackendURL(configuration.backendURL)
         let authHeaders = backendHeaders(token: configuration.ownerToken)
@@ -57,7 +62,8 @@ public struct GrandWizardWorkflow: Sendable {
             filename: video.filename,
             content_type: video.contentType,
             byte_size: video.byteSize,
-            duration_ms: video.durationMilliseconds
+            duration_ms: video.durationMilliseconds,
+            account_id: accountID
         )
         let session: UploadSessionResponse = try await sendJSON(
             stage: .uploadSession,
@@ -82,8 +88,9 @@ public struct GrandWizardWorkflow: Sendable {
             filename: session.filename ?? video.filename,
             duration_ms: session.duration_ms ?? video.durationMilliseconds,
             content_type: session.content_type ?? video.contentType,
-            platform_ids: [],
-            upload_session_id: session.upload_session_id
+            publishing_preset_ids: publishingPresetIDs,
+            upload_session_id: session.upload_session_id,
+            account_id: accountID
         )
         var job: ClipJob = try await sendJSON(
             stage: .jobCreate,
@@ -113,14 +120,14 @@ public struct GrandWizardWorkflow: Sendable {
                 url: backendURL.appendingPathComponent("jobs").appendingPathComponent(job.job_id).appendingPathComponent("advance"),
                 method: "POST",
                 headers: authHeaders,
-                payload: AdvanceRequest()
+                payload: ["account_id": accountID]
             )
             emitStateHistory(job, stage: .jobProcess, onEvent: onEvent)
         }
         onEvent(WorkflowEvent(stage: .jobProcess, status: "done", jobID: job.job_id, jobState: job.state))
 
         onEvent(WorkflowEvent(stage: .deliveryFetch, status: "active", jobID: job.job_id, jobState: job.state))
-        let resultURL = try jobResultURL(backendURL: backendURL, jobID: job.job_id, ownerID: configuration.ownerID)
+        let resultURL = try jobResultURL(backendURL: backendURL, jobID: job.job_id, ownerID: configuration.ownerID, accountID: accountID)
         let delivery: DeliveryResult = try await sendBackendRequest(
             stage: .deliveryFetch,
             request: request(url: resultURL, method: "GET", headers: authHeaders)
@@ -261,12 +268,15 @@ public struct GrandWizardWorkflow: Sendable {
         return url
     }
 
-    private func jobResultURL(backendURL: URL, jobID: String, ownerID: String) throws -> URL {
+    private func jobResultURL(backendURL: URL, jobID: String, ownerID: String, accountID: String) throws -> URL {
         let pathURL = backendURL.appendingPathComponent("jobs").appendingPathComponent(jobID).appendingPathComponent("result")
         guard var components = URLComponents(url: pathURL, resolvingAgainstBaseURL: false) else {
             throw ClientError(stage: .deliveryFetch, message: "Could not build the delivery result URL.")
         }
-        components.queryItems = [URLQueryItem(name: "owner_id", value: ownerID)]
+        components.queryItems = [
+            URLQueryItem(name: "owner_id", value: ownerID),
+            URLQueryItem(name: "account_id", value: accountID)
+        ]
         guard let url = components.url else {
             throw ClientError(stage: .deliveryFetch, message: "Could not build the delivery result URL.")
         }

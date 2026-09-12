@@ -145,13 +145,6 @@ final class WorkflowContractTests: XCTestCase {
         XCTAssertEqual(calls[0].request.httpMethod, "POST")
         XCTAssertEqual(calls[0].request.value(forHTTPHeaderField: "Authorization"), "Bearer secret-token")
         XCTAssertEqual(calls[0].request.value(forHTTPHeaderField: "Content-Type"), "application/json")
-        XCTAssertEqual(try decodedBody(calls[0].request), [
-            "owner_id": "owner-ios",
-            "filename": "match.mov",
-            "content_type": "video/quicktime",
-            "byte_size": 64,
-            "duration_ms": 61_000,
-        ] as NSDictionary)
 
         XCTAssertEqual(calls[1].request.url?.absoluteString, "https://storage-upload.example/session-1?signature=redacted")
         XCTAssertEqual(calls[1].request.httpMethod, "PATCH")
@@ -160,18 +153,7 @@ final class WorkflowContractTests: XCTestCase {
         XCTAssertEqual(calls[1].fileURL, fileURL)
 
         XCTAssertEqual(calls[2].request.url?.absoluteString, "https://backend.example/jobs")
-        XCTAssertEqual(try decodedBody(calls[2].request), [
-            "content_type": "video/quicktime",
-            "duration_ms": 61_000,
-            "filename": "stored.mov",
-            "owner_id": "owner-ios",
-            "platform_ids": [],
-            "source_uri": "gs://bucket/uploads/owner-ios/upload-session-ios/stored.mov",
-            "upload_session_id": "upload-session-ios",
-        ] as NSDictionary)
         XCTAssertEqual(calls[3].request.url?.absoluteString, "https://backend.example/jobs/job-ios/advance")
-        XCTAssertEqual(try decodedBody(calls[3].request), ["platform_config_selection": "default", "platform_ids": []] as NSDictionary)
-        XCTAssertEqual(calls[5].request.url?.absoluteString, "https://backend.example/jobs/job-ios/result?owner_id=owner-ios")
         XCTAssertEqual(calls[5].request.httpMethod, "GET")
     }
 

@@ -4,6 +4,9 @@ from enum import Enum
 from typing import Any, Mapping
 
 from .domain import (
+    AccountPackage,
+    AccountPackageId,
+    DEFAULT_ACCOUNT_ID,
     AudioBatch,
     CaptionStyleTemplate,
     CaptionTemplateHighlightText,
@@ -24,9 +27,13 @@ from .domain import (
     PlatformHighlightText,
     PlatformId,
     RenderedClipAsset,
+    PublishingPreset,
+    StageTiming,
     TimestampRange,
     TranscriptSegment,
     TranscriptSegmentId,
+    TranscriptWord,
+    VideoStyle,
     _Identifier,
 )
 from .settings import RuntimeSettings
@@ -48,6 +55,17 @@ def to_primitive(value: Any) -> Any:
     if isinstance(value, list):
         return [to_primitive(item) for item in value]
     return value
+
+
+def decode_account_package(payload: Mapping[str, Any]) -> AccountPackage:
+    return AccountPackage(
+        account_id=AccountPackageId(_str(payload, "account_id")),
+        owner_id=_str(payload, "owner_id"),
+        display_name=_str(payload, "display_name"),
+        niche=_optional_str(payload, "niche") or "",
+        created_at=_optional_str(payload, "created_at"),
+        updated_at=_optional_str(payload, "updated_at"),
+    )
 
 
 def decode_clip_job(payload: Mapping[str, Any]) -> ClipJob:
@@ -74,6 +92,12 @@ def decode_clip_job(payload: Mapping[str, Any]) -> ClipJob:
         selected_caption_templates=selected_caption_templates,
         delivery=_decode_delivery(payload.get("delivery")),
         failure_reason=payload.get("failure_reason"),
+        stage_timings=tuple(_decode_stage_timing(item) for item in _optional_list(payload, "stage_timings")),
+        account_id=_optional_str(payload, "account_id") or DEFAULT_ACCOUNT_ID,
+        selected_publishing_presets=tuple(
+            decode_publishing_preset(_ensure_mapping(item))
+            for item in _optional_list(payload, "selected_publishing_presets")
+        ),
     )
 
 
@@ -106,6 +130,13 @@ def _decode_transcript_segment(payload: Mapping[str, Any]) -> TranscriptSegment:
         source_range=_decode_timestamp_range(_mapping(payload, "source_range")),
         text=_str(payload, "text"),
         confidence=float(payload["confidence"]),
+        words=tuple(
+            TranscriptWord(
+                source_range=_decode_timestamp_range(_mapping(_ensure_mapping(word), "source_range")),
+                text=_str(_ensure_mapping(word), "text"),
+            )
+            for word in _optional_list(payload, "words")
+        ),
     )
 
 
@@ -116,6 +147,10 @@ def _decode_highlight(payload: Mapping[str, Any]) -> HighlightRange:
         title=_str(payload, "title"),
         reason=_str(payload, "reason"),
         source_segment_ids=tuple(TranscriptSegmentId(str(item)) for item in _list(payload, "source_segment_ids")),
+        publishing_preset_id=_optional_str(payload, "publishing_preset_id"),
+        edit_ranges=tuple(
+            _decode_timestamp_range(_ensure_mapping(item)) for item in _optional_list(payload, "edit_ranges")
+        ),
     )
 
 
@@ -134,7 +169,25 @@ def _decode_rendered_clip(payload: Mapping[str, Any]) -> RenderedClipAsset:
         narration_asset_id=MediaAssetId(str(narration_asset_id)) if narration_asset_id else None,
         download_url=str(payload["download_url"]) if payload.get("download_url") else None,
         timing_verification=_decode_clip_timing(payload.get("timing_verification")),
+        publishing_preset_id=_optional_str(payload, "publishing_preset_id"),
+        edit_ranges=tuple(
+            _decode_timestamp_range(_ensure_mapping(item)) for item in _optional_list(payload, "edit_ranges")
+        ),
+        subtitle_uri=_optional_str(payload, "subtitle_uri"),
+        subtitle_download_url=_optional_str(payload, "subtitle_download_url"),
     )
+
+def _decode_stage_timing(payload: object) -> StageTiming:
+    mapping = _ensure_mapping(payload)
+    return StageTiming(
+        stage=ClipJobState(_str(mapping, "stage")),
+        started_at=_str(mapping, "started_at"),
+        completed_at=_str(mapping, "completed_at"),
+        duration_ms=_int(mapping, "duration_ms"),
+        status=_str(mapping, "status"),
+        error=_optional_str(mapping, "error"),
+    )
+
 
 def _decode_clip_timing(payload: object) -> ClipTimingVerification | None:
     if payload is None:
@@ -151,6 +204,7 @@ def _decode_clip_timing(payload: object) -> ClipTimingVerification | None:
         stream_duration_mismatch_ms=_optional_float(mapping, "stream_duration_mismatch_ms"),
         tolerance_ms=_int(mapping, "tolerance_ms"),
         verified=_bool(mapping, "verified"),
+        verification_method=_optional_str(mapping, "verification_method") or "source_boundary",
     )
 
 
@@ -221,6 +275,33 @@ def decode_caption_template(payload: Mapping[str, Any]) -> CaptionStyleTemplate:
     )
 
 
+def decode_publishing_preset(payload: Mapping[str, Any]) -> PublishingPreset:
+    style = _mapping(payload, "video_style")
+    template_id = _optional_str(payload, "caption_template_id")
+    return PublishingPreset(
+        preset_id=_str(payload, "preset_id"),
+        owner_id=_str(payload, "owner_id"),
+        display_name=_str(payload, "display_name"),
+        platform_id=PlatformId(_str(payload, "platform_id")),
+        video_style=VideoStyle(
+            style_id=_str(style, "style_id"),
+            display_name=_str(style, "display_name"),
+            description=_str(style, "description"),
+            min_duration_ms=_int(style, "min_duration_ms"),
+            max_duration_ms=_int(style, "max_duration_ms"),
+            layout=_str(style, "layout"),
+            pacing=_str(style, "pacing"),
+        ),
+        subtitle_style=_str(payload, "subtitle_style"),
+        caption_style_prompt=_str(payload, "caption_style_prompt"),
+        max_caption_chars=_int(payload, "max_caption_chars"),
+        caption_template_id=CaptionTemplateId(template_id) if template_id else None,
+        is_builtin=bool(payload.get("is_builtin", False)),
+        created_at=_optional_str(payload, "created_at"),
+        updated_at=_optional_str(payload, "updated_at"),
+    )
+
+
 def _decode_delivery(payload: object) -> DeliveryManifest | None:
     if payload is None:
         return None
@@ -233,6 +314,10 @@ def _decode_delivery(payload: object) -> DeliveryManifest | None:
         full_text_output=full_text_output,
         highlight_text_outputs=tuple(
             _decode_highlight_text_output(item) for item in _list(mapping, "highlight_text_outputs")
+        ),
+        publishing_presets=tuple(
+            decode_publishing_preset(_ensure_mapping(item))
+            for item in _optional_list(mapping, "publishing_presets")
         ),
     )
 
@@ -275,6 +360,15 @@ def _str(payload: Mapping[str, Any], key: str) -> str:
         raise ValueError(f"{key} must be a string")
     return value
 
+
+
+def _optional_str(payload: Mapping[str, Any], key: str) -> str | None:
+    value = payload.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{key} must be a string when provided")
+    return value
 
 def _int(payload: Mapping[str, Any], key: str) -> int:
     value = payload[key]

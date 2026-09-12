@@ -4,11 +4,13 @@ from dataclasses import dataclass
 from typing import Mapping, Protocol
 
 from .domain import (
+    AccountPackage,
     AudioBatch,
     ClipJob,
     CaptionStyleTemplate,
     CaptionTemplateId,
     ClipJobId,
+    DEFAULT_ACCOUNT_ID,
     DeliveryManifest,
     FullTextOutputArtifact,
     HighlightRange,
@@ -18,13 +20,15 @@ from .domain import (
     PlatformId,
     PlatformTextConfig,
     RenderedClipAsset,
+    PublishingPreset,
     TimestampRange,
     TranscriptSegment,
 )
 
-# 16 kHz mono WAV is about 32 KB/s; 8 minute batches stay well below OpenAI's
-# audio upload size cap while avoiding dozens of requests for ordinary videos.
-DEFAULT_AUDIO_BATCH_DURATION_MS = 480_000
+# 16 kHz mono AAC/M4A at 48 kbps is roughly 5.4 MB per 15-minute batch,
+# safely below OpenAI's 25 MB transcription upload cap while allowing a
+# one-hour video to transcribe as four concurrent requests.
+DEFAULT_AUDIO_BATCH_DURATION_MS = 900_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,10 +42,14 @@ class ClipJobCreateRequest:
     platform_config_selection: str | None = None
     caption_template_ids: tuple[CaptionTemplateId, ...] = ()
     upload_session_id: str | None = None
+    account_id: str = DEFAULT_ACCOUNT_ID
+    publishing_preset_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.owner_id.strip():
             raise ValueError("owner_id is required")
+        if not self.account_id.strip():
+            raise ValueError("account_id is required")
         if not self.source_uri.strip():
             raise ValueError("source_uri is required")
         if not self.filename.strip():
@@ -59,11 +67,30 @@ class ClipJobCreateRequest:
             if template_id.value in seen_template_ids:
                 raise ValueError("caption_template_ids must not contain duplicates")
             seen_template_ids.add(template_id.value)
+        if self.publishing_preset_ids:
+            if self.caption_template_ids or self.platform_ids or self.platform_config_selection is not None:
+                raise ValueError("publishing_preset_ids cannot be mixed with independent caption or platform selections")
+            if any(not value.strip() or "/" in value for value in self.publishing_preset_ids):
+                raise ValueError("publishing_preset_ids must contain nonblank path segments")
+            if len(set(self.publishing_preset_ids)) != len(self.publishing_preset_ids):
+                raise ValueError("publishing_preset_ids must not contain duplicates")
 
 
 @dataclass(frozen=True, slots=True)
 class ClipJobCreateResponse:
     job: ClipJob
+
+
+
+
+@dataclass(frozen=True, slots=True)
+class AccountPackageCreateResponse:
+    account: AccountPackage
+
+
+@dataclass(frozen=True, slots=True)
+class AccountPackageListResponse:
+    accounts: tuple[AccountPackage, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +107,7 @@ class ClipJobDeliveryResponse:
 class ClipJobLibraryItem:
     job_id: ClipJobId
     owner_id: str
+    account_id: str
     filename: str
     duration_ms: int
     content_type: str
@@ -115,10 +143,13 @@ class RawVideoUploadSessionRequest:
     byte_size: int | None = None
     duration_ms: int | None = None
     browser_origin: str | None = None
+    account_id: str = DEFAULT_ACCOUNT_ID
 
     def __post_init__(self) -> None:
         if not self.owner_id.strip():
             raise ValueError("owner_id is required")
+        if not self.account_id.strip():
+            raise ValueError("account_id is required")
         if not self.filename.strip():
             raise ValueError("filename is required")
         if not self.content_type.strip():
@@ -144,12 +175,14 @@ class RawVideoUploadInstructions:
 class RawVideoUploadSessionResponse:
     upload_session_id: str
     owner_id: str
+    account_id: str
     filename: str
     content_type: str
     byte_size: int | None
     duration_ms: int | None
     source_uri: str
     upload: RawVideoUploadInstructions
+
 
 
 class UploadSessionConfigurationError(RuntimeError):
@@ -160,11 +193,14 @@ class RawVideoUploadSessionCreator(Protocol):
     def create_upload_session(self, request: RawVideoUploadSessionRequest) -> RawVideoUploadSessionResponse:
         """Create direct-to-storage upload instructions for a raw video."""
 
+
+
 @dataclass(frozen=True, slots=True)
 class AudioExtractionRequest:
     job_id: ClipJobId
     owner_id: str
     source: MediaSource
+    account_id: str = DEFAULT_ACCOUNT_ID
     batch_duration_ms: int = DEFAULT_AUDIO_BATCH_DURATION_MS
 
 
@@ -189,6 +225,7 @@ class HighlightSelectionRequest:
     job_id: ClipJobId
     source: MediaSource
     transcript_segments: tuple[TranscriptSegment, ...]
+    publishing_preset: PublishingPreset | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +239,9 @@ class ClipRenderRequest:
     owner_id: str
     source: MediaSource
     highlight: HighlightRange
+    account_id: str = DEFAULT_ACCOUNT_ID
+    publishing_preset: PublishingPreset | None = None
+    transcript_segments: tuple[TranscriptSegment, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,8 +273,9 @@ class TextGenerationRequest:
     source: MediaSource
     transcript_segments: tuple[TranscriptSegment, ...]
     highlights: tuple[HighlightRange, ...]
-    platform_configs: tuple[PlatformTextConfig, ...]
+    platform_configs: tuple[PlatformTextConfig, ...] = ()
     caption_templates: tuple[CaptionStyleTemplate, ...] = ()
+    publishing_presets: tuple[PublishingPreset, ...] = ()
 
 @dataclass(frozen=True, slots=True)
 class TextGenerationResult:
@@ -249,8 +290,36 @@ class JobStateStore(Protocol):
     def get(self, job_id: ClipJobId) -> ClipJob:
         """Load the latest complete job state."""
 
-    def list_delivered(self, owner_id: str) -> tuple[ClipJob, ...]:
-        """List delivered jobs for one owner, newest completed first."""
+    def list_delivered(self, owner_id: str, account_id: str | None = None) -> tuple[ClipJob, ...]:
+        """List delivered jobs for one owner/account, newest completed first."""
+
+
+
+class AccountPackageStore(Protocol):
+    def create(self, account: AccountPackage) -> AccountPackage:
+        """Persist a new owner-private account package."""
+
+    def list(self, owner_id: str) -> tuple[AccountPackage, ...]:
+        """List one owner's account packages."""
+
+    def get(self, owner_id: str, account_id: str) -> AccountPackage:
+        """Load one owner account package without leaking cross-owner existence."""
+
+class PublishingPresetStore(Protocol):
+    def create(self, preset: PublishingPreset) -> PublishingPreset:
+        """Persist an owner-private publishing preset."""
+
+    def list(self, owner_id: str) -> tuple[PublishingPreset, ...]:
+        """List one owner's custom pairings."""
+
+    def get(self, owner_id: str, preset_id: str) -> PublishingPreset:
+        """Load a pairing without leaking cross-owner existence."""
+
+    def update(self, preset: PublishingPreset) -> PublishingPreset:
+        """Replace a custom pairing without modifying existing job snapshots."""
+
+    def delete(self, owner_id: str, preset_id: str) -> None:
+        """Delete a custom pairing, leaving existing jobs unchanged."""
 
 
 class CaptionTemplateStore(Protocol):
@@ -268,6 +337,8 @@ class CaptionTemplateStore(Protocol):
 
     def delete(self, owner_id: str, template_id: CaptionTemplateId) -> None:
         """Delete one owner's caption template."""
+
+
 
 class AssetStore(Protocol):
     def put_bytes(self, asset_id: MediaAssetId, content_type: str, data: bytes) -> str:
@@ -288,6 +359,7 @@ class MediaSourceLoadRequest:
     job_id: ClipJobId
     owner_id: str
     source: MediaSource
+    account_id: str = DEFAULT_ACCOUNT_ID
 
 
 @dataclass(frozen=True, slots=True)

@@ -77,6 +77,38 @@ class PlatformId(_Identifier):
 class CaptionTemplateId(_Identifier):
     pass
 
+@dataclass(frozen=True, slots=True)
+class AccountPackageId(_Identifier):
+    pass
+
+
+DEFAULT_ACCOUNT_ID = "default"
+MAX_ACCOUNT_PACKAGE_NAME_CHARS = 80
+MAX_ACCOUNT_PACKAGE_NICHE_CHARS = 160
+
+
+@dataclass(frozen=True, slots=True)
+class AccountPackage:
+    account_id: AccountPackageId
+    owner_id: str
+    display_name: str
+    niche: str = ""
+    created_at: str | None = None
+    updated_at: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.account_id.value.strip():
+            raise ValueError("account_id cannot be blank")
+        if not self.owner_id.strip():
+            raise ValueError("owner_id cannot be blank")
+        if not self.display_name.strip():
+            raise ValueError("display_name cannot be blank")
+        if len(self.display_name.strip()) > MAX_ACCOUNT_PACKAGE_NAME_CHARS:
+            raise ValueError("display_name is too long")
+        if len(self.niche.strip()) > MAX_ACCOUNT_PACKAGE_NICHE_CHARS:
+            raise ValueError("niche is too long")
+
+
 
 MAX_CAPTION_TEMPLATE_NAME_CHARS = 80
 MAX_CAPTION_TEMPLATE_LABEL_CHARS = 64
@@ -113,7 +145,62 @@ class CaptionStyleTemplate:
             raise ValueError("display_label cannot be blank")
         if len(self.display_label.strip()) > MAX_CAPTION_TEMPLATE_LABEL_CHARS:
             raise ValueError("display_label is too long")
-    pass
+
+
+SUBTITLE_STYLE_IDS = frozenset({"none", "clean", "bold", "step", "editorial", "narrative"})
+
+
+@dataclass(frozen=True, slots=True)
+class VideoStyle:
+    style_id: str
+    display_name: str
+    description: str
+    min_duration_ms: int
+    max_duration_ms: int
+    layout: str
+    pacing: str
+
+    def __post_init__(self) -> None:
+        if not all(value.strip() for value in (self.style_id, self.display_name, self.description)):
+            raise ValueError("video style id, name, and description are required")
+        if not 0 < self.min_duration_ms <= self.max_duration_ms:
+            raise ValueError("video style duration targets must be positive and ordered")
+        if self.layout not in {"source", "speaker", "fit"}:
+            raise ValueError("unknown video layout")
+        if self.pacing not in {"natural", "tight", "story"}:
+            raise ValueError("unknown video pacing")
+
+
+@dataclass(frozen=True, slots=True)
+class PublishingPreset:
+    preset_id: str
+    owner_id: str
+    display_name: str
+    platform_id: PlatformId
+    video_style: VideoStyle
+    subtitle_style: str
+    caption_style_prompt: str
+    max_caption_chars: int = 400
+    caption_template_id: CaptionTemplateId | None = None
+    is_builtin: bool = False
+    created_at: str | None = None
+    updated_at: str | None = None
+
+    def __post_init__(self) -> None:
+        if not self.preset_id.strip() or "/" in self.preset_id:
+            raise ValueError("publishing preset id must be a nonblank path segment")
+        if not self.owner_id.strip():
+            raise ValueError("owner_id cannot be blank")
+        if not self.display_name.strip() or len(self.display_name) > MAX_CAPTION_TEMPLATE_NAME_CHARS:
+            raise ValueError("publishing preset display_name must contain 1–80 characters")
+        if self.platform_id.value not in {"instagram_reels", "tiktok", "x"}:
+            raise ValueError("publishing preset platform_id must be instagram_reels, tiktok, or x")
+        if self.subtitle_style not in SUBTITLE_STYLE_IDS:
+            raise ValueError("unknown subtitle_style")
+        if not self.caption_style_prompt.strip() or len(self.caption_style_prompt) > MAX_CAPTION_TEMPLATE_PROMPT_CHARS:
+            raise ValueError("caption_style_prompt must contain 1–2000 characters")
+        if type(self.max_caption_chars) is not int or not 1 <= self.max_caption_chars <= 2_200:
+            raise ValueError("max_caption_chars must be an integer between 1 and 2200")
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,11 +252,22 @@ class AudioBatch:
 
 
 @dataclass(frozen=True, slots=True)
+class TranscriptWord:
+    source_range: TimestampRange
+    text: str
+
+    def __post_init__(self) -> None:
+        if not self.text.strip():
+            raise ValueError("transcript word text cannot be blank")
+
+
+@dataclass(frozen=True, slots=True)
 class TranscriptSegment:
     segment_id: TranscriptSegmentId
     source_range: TimestampRange
     text: str
     confidence: float
+    words: tuple[TranscriptWord, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.text.strip():
@@ -185,6 +283,8 @@ class HighlightRange:
     title: str
     reason: str
     source_segment_ids: tuple[TranscriptSegmentId, ...]
+    publishing_preset_id: str | None = None
+    edit_ranges: tuple[TimestampRange, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.title.strip():
@@ -193,6 +293,11 @@ class HighlightRange:
             raise ValueError("highlight reason cannot be blank")
         if not self.source_segment_ids:
             raise ValueError("highlight must reference transcript segments")
+        previous_end = self.source_range.start_ms
+        for interval in self.edit_ranges:
+            if not self.source_range.contains(interval) or interval.start_ms < previous_end:
+                raise ValueError("highlight edit_ranges must be ordered, disjoint, and source-bounded")
+            previous_end = interval.end_ms
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +308,8 @@ class ClipTimingVerification:
     boundary minus the requested highlight boundary. Positive start offsets
     mean the emitted stream begins late; negative end offsets mean it ends
     early.
+    For an edited clip, duration and stream offsets refer to the concatenated
+    edit timeline; RenderedClipAsset.edit_ranges preserves its source mapping.
     """
 
     measured_duration_ms: float
@@ -215,6 +322,7 @@ class ClipTimingVerification:
     stream_duration_mismatch_ms: float | None
     tolerance_ms: int
     verified: bool
+    verification_method: str = "source_boundary"
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,6 +339,10 @@ class RenderedClipAsset:
     narration_asset_id: MediaAssetId | None = None
     download_url: str | None = None
     timing_verification: ClipTimingVerification | None = None
+    publishing_preset_id: str | None = None
+    edit_ranges: tuple[TimestampRange, ...] = ()
+    subtitle_uri: str | None = None
+    subtitle_download_url: str | None = None
 
     def __post_init__(self) -> None:
         if self.byte_size <= 0:
@@ -324,6 +436,7 @@ class DeliveryManifest:
     clip_assets: tuple[RenderedClipAsset, ...]
     full_text_output: FullTextOutputArtifact
     highlight_text_outputs: tuple[HighlightTextOutputArtifact, ...]
+    publishing_presets: tuple[PublishingPreset, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.clip_assets:
@@ -336,6 +449,27 @@ class DeliveryManifest:
 class JobStateEvent:
     state: ClipJobState
     step: int
+
+
+
+@dataclass(frozen=True, slots=True)
+class StageTiming:
+    stage: ClipJobState
+    started_at: str
+    completed_at: str
+    duration_ms: int
+    status: str
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.duration_ms < 0:
+            raise ValueError("stage timing duration_ms cannot be negative")
+        if self.status not in {"succeeded", "failed"}:
+            raise ValueError("stage timing status must be succeeded or failed")
+        if self.status == "failed" and not (self.error or "").strip():
+            raise ValueError("failed stage timings require error")
+        if self.status == "succeeded" and self.error is not None:
+            raise ValueError("succeeded stage timings cannot include error")
 
 
 @dataclass(frozen=True, slots=True)
@@ -354,10 +488,15 @@ class ClipJob:
     selected_caption_templates: tuple[CaptionStyleTemplate, ...] = ()
     delivery: DeliveryManifest | None = None
     failure_reason: str | None = None
+    stage_timings: tuple[StageTiming, ...] = ()
+    account_id: str = DEFAULT_ACCOUNT_ID
+    selected_publishing_presets: tuple[PublishingPreset, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.owner_id.strip():
             raise ValueError("owner_id cannot be blank")
+        if not self.account_id.strip():
+            raise ValueError("account_id cannot be blank")
         if self.state_history[-1].state != self.state:
             raise ValueError("state_history must end at the current state")
         if self.state is ClipJobState.FAILED and not self.failure_reason:
